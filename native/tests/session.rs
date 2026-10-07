@@ -16,6 +16,7 @@ use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{items_from_turns, Item};
 use codeg_native::core::{Attached, ConnectError, Core, Selector};
 use codeg_native::live::{selected_name, Live};
+use codeg_native::tool::ToolInput;
 use common::{register_fake_agent, register_missing_agent, said, Sandbox};
 
 /// A session as the window holds it: the reducer, fed from the stream.
@@ -204,6 +205,30 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         assert_eq!(core.sidebar().await.unwrap().conversations.len(), 1, "still one conversation");
         core.prompt(&connection, "which model?".into(), Some(folder), Some(conversation)).await.unwrap();
         session.until("the agent to name its model", |live| live.items.last() == Some(&said("model=smart"))).await;
+
+        // One tool of each kind: each card gets the part of the input its
+        // kind is about, and the whole of the output.
+        let before = session.live.items.len();
+        core.prompt(&connection, "run the tools".into(), Some(folder), Some(conversation)).await.unwrap();
+        session.until("the tools", |live| !live.turn_active && live.items.last() == Some(&said("四个工具都跑完了。"))).await;
+        let tools: Vec<(&ToolInput, Option<&str>)> = session.live.items[before..]
+            .iter()
+            .filter_map(|item| match item {
+                Item::Tool { input: Some(input), output, done: true, failed: false, .. } => Some((input, output.as_deref())),
+                _ => None,
+            })
+            .collect();
+        let [(run, ran), (read, file), (search, found), (edit, _)] = tools.as_slice() else {
+            panic!("four finished tool calls expected, got {:?}", &session.live.items[before..]);
+        };
+        assert_eq!(*run, &ToolInput::Command("cargo test --lib".into()));
+        assert_eq!(ran.map(|output| output.lines().count()), Some(22));
+        assert_eq!(*read, &ToolInput::Read { path: "/w/src/main.rs".into() });
+        assert!(file.is_some_and(|text| text.starts_with("fn main()")));
+        assert_eq!(*search, &ToolInput::Search { query: "TODO".into(), scope: Some("src".into()) });
+        assert_eq!(found.map(|output| output.lines().count()), Some(2));
+        assert!(matches!(edit, ToolInput::Edit { path, removed, added }
+            if path.as_ref() == "/w/src/main.rs" && removed.contains("hi") && added.contains("你好")));
 
         core.disconnect(&connection).await;
         let deadline = Instant::now() + Duration::from_secs(5);

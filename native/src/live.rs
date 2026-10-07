@@ -14,7 +14,8 @@ use codeg_lib::acp::{
 };
 use gpui_kit::SharedString;
 
-use crate::conversation::{clip, tool_input, Item, OUTPUT_LINES};
+use crate::conversation::Item;
+use crate::tool::{self, ToolKind};
 
 /// A tool call waiting for the user's decision.
 #[derive(Clone, Debug)]
@@ -45,8 +46,9 @@ pub struct Live {
     pub modes: Option<SessionModeStateInfo>,
     pub config_options: Vec<SessionConfigOptionInfo>,
     tool_at: HashMap<String, usize>,
-    /// Tool output as received, before clipping; appends arrive in pieces.
-    tool_output: HashMap<String, String>,
+    /// The kind each tool call was first reported as: its input can arrive
+    /// later, and is read for that kind.
+    tool_kind: HashMap<String, ToolKind>,
     /// Whether the last item is assistant text or thinking still being
     /// streamed into (so the next delta extends it instead of starting anew).
     streaming_text: bool,
@@ -136,7 +138,7 @@ impl Live {
         self.items.truncate(keep);
         self.tool_at.retain(|_, at| *at < keep);
         self.tool_at.extend(fresh.tool_at.into_iter().map(|(id, at)| (id, at + keep)));
-        self.tool_output.extend(fresh.tool_output);
+        self.tool_kind.extend(fresh.tool_kind);
         self.items.extend(fresh.items);
         self.streaming_text = fresh.streaming_text;
         self.streaming_thought = fresh.streaming_thought;
@@ -156,15 +158,14 @@ impl Live {
             AcpEvent::ToolCall { tool_call_id, title, kind, status, content, raw_input, raw_output, .. } => {
                 self.close_streams();
                 let output = raw_output.clone().or_else(|| content.clone());
-                if let Some(text) = &output {
-                    self.tool_output.insert(tool_call_id.clone(), text.clone());
-                }
+                let tool_kind = tool::kind_of_live(kind, title);
+                self.tool_kind.insert(tool_call_id.clone(), tool_kind);
                 self.tool_at.insert(tool_call_id.clone(), self.items.len());
                 self.touch(self.items.len());
                 self.items.push(Item::Tool {
                     name: if title.is_empty() { kind.clone() } else { title.clone() }.into(),
-                    input: raw_input.as_deref().map(tool_input),
-                    output: output.as_deref().map(|text| clip(text, OUTPUT_LINES)),
+                    input: raw_input.as_deref().map(|raw| tool::parse_input(tool_kind, raw)),
+                    output: output.map(Into::into),
                     failed: status == "failed",
                     done: matches!(status.as_str(), "completed" | "failed"),
                 });
@@ -180,17 +181,15 @@ impl Live {
                 if let Some(title) = title.as_ref().filter(|title| !title.is_empty()) {
                     *name = title.clone().into();
                 }
-                if let Some(text) = raw_input {
-                    *input = Some(tool_input(text));
+                if let Some(raw) = raw_input {
+                    let kind = self.tool_kind.get(tool_call_id).copied().unwrap_or(ToolKind::Other);
+                    *input = Some(tool::parse_input(kind, raw));
                 }
                 if let Some(text) = raw_output.as_ref().or(content.as_ref()) {
-                    let whole = self.tool_output.entry(tool_call_id.clone()).or_default();
-                    if raw_output_append.unwrap_or(false) {
-                        whole.push_str(text);
-                    } else {
-                        *whole = text.clone();
-                    }
-                    *output = Some(clip(whole, OUTPUT_LINES));
+                    *output = Some(match (raw_output_append.unwrap_or(false), output.as_ref()) {
+                        (true, Some(so_far)) => format!("{so_far}{text}").into(),
+                        _ => text.clone().into(),
+                    });
                 }
                 if let Some(status) = status {
                     *failed = status == "failed";
@@ -290,15 +289,16 @@ impl Live {
             ToolCallOutput::Error { message } => message.clone(),
             ToolCallOutput::Json { value } => value.to_string(),
         });
-        if let Some(text) = &output {
-            self.tool_output.insert(call.id.clone(), text.clone());
-        }
+        // The core's kinds are the protocol's, under the same names.
+        let protocol_kind = serde_json::to_value(&call.kind).ok().and_then(|kind| kind.as_str().map(str::to_string));
+        let kind = tool::kind_of_live(protocol_kind.as_deref().unwrap_or_default(), &call.label);
+        self.tool_kind.insert(call.id.clone(), kind);
         self.tool_at.insert(call.id.clone(), self.items.len());
         self.touch(self.items.len());
         self.items.push(Item::Tool {
             name: call.label.clone().into(),
-            input: call.input.as_ref().map(|input| tool_input(&input.to_string())),
-            output: output.as_deref().map(|text| clip(text, OUTPUT_LINES)),
+            input: call.input.as_ref().map(|input| tool::parse_input(kind, &input.to_string())),
+            output: output.map(Into::into),
             failed: matches!(call.status, ToolCallStatus::Failed),
             done: matches!(call.status, ToolCallStatus::Completed | ToolCallStatus::Failed),
         });
@@ -332,6 +332,7 @@ fn permission_title(tool_call: &serde_json::Value) -> String {
 mod tests {
     use super::{Live, Permission};
     use crate::conversation::Item;
+    use crate::tool::ToolInput;
     use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo};
     use codeg_lib::acp::{AcpEvent, LiveSessionSnapshot, UserMessageBlock};
 
@@ -401,9 +402,9 @@ mod tests {
                 Item::Assistant { markdown: "好的，我来跑。".into() },
                 Item::Tool {
                     name: "cargo test".into(),
-                    input: Some("command: cargo test".into()),
+                    input: Some(ToolInput::Command("cargo test".into())),
                     // … and appended output accumulates.
-                    output: Some("running 3 tests\ntest result: ok".into()),
+                    output: Some("running 3 tests\ntest result: ok\n".into()),
                     failed: false,
                     done: true,
                 },

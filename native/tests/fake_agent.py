@@ -13,7 +13,9 @@ It can also load a session it is given the id of, replaying one old exchange
 the way real agents replay their history.
 
 It offers one selector, a model with two values, and a prompt containing
-"model" is answered with the one in force.
+"model" is answered with the one in force. A prompt containing "tools" runs
+one tool of each common kind (a command, a read, a search, an edit) without
+asking, to show their cards.
 """
 import json
 import queue
@@ -63,6 +65,31 @@ def run_prompt(request_id, params):
     said = " ".join(block.get("text", "") for block in params.get("prompt", []) if block.get("type") == "text")
     cancelled.clear()
 
+    if "tools" in said:
+        calls = [
+            ("t-run", "execute", "Run the tests", {"command": "cargo test --lib", "description": "Run the tests"},
+             "running 20 tests\n" + "\n".join(f"test case_{n} ... ok" for n in range(20)) + "\ntest result: ok"),
+            ("t-read", "read", "Read src/main.rs", {"file_path": "/w/src/main.rs"},
+             "fn main() {\n    println!(\"hi\");\n}\n"),
+            ("t-grep", "search", "Search for TODO", {"pattern": "TODO", "path": "src"},
+             "src/a.rs:3: // TODO\nsrc/b.rs:9: // TODO"),
+            ("t-edit", "edit", "Edit src/main.rs",
+             {"file_path": "/w/src/main.rs",
+              "old_string": "fn main() {\n    println!(\"hi\");\n}",
+              "new_string": "fn main() {\n    println!(\"你好\");\n    done();\n}"}, None),
+        ]
+        for call_id, kind, title, raw_input, output in calls:
+            update(session, {"sessionUpdate": "tool_call", "toolCallId": call_id, "title": title, "kind": kind,
+                             "status": "in_progress", "rawInput": raw_input})
+            done = {"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed"}
+            if output is not None:
+                done["rawOutput"] = output
+            update(session, done)
+        text(session, "四个工具都跑完了。")
+        # Real agents do not answer in the same instant as their last update.
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
     if "model" in said:
         text(session, f"model={config['model']}")
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})

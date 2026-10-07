@@ -7,7 +7,7 @@
 //! opens its session at once, so that the agent's selectors (model, mode)
 //! are there to be set before the first prompt.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,17 +20,22 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::core::{Attached, ConnectError, Core, Selector};
 use crate::i18n::Catalog;
 use crate::live::{selected_name, Live};
+use crate::tool::{self, DiffLine, ToolInput};
 
-/// Lines of a tool's input and output shown before the rest is cut.
+/// Lines of a tool's input and output shown before the rest is cut, and
+/// how many of the output are shown once its card is opened.
 pub const INPUT_LINES: usize = 6;
 pub const OUTPUT_LINES: usize = 14;
+pub const OPENED_LINES: usize = 400;
+/// Unchanged lines shown on each side of a change.
+const DIFF_CONTEXT: usize = 2;
 
 /// One thing to draw in the transcript.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,7 +43,9 @@ pub enum Item {
     User { text: SharedString, images: usize },
     Assistant { markdown: SharedString },
     Thinking { text: SharedString },
-    Tool { name: SharedString, input: Option<SharedString>, output: Option<SharedString>, failed: bool, done: bool },
+    /// `output` is everything the tool returned; how much of it is shown is
+    /// the card's business.
+    Tool { name: SharedString, input: Option<ToolInput>, output: Option<SharedString>, failed: bool, done: bool },
     System { text: SharedString },
 }
 
@@ -70,14 +77,14 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
                     }
                     items.push(Item::Tool {
                         name: tool_name.clone().into(),
-                        input: input_preview.as_deref().map(tool_input),
+                        input: input_preview.as_deref().map(|raw| tool::parse_input(tool::classify(tool_name), raw)),
                         output: None,
                         failed: status.as_deref() == Some("failed"),
                         done: false,
                     });
                 }
                 ContentBlock::ToolResult { tool_use_id, output_preview, is_error, .. } => {
-                    let shown = output_preview.as_deref().map(|text| clip(text, OUTPUT_LINES));
+                    let shown: Option<SharedString> = output_preview.clone().map(Into::into);
                     let call = tool_use_id.as_ref().and_then(|id| calls.get(id)).copied();
                     match call.and_then(|index| items.get_mut(index)) {
                         Some(Item::Tool { output, failed, done, .. }) => {
@@ -107,25 +114,6 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
         }
     }
     items
-}
-
-/// A tool call's input as shown in its card. Agents send a JSON object;
-/// its fields read better one to a line (`command: ls -la`), in the order
-/// the agent gave them, than as JSON. Anything else is shown as it came.
-/// Cut to [`INPUT_LINES`].
-pub fn tool_input(raw: &str) -> SharedString {
-    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return clip(raw, INPUT_LINES);
-    };
-    let lines: Vec<String> = fields
-        .iter()
-        .filter(|(_, value)| !value.is_null())
-        .map(|(key, value)| match value {
-            serde_json::Value::String(text) => format!("{key}: {}", text.trim_end()),
-            other => format!("{key}: {other}"),
-        })
-        .collect();
-    clip(&lines.join("\n"), INPUT_LINES)
 }
 
 /// The first `lines` lines of `text`, with a mark where the rest was cut.
@@ -238,6 +226,8 @@ pub struct ConversationView {
     returned: Option<String>,
     /// Something the view itself could not do (connect, send, answer).
     failure: Option<SharedString>,
+    /// The tool cards the user opened to see all of, by place in the list.
+    opened: HashSet<usize>,
     _load: Task<()>,
     _pump: Option<Task<()>>,
     _heartbeat: Option<Task<()>>,
@@ -288,6 +278,7 @@ impl ConversationView {
             queued: None,
             returned: None,
             failure: None,
+            opened: HashSet::new(),
             _load: load,
             _pump: None,
             _heartbeat: None,
@@ -871,36 +862,139 @@ impl ConversationView {
                 .child(clip(text, 4))
                 .into_any_element(),
             Item::Tool { name, input, output, failed, done } => {
-                let mark = match (*failed, *done) {
-                    (true, _) => ("✗", theme.danger),
-                    (false, true) => ("✓", theme.success),
-                    (false, false) => ("…", theme.muted_foreground),
-                };
-                let mono = theme.mono_font_family.clone();
-                let pane = |text: &SharedString, color: Hsla| {
-                    div().font_family(mono.clone()).text_xs().text_color(color).child(text.clone())
-                };
-                v_flex()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .child(div().text_color(mark.1).child(mark.0))
-                            .child(div().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).child(name.clone())),
-                    )
-                    .children(input.as_ref().map(|text| pane(text, theme.foreground)))
-                    .children(output.as_ref().map(|text| {
-                        div().pt_1().border_t_1().border_color(theme.border).child(pane(text, theme.muted_foreground))
-                    }))
-                    .into_any_element()
+                let opened = self.opened.contains(&index);
+                self.render_tool(index, name, input.as_ref(), output.as_ref(), (*failed, *done), opened, cx)
             }
         };
         div().w_full().px_6().py_2().child(body).into_any_element()
+    }
+
+    /// A tool call's card: a line saying what it does, then what its kind
+    /// calls for (a command's output, a change as a diff), cut short until
+    /// the line is clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn render_tool(
+        &self,
+        index: usize,
+        name: &SharedString,
+        input: Option<&ToolInput>,
+        output: Option<&SharedString>,
+        (failed, done): (bool, bool),
+        opened: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let mono = theme.mono_font_family.clone();
+        let (mark, mark_color) = match (failed, done) {
+            (true, _) => ("✗", theme.danger),
+            (false, true) => ("✓", theme.success),
+            (false, false) => ("…", theme.muted_foreground),
+        };
+        let first_line = |text: &SharedString| -> SharedString { text.lines().next().unwrap_or_default().to_string().into() };
+        // What the call is, in one line; and what of its input needs room.
+        let (subject, body): (Option<SharedString>, Option<AnyElement>) = match input {
+            Some(ToolInput::Command(command)) => {
+                let rest = command.lines().count() > 1;
+                (
+                    Some(format!("$ {}", first_line(command)).into()),
+                    rest.then(|| Self::tool_text(clip(command, if opened { OPENED_LINES } else { INPUT_LINES }), false, theme)),
+                )
+            }
+            Some(ToolInput::Read { path }) => (Some(path.clone()), None),
+            Some(ToolInput::Edit { path, removed, added }) => {
+                let lines = tool::diff(removed, added, DIFF_CONTEXT);
+                let shown = if opened { OPENED_LINES } else { OUTPUT_LINES };
+                (Some(path.clone()), (!lines.is_empty()).then(|| Self::render_diff(&lines, shown, theme)))
+            }
+            Some(ToolInput::Search { query, scope }) => {
+                let subject = match scope {
+                    Some(scope) => format!("{query}  ·  {scope}"),
+                    None => query.to_string(),
+                };
+                (Some(subject.into()), None)
+            }
+            Some(ToolInput::Fetch(target)) => (Some(target.clone()), None),
+            Some(ToolInput::Other(text)) => {
+                (None, Some(Self::tool_text(clip(text, if opened { OPENED_LINES } else { INPUT_LINES }), false, theme)))
+            }
+            None => (None, None),
+        };
+        // A file that was read is not repeated under the card unless asked
+        // for; other output is shown, cut short.
+        let hidden = matches!(input, Some(ToolInput::Read { .. })) && !opened && !failed;
+        let output = output.filter(|text| !hidden && !text.trim().is_empty()).map(|text| {
+            div()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(Self::tool_text(clip(text, if opened { OPENED_LINES } else { OUTPUT_LINES }), true, theme))
+        });
+        v_flex()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .id(("tool", index))
+                    .gap_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.opened.remove(&index) {
+                            this.opened.insert(index);
+                        }
+                        // Its height changed.
+                        this.list.remeasure_items(index..index + 1);
+                        cx.notify();
+                    }))
+                    .child(div().flex_none().text_color(mark_color).child(mark))
+                    .child(div().flex_none().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).child(name.clone()))
+                    .children(subject.map(|subject| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(subject)
+                    })),
+            )
+            .children(body)
+            .children(output)
+            .into_any_element()
+    }
+
+    fn tool_text(text: SharedString, muted: bool, theme: &Theme) -> AnyElement {
+        div()
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .text_color(if muted { theme.muted_foreground } else { theme.foreground })
+            .child(text)
+            .into_any_element()
+    }
+
+    fn render_diff(lines: &[DiffLine], shown: usize, theme: &Theme) -> AnyElement {
+        let row = |sign: &'static str, text: &str, color: Hsla, tint: Option<Hsla>| {
+            h_flex()
+                .gap_2()
+                .when_some(tint, |row, tint| row.bg(tint))
+                .child(div().flex_none().w_3().text_color(color).child(sign))
+                .child(div().flex_1().min_w_0().text_color(color).child(text.to_string()))
+        };
+        let cut = lines.len() > shown;
+        v_flex()
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .children(lines.iter().take(shown).map(|line| match line {
+                DiffLine::Context(text) => row(" ", text, theme.muted_foreground, None),
+                DiffLine::Removed(text) => row("-", text, theme.danger, Some(theme.danger.opacity(0.12))),
+                DiffLine::Added(text) => row("+", text, theme.success, Some(theme.success.opacity(0.12))),
+                DiffLine::Gap => row(" ", "⋯", theme.muted_foreground, None),
+            }))
+            .when(cut, |diff| diff.child(row(" ", "…", theme.muted_foreground, None)))
+            .into_any_element()
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1256,7 +1350,8 @@ impl Render for ConversationView {
 mod tests {
     // Named imports: a glob would bring in gpui's `test` macro, which
     // shadows the built-in `#[test]`.
-    use super::{items_from_turns, tool_input, Item, INPUT_LINES, OUTPUT_LINES};
+    use super::{clip, items_from_turns, Item};
+    use crate::tool::ToolInput;
     use codeg_lib::models::message::{ContentBlock, MessageTurn, TurnRole};
 
     fn turn(role: TurnRole, blocks: Vec<ContentBlock>) -> MessageTurn {
@@ -1317,7 +1412,7 @@ mod tests {
                 Item::Assistant { markdown: "我来看一下。".into() },
                 Item::Tool {
                     name: "Bash".into(),
-                    input: Some("command: ls".into()),
+                    input: Some(ToolInput::Command("ls".into())),
                     output: Some("a.rs\nb.rs".into()),
                     failed: false,
                     done: true,
@@ -1328,24 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_input_is_shown_field_by_field() {
-        assert_eq!(
-            tool_input(r#"{"file_path":"/w/a.txt","content":"hi\n","limit":3,"all":false,"cwd":null}"#).as_ref(),
-            // In the agent's own order, nulls left out.
-            "file_path: /w/a.txt\ncontent: hi\nlimit: 3\nall: false"
-        );
-        // A long field is cut like any other text.
-        let script = serde_json::json!({ "command": (0..20).map(|n| format!("echo {n}")).collect::<Vec<_>>().join("\n") });
-        let shown = tool_input(&script.to_string());
-        assert_eq!(shown.lines().count(), INPUT_LINES + 1);
-        assert!(shown.starts_with("command: echo 0\necho 1") && shown.ends_with('…'));
-        // Not an object: as it came.
-        assert_eq!(tool_input("ls -la").as_ref(), "ls -la");
-        assert_eq!(tool_input("[1,2]").as_ref(), "[1,2]");
-    }
-
-    #[test]
-    fn long_tool_text_is_cut_and_a_failed_result_marks_the_call() {
+    fn a_failed_result_marks_the_call_and_the_whole_output_is_kept() {
         let long: String = (0..40).map(|n| format!("line {n}\n")).collect();
         let turns = [turn(
             TurnRole::Assistant,
@@ -1353,7 +1431,7 @@ mod tests {
                 ContentBlock::ToolUse {
                     tool_use_id: Some("c".into()),
                     tool_name: "Read".into(),
-                    input_preview: Some(long.clone()),
+                    input_preview: Some(r#"{"file_path":"/w/long.txt"}"#.into()),
                     status: None,
                     meta: None,
                 },
@@ -1367,12 +1445,15 @@ mod tests {
             ],
         )];
         let items = items_from_turns(&turns);
-        let [Item::Tool { input: Some(input), output: Some(output), failed, done, .. }] = items.as_slice() else {
+        let [Item::Tool { input, output: Some(output), failed, done, .. }] = items.as_slice() else {
             panic!("one tool item expected, got {items:?}");
         };
-        assert_eq!(input.lines().count(), INPUT_LINES + 1);
-        assert_eq!(output.lines().count(), OUTPUT_LINES + 1);
-        assert!(input.ends_with('…') && output.ends_with('…'));
+        assert_eq!(input, &Some(ToolInput::Read { path: "/w/long.txt".into() }));
+        // Kept whole; the card cuts it to what it shows.
+        assert_eq!(output.lines().count(), 40);
         assert!(*failed && *done);
+        let shown = clip(output, 14);
+        assert_eq!(shown.lines().count(), 15);
+        assert!(shown.ends_with('…'));
     }
 }
