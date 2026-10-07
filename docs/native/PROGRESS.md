@@ -6,7 +6,8 @@
 
 - 分支：`native-rewrite`（从 `fe9fa637` 分出，未推送）。
 - 阶段 0（清点）：**完成**。
-- 阶段 1（GUI 框架实测）：**进行中**，见下面「进行中」。
+- 阶段 1（GUI 框架实测）：**完成，等用户选框架**。结论和手动检查步骤在 `TOOLKIT.md`。
+- 阶段 2 还没开始。用户选定框架之前不要动。
 - `src-tauri/` 和 `src/` 至今没有任何改动，所以还没有 `CORE_PATCHES.md`。
 
 ## 阶段 0 的结果
@@ -102,29 +103,39 @@
 | 基线用回收站里的 AppImage 副本，不还原 | 不动你的回收站和 `~/Applications` |
 | 只给 gpui、iced、egui 做原型，其余候选只做书面评估 | 文档要求至少这三个；其余的理由写在 `TOOLKIT.md` |
 | `upstream` remote 留到阶段 2 开始前再加 | 这两阶段不合并上游 |
+| 终端测试用 btop 和 nvim 代替 htop 和 vim | 后两者这台机器没装；前两者对终端的要求不低于它们 |
+| btop 的截图不提交，留在 `spikes/results/raw/` | 里面有这台机器的进程列表 |
+| 提交的原型截图缩到了 60% | 清晰度本来就要用户亲眼看，截图只用来证明布局正确，没必要占体积 |
 
-## 进行中
+## 阶段 1 的结果
 
-阶段 1：三个候选的原型在 `spikes/` 下。
+详见 `TOOLKIT.md`，这里只记要点。
 
-- [x] 共用负载 `spikes/common`（语料、流式模拟、脚本化的滚动和画布运动、终端后端、报告格式），11 个测试通过。
-- [ ] `spikes/gpui`
-- [ ] `spikes/iced`
-- [ ] `spikes/egui`
-- [ ] `spikes/harness` 测量脚本，跑完各项检查
-- [ ] `docs/native/TOOLKIT.md`
+- 三个原型在 `spikes/gpui`、`spikes/iced`、`spikes/egui`，共用 `spikes/common`。每个都有五个屏（对话、终端、代码与 diff、画布、浮层）和一条无人值守的界面测试，三条测试都通过。
+- 测量脚本是 `spikes/harness/harness.py`，结果在 `spikes/results/<框架>/summary.json`。
+- **我的推荐是 gpui（`gpui-kit` =0.7.1）**。主要依据：自带虚拟列表、流式 Markdown、代码编辑器、带内嵌标记的输入框、停靠布局；唯一能在进程内开 layer-shell 浮层；首帧 260 ms，5000 条消息 110 MB，滚动 166 fps。
+- gpui 的两个主要风险：依赖 longbridge 发布的 gpui 快照且最近每周一版；彩色 emoji 在这台机器上是空白（系统的 Noto Color Emoji 是 COLRv1 格式，栅格化库不支持，iced 同样）。
+- iced：稳，但虚拟列表、终端（`iced_term` 宽字符错位、没有输入法）、图片粘贴、浮层进程都要自己做；内存 224 MB，首帧 490 ms。
+- egui：帧率最好、体积最小，但输入框一有焦点就以刷新率持续重绘（CPU 10.8%），没有系统字体回退，emoji 只有单色。不建议用在这个项目上。
 
 ## 下一步
 
-1. 完成阶段 1，写出 `TOOLKIT.md`，停下来等用户选框架。
-2. 用户选定后进入阶段 2（骨架）。开始前：添加 `upstream` remote；定下工程结构（新 crate 依赖 `codeg_lib` 并关默认 feature）；写 `ARCHITECTURE.md`。
+1. **等用户**：做 `TOOLKIT.md` 最后一节的手动检查（文字清晰度、中文输入、粘贴图片、终端、浮层），然后选框架。
+2. 选定之后进入阶段 2（骨架）。开始前：
+   - 添加 `upstream` remote（`https://github.com/spacering-net/codeg.git`）。
+   - 如果选的是 gpui：先验证随应用带位图 emoji 字体能否解决 emoji 空白。
+   - 定工程结构（新 crate 依赖 `codeg_lib` 并关默认 feature），写 `ARCHITECTURE.md`。
+   - 把 `keyring` 从 `tauri-runtime` 里拆出来，查清核心里哪些路径直接用 `$HOME`（见「影响后续设计的发现」第 2 条），改动记入 `CORE_PATCHES.md`。
+3. `spikes/` 在选定框架、把有用的代码（终端控件、测量脚本）挪走之后可以删掉。
 
 ## 未决问题
 
-1. **选哪个 GUI 框架**（阶段 1 结束时问）。
-2. **旧版「打开一个会话后」的内存没有测。** 你的真实数据里没有会话，而旧版打开会话时会自动连接 agent 并恢复那个会话，拿你的真实会话去试有干扰它的风险。如果想要这个数字，可以由你手动在旧版里打开一个会话，我来采样。
-3. **性能目标是否按文档第 10 节的建议值定**，见上面「对性能目标的看法」。
-4. `PARITY.md` 3.5（分栏布局怎么持久化）还没核对。
+1. **选哪个 GUI 框架。** 推荐 gpui，等用户做完手动检查后拍板。
+2. **手动检查的结果**：文字清晰度、fcitx5 的预编辑和候选窗位置、终端里的输入法、浮层点击穿透。这些我判断不了。
+3. **gpui 的 emoji 空白怎么解决**还没有验证（打算随应用带位图 emoji 字体）。
+4. **性能目标是否按文档第 10 节的建议值定**，见「对性能目标的看法」。原型的首帧是 250–490 ms，但那是没有接核心的空壳；接上核心（数据库迁移、后台任务）之后 0.5 秒是否还够得着要到阶段 2 才知道。
+5. **旧版「打开一个会话后」的内存没有测。** 你的真实数据里没有会话，而旧版打开会话时会自动连接 agent 并恢复那个会话，拿你的真实会话去试有干扰它的风险。如果想要这个数字，可以由你手动在旧版里打开一个会话，我来采样。
+6. `PARITY.md` 3.5（分栏布局怎么持久化）还没核对。
 
 ## 环境备忘
 
@@ -132,3 +143,6 @@
 - 2026-10-07 用户装了 `libxkbcommon-x11-devel`、`kdotool`、`mold`、`hyperfine`。`spikes/.cargo/config.toml` 用 clang 加 mold 链接。
 - 参考用的上游仓库克隆在 `.native-work/ref/`（gpui-kit、iced 0.14.0、egui 0.36.2），只读，不进版本库。
 - 旧版 AppImage 的副本在 `.native-work/baseline/codeg.AppImage`，解包在 `.native-work/baseline/extract/`。
+- 这台机器没装 `htop` 和 `vim`（有 `btop`、`nvim`、`vi`），终端测试用的是 btop 和 nvim。
+- 测量脚本靠 `kdotool search --class <app_id>` 找窗口。三个原型的 app_id 是 `codeg-spike-gpui`、`codeg-spike-iced`、`codeg-spike-egui`。
+- 原型的 release 二进制在 `spikes/target/release/spike-{gpui,iced,egui}`，已按最终源码编好，用户可以直接运行。

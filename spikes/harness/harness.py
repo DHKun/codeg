@@ -18,7 +18,7 @@ Checks:
   ime        whether text-input-v3 is enabled and the caret rectangle reported
   paste      reading an image from the clipboard
   shots      screenshots of every screen
-  term       htop, vim and wide characters in the terminal
+  term       btop, nvim and wide characters in the terminal
   overlay    layer-shell surface and empty input region
   size       binary size and shared libraries
 
@@ -383,8 +383,11 @@ def check_shots(spike: Spike) -> dict:
 
 def check_term(spike: Spike) -> dict:
     cases = {
-        "htop": ["--term-cmd", "htop"],
-        "vim": ["--term-cmd", "vim -u NONE -N", "--term-keys", "ihello 中文宽字符 wide chars ✓\\e:set number\\r"],
+        # htop and vim are not installed on the target machine; btop and nvim
+        # are, and ask at least as much of a terminal (truecolor, box drawing,
+        # braille graphs, the alternate screen).
+        "btop": ["--term-cmd", "btop"],
+        "nvim": ["--term-cmd", "nvim -u NONE", "--term-keys", "ihello 中文宽字符 wide chars ✓\\e:set number\\r"],
         "wide": ["--term-cmd",
                  "printf 'ascii |abcdefgh|\\n中文 |一二三四|\\nmixed|a一b二c三|\\nemoji|🎉🚀✅🐛|\\n\\033[31mred\\033[32mgreen\\033[1;34mbold-blue\\033[0m\\n'; sleep 8"],
     }

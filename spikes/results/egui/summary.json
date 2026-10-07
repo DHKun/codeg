@@ -330,8 +330,8 @@
     "png_bytes": 1421
   },
   "term": {
-    "htop": "term-htop.png",
-    "vim": "term-vim.png",
+    "btop": "term-btop.png",
+    "nvim": "term-nvim.png",
     "wide": "term-wide.png"
   },
   "overlay": {
