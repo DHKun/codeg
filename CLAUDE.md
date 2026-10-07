@@ -121,3 +121,21 @@ INSTA_UPDATE=auto cargo test --features test-utils     # 自动写新 .snap
 - ESLint：next/core-web-vitals + typescript + prettier
 - TypeScript：strict 模式，启用 `noUnusedLocals` 和 `noUnusedParameters`
 - Rust：2021 edition，使用 `thiserror` 定义错误类型
+
+## 原生桌面端（`native/`）
+
+这个 fork 正在用原生 Rust GUI（gpui）替换 Tauri 桌面端。任务说明、进度和架构都在 `docs/native/`，每次会话先读 `docs/native/PROGRESS.md`。
+
+- `native/` 是独立的包（不在 workspace 里），把 `src-tauri/` 的核心当库链接，关默认 feature，在进程内直接调用，不经过 Tauri 命令层和 HTTP。
+- 上游维护的文件尽量不改，每处改动记入 `docs/native/CORE_PATCHES.md`。需要核心里 `pub(crate)` 的东西时，在 `src-tauri/src/native_api.rs` 里加包装，不改原来的可见性。
+- cargo 的包缓存放在 `/data` 下，命令前加 `CARGO_HOME=/data/Project/codeg/.native-work/cargo-home`（`check-core.sh` 自己会带）。
+
+```bash
+cd native
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release                      # 产物：native/target/release/codeg-native
+
+docs/native/tools/check-core.sh --all      # 核心（无 Tauri）、上游桌面构建、原生端，一起检查
+python3 docs/native/tools/smoke.py         # 真机冒烟：启动防护、单实例、启动时间、Wayland、最大化、空闲
+```

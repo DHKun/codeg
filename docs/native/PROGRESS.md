@@ -7,8 +7,9 @@
 - 分支：`native-rewrite`（从 `fe9fa637` 分出，未推送）。
 - 阶段 0（清点）：**完成**。
 - 阶段 1（GUI 框架实测）：**完成**。用户 2026-10-07 选定 **gpui**（`gpui-kit` =0.7.1）。
-- 阶段 2（骨架）：**进行中**。
-- `src-tauri/` 和 `src/` 至今没有任何改动，所以还没有 `CORE_PATCHES.md`。
+- 阶段 2（骨架）：**完成**（2026-10-07）。能启动，能显示真实的会话列表。结构见 `ARCHITECTURE.md`。
+- 阶段 3（用 Claude Code 打通一次完整对话）：还没开始。
+- 对上游文件的改动只有三处（一个新文件、`lib.rs` 里一行、两个说明文件末尾各一节），记在 `CORE_PATCHES.md`。`src/` 没有改动。
 
 ## 阶段 0 的结果
 
@@ -119,45 +120,56 @@
 - iced：稳，但虚拟列表、终端（`iced_term` 宽字符错位、没有输入法）、图片粘贴、浮层进程都要自己做；内存 224 MB，首帧 490 ms。
 - egui：帧率最好、体积最小，但输入框一有焦点就以刷新率持续重绘（CPU 10.8%），没有系统字体回退，emoji 只有单色。不建议用在这个项目上。
 
-## 阶段 2 做到哪了（2026-10-07 中断于此）
+## 阶段 2 的结果
 
-**已做**
+`native/` 是一个能跑的空壳：启动防护、单实例、在进程内启动核心、事件通道、主窗口（侧栏会话列表、主区、状态栏、可拖动分栏）、明暗主题、十个语言、语言和外观两项设置的读写。
 
-- 加了 `upstream` remote 并 fetch：`upstream/main` 就是 `fe9fa637`，目前没有要合并的。
-- 新建了 `native/`（包名和二进制名都是 `codeg-native`），独立的包，不建 workspace，不改 `src-tauri/Cargo.toml`。`native/Cargo.lock` 是从 `src-tauri/Cargo.lock` 复制来的，为的是让核心的依赖版本与上游一致。
-- 下载了 `native/assets/fonts/Twemoji.Mozilla.ttf`（COLRv0，1.5 MB），打算用它解决 emoji 空白。
-- 写了三个纯逻辑模块，**都还没有编译过，也没跑过测试**：
-  - `native/src/guard.rs`：清理启动器变量、防重入标记、带时限的登录 shell 环境探测及其缓存。
-  - `native/src/instance.rs`：单实例（`flock` 加 Unix socket）。
-  - `native/src/i18n.rs`：直接读 `src/i18n/messages/*.json`，支持占位符和复数。
-- `native/src/main.rs` 还不存在，所以 `native/` 现在编不出东西。
+实测（目标机器，导入了本机 229 个会话，`docs/native/tools/smoke.py`）：
 
-**已经想好、还没写的设计**
+| 项目 | 数值 | 旧版 |
+|---|---|---|
+| 启动到首帧 | 240 ms | 窗口出现 610 ms |
+| 启动到核心就绪 | 290 ms | 稳定下来约 2.0 秒 |
+| 每次登录后的第一次启动 | 多 0.3 秒左右，用来探测 shell 环境 | 每次启动都探测 |
+| 空闲 30 秒 | 提交 0 帧，CPU 0.13% | CPU 0.65% |
+| 内存（PSS） | 118 MB | 383 MB（空工作区） |
+| 二进制 | 60 MB | 安装包 147 MB |
+| 第二次启动 | 3 毫秒内交给已有实例并退出 | — |
+| 带着防重入标记启动 | 2 毫秒内退出，什么都不做 | 当年递归出 488 个进程 |
+| 带着 `ARGV0`、`APPIMAGE`、`APPDIR` 启动 | 正常，只有一个进程 | — |
+| 原生 Wayland | 是，去掉 `DISPLAY` 能启动 | 经 XWayland |
+| 最大化、还原、换屏 | 视口跟着窗口变，缩放值一直是 1.25 | 出过内容不跟着变大的故障 |
 
-- 启动顺序：发现防重入标记就退出 → 清理环境 → 单实例 → 采用 shell 环境 → 定数据目录 → 日志 → tokio 运行时 → gpui。前五步必须在起任何线程之前。
-- 探测 shell 环境在这台机器上要 295 毫秒（`zsh -ilc`），会吃掉大半启动预算。所以结果缓存在 `$XDG_RUNTIME_DIR/codeg-native/shell-env.json`（内存文件系统，注销即清，环境里的密钥不落盘），每次登录后第一次启动才真的探测。
-- 开发期数据目录：`CODEG_DATA_DIR` 和 `CODEG_HOME` 都默认指到 `~/.local/share/app.codeg-native`，与旧版的 `app.codeg` 分开。
-- 骨架阶段不启动「安装内置技能」这个后台任务，因为它写死 `$HOME/.codeg/skills`。聊天渠道、自动化引擎、待办引擎、配置同步也留到做对应功能时再启动。
-- 核心的启动照抄 `src/bin/codeg_server.rs` 到建路由之前为止。版本号传 `codeg_lib::commands::config_sync::APP_VERSION`。
-- 界面调核心：核心函数在 tokio 上跑，界面在 gpui 执行器里 await 它的 `JoinHandle`。事件用一个 tokio 任务把 `WebEventBroadcaster` 转进 `smol::channel`。
-- 会话列表用 `list_all_conversations_core` 和 `list_all_folder_details_core`。开发库是空的，要先用 `scan_importable_sessions_core` 和 `import_selected_sessions_core` 把本机的 agent 会话导进来（只读用户的会话文件，只写开发库）。
-- 语言和外观设置：核心里对应的函数是 `pub(crate)`，原生端直接用 `app_metadata_service` 读写同样的键（`system_language_settings`、`appearance_mode`），格式与旧版一致。
-- emoji：`cx.text_system().add_fonts` 注册 Twemoji，再把它放进根元素的字体回退链。看过 gpui 的源码，用户指定的回退链先于系统回退生效，所以这个办法应该可行，但**还没有实际验证**。
+**这一阶段弄清楚的事**
 
-## 下一步
+- **emoji 空白已解决。** 原因有两层，都在 gpui 的源码里：它只把 PostScript 名恰好是 `NotoColorEmoji` 的字体按彩色画；而且按名字请求一个不含字母「m」的字体，它会把这个字体从字体库里删掉。做法是随应用带一份改过名字的 Twemoji（COLRv0 格式），启动时先让 gpui 丢掉系统那份 COLRv1 的，再注册我们的。全部文字（包括 Markdown 组件）都生效，已在原生端截图确认。来历和脚本在 `native/assets/fonts/`。**每次升级 `gpui-kit` 要重新确认。**
+- **探测 shell 环境要 0.3 秒**，所以做了登录会话内的缓存，放在内存文件系统里，密钥不落盘。细节在 `ARCHITECTURE.md`。
+- **核心的可见性**：354 个 `_core` 函数里有 62 个是 `pub(crate)`。不改它们，在 `src-tauri/src/native_api.rs` 里加包装。
+- **导入本地会话**直接能用：核心扫描出 229 个会话、74 个项目目录，侧栏通过事件实时刷新。
 
-1. 让 `native/` 编过：写 `main.rs`、`core.rs`、`events.rs` 和界面（侧栏会话列表、主区占位、状态栏、设置里的语言和外观两项）。先跑 `cargo test` 验证上面三个模块。
-2. 验证 emoji 回退链。
-3. 真实启动，截图，测首帧、空闲 CPU、内存，查原生 Wayland 和最大化；带着 `ARGV0`、`APPIMAGE` 启动确认不递归。
-4. 写 `ARCHITECTURE.md`，更新 `PARITY.md` 第 0 组的状态，在 `CLAUDE.md` 和 `AGENTS.md` 里补原生端的构建和检查命令。
-5. 之后是阶段 3：用 Claude Code 打通一次完整对话。
-6. `spikes/` 在把终端控件和测量脚本挪走之后可以删掉。
+**检查结果**（加了核心补丁之后重跑的 `docs/native/tools/check-core.sh --all`，11 步全过）：核心不带 Tauri 4722 个测试通过；上游桌面构建的测试和 clippy 通过；`codeg-mcp`、`codeg-computer-helper` 通过；原生端 15 个测试通过，clippy 无警告。
+
+## 下一步：阶段 3，用 Claude Code 打通一次完整对话
+
+新建会话、发送、流式输出、工具调用的展示、权限确认、中止、恢复历史会话。做通之前不铺开别的功能。
+
+开工前要读的：
+
+- 核心：`commands/acp.rs` 里的 `acp_connect`、`acp_prompt`、`acp_cancel`、`acp_respond_permission`、`acp_get_session_snapshot` 各自的 `_core`；`acp/session_state.rs`（快照和 `AcpEvent`）；`acp/event_stream.rs`（每个连接的事件流）；`web/handlers/` 里 WebSocket attach 那部分，它就是「先取快照再订阅」的现成用法。
+- 前端：`src/contexts/acp-connections-context.tsx`（连接生命周期）、`src/lib/adapters/`（把 agent 的响应适配成可渲染结构，要在 Rust 侧重写，配套的 vitest 测试当规格读）、`src/components/message/`、`src/components/chat/`。
+- 原型：`spikes/gpui/src/chat.rs`（虚拟列表、流式 Markdown、输入框）和 `spikes/gpui/src/terminal.rs`（自绘控件的输入法接口）可以直接拿来改。
+
+要启动的后台任务：B6、B7、B11、B14、B17（见 `ARCHITECTURE.md` 的表）。
+
+联调注意：自动化测试用假的 ACP agent 或录制的数据；真实的 Claude Code 只做少量冒烟，提示词要短，这会消耗订阅额度。
+
+之后：阶段 4 按 `PARITY.md` 的优先级铺开。`spikes/` 在把终端控件挪进 `native/` 之后可以删掉。
 
 ## 未决问题
 
 1. ~~选哪个 GUI 框架~~：已定 gpui。
 2. **手动检查的结果用户还没有反馈**：文字清晰度、fcitx5 的预编辑和候选窗位置、终端里的输入法、浮层点击穿透。这些我判断不了，骨架做出来之后要再请用户看。
-3. **gpui 的 emoji 空白怎么解决**还没有验证（打算随应用带位图 emoji 字体）。
+3. ~~gpui 的 emoji 空白~~：已解决，见「阶段 2 的结果」。
 4. **性能目标是否按文档第 10 节的建议值定**，见「对性能目标的看法」。原型的首帧是 250–490 ms，但那是没有接核心的空壳；接上核心（数据库迁移、后台任务）之后 0.5 秒是否还够得着要到阶段 2 才知道。
 5. **旧版「打开一个会话后」的内存没有测。** 你的真实数据里没有会话，而旧版打开会话时会自动连接 agent 并恢复那个会话，拿你的真实会话去试有干扰它的风险。如果想要这个数字，可以由你手动在旧版里打开一个会话，我来采样。
 6. `PARITY.md` 3.5（分栏布局怎么持久化）还没核对。

@@ -38,9 +38,9 @@
 
 | # | 现在由谁做 | 职责 | 原生端的做法 | 状态 |
 |---|---|---|---|---|
-| S1 | `fix-path-env` | 抓登录 shell 的环境变量 | 自己实现：清理环境、超时、防重入标记、失败回退（故障一） | 未开始 |
-| S2 | `tauri-plugin-single-instance` | 单实例，第二次启动把参数转给已运行的实例 | Unix socket 或 D-Bus 名字 | 未开始 |
-| S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 未开始 |
+| S1 | `fix-path-env` | 抓登录 shell 的环境变量 | 自己实现：清理环境、超时、防重入标记、失败回退（故障一） | 完成。`native/src/guard.rs`，结果在登录会话内缓存 |
+| S2 | `tauri-plugin-single-instance` | 单实例，第二次启动把参数转给已运行的实例 | Unix socket 或 D-Bus 名字 | 完成。`native/src/instance.rs`，`flock` 加 Unix socket |
+| S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 进行中。链接已能交到运行中的实例，还没有处理，也没注册 scheme |
 | S4 | `tauri-plugin-window-state` | 记住窗口大小、位置、最大化 | 自己存。Wayland 客户端不能设置自己的位置，位置只能靠 KWin | 未开始 |
 | S5 | `tauri-plugin-dialog` | 文件和目录选择、确认框 | xdg-desktop-portal FileChooser，弹 KDE 原生对话框 | 未开始 |
 | S6 | `tauri-plugin-opener` | 用系统程序打开文件、目录、链接 | portal OpenURI 或 `xdg-open` | 未开始 |
@@ -92,15 +92,15 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 原生能力 | 状态 |
 |---|---|---|---|---|---|
-| 0.1 | 工程结构，依赖 `codeg_lib` 并关默认 feature | — | — | — | 未开始 |
-| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 未开始 |
-| 0.3 | 事件通道与节流 | `lib/transport/` | 见「事件怎么到界面」 | 跨线程通道 | 未开始 |
-| 0.4 | 单实例、日志 | — | S2、B2 | — | 未开始 |
-| 0.5 | 主窗口与布局骨架 | `layout/sidebar`、`app-title-bar`、`status-bar` | — | 分栏、标题栏 | 未开始 |
-| 0.6 | 主题：明暗、强调色、字体 | `appearance-provider`、`theme-provider`、`lib/theme-presets` | `update_appearance_mode` | 主题系统 | 未开始 |
-| 0.7 | 国际化：读 `src/i18n/messages/*.json` | `i18n/`、`i18n-provider` | `get_system_language_settings` | ICU 复数和占位符 | 未开始 |
-| 0.8 | 设置读写 | `settings/settings-shell` | 各 `get_*_settings` | — | 未开始 |
-| 0.9 | 显示真实的会话列表 | `conversations/sidebar-conversation-list` | `get_sidebar_data`、`list_all_conversations` | 虚拟列表 | 未开始 |
+| 0.1 | 工程结构，依赖 `codeg_lib` 并关默认 feature | — | — | — | 完成 |
+| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 进行中。已启动 B1–B5、B8–B10，其余按阶段启动，见 `ARCHITECTURE.md` |
+| 0.3 | 事件通道与节流 | `lib/transport/` | 见「事件怎么到界面」 | 跨线程通道 | 进行中。旁路事件已通并批量处理；ACP 流式事件阶段 3 接 |
+| 0.4 | 单实例、日志 | — | S2、B2 | — | 完成 |
+| 0.5 | 主窗口与布局骨架 | `layout/sidebar`、`app-title-bar`、`status-bar` | — | 分栏、标题栏 | 完成。侧栏、主区、状态栏、可拖动分栏；标题栏用系统的 |
+| 0.6 | 主题：明暗、强调色、字体 | `appearance-provider`、`theme-provider`、`lib/theme-presets` | `update_appearance_mode` | 主题系统 | 进行中。明暗和跟随系统已做；强调色和字体设置没做 |
+| 0.7 | 国际化：读 `src/i18n/messages/*.json` | `i18n/`、`i18n-provider` | `get_system_language_settings` | ICU 复数和占位符 | 完成。十个语言，占位符和复数 |
+| 0.8 | 设置读写 | `settings/settings-shell` | 各 `get_*_settings` | — | 进行中。语言和外观两项，与旧版同键同格式 |
+| 0.9 | 显示真实的会话列表 | `conversations/sidebar-conversation-list` | `get_sidebar_data`、`list_all_conversations` | 虚拟列表 | 完成。按文件夹分组，虚拟列表 |
 
 ## 1. 对话与消息渲染
 
@@ -145,7 +145,7 @@
 | 2.1 | 侧栏会话列表，按文件夹和分组聚合 | `conversations/sidebar-conversation-list`、`sidebar-conversation-grouping` | `get_sidebar_data`、`list_all_conversations` | `conversation://changed`、`conversations://bulk-changed` | 虚拟列表 | 未开始 |
 | 2.2 | 运行状态点、悬停详情 | `conversations/conversation-status-dot`、`sidebar-conversation-hover-details` | — | `conversation://changed` | 悬浮卡片 | 未开始 |
 | 2.3 | 搜索会话 | `conversations/search-command-dialog` | `list_conversations` | — | 命令面板式弹窗 | 未开始 |
-| 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 未开始 |
+| 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 进行中。能一键导入全部可导入的会话；没有勾选界面 |
 | 2.5 | 查看各 agent 的历史会话（15 个解析器） | `message/session-viewer-host` | `get_conversation`、`get_folder_conversation` | — | — | 未开始 |
 | 2.6 | 重命名、置顶、改状态、删除 | `conversations/conversation-manage-dialog` | `update_conversation_title`、`update_conversation_pinned`、`update_conversation_status`、`delete_conversation` | `conversation://changed` | — | 未开始 |
 | 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 未开始 |

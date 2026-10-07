@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # The checks the native rewrite has to keep green: the core built without
-# Tauri, and (with --desktop) the upstream desktop build.
+# Tauri, the upstream desktop build (--desktop), and the native shell
+# itself (--native).
 #
-#   docs/native/tools/check-core.sh              # the Tauri-free steps
+#   docs/native/tools/check-core.sh              # the Tauri-free core steps
 #   docs/native/tools/check-core.sh --desktop    # the upstream desktop steps
+#   docs/native/tools/check-core.sh --native     # the native shell's steps
+#   docs/native/tools/check-core.sh --all        # everything
 #   docs/native/tools/check-core.sh server-test  # one step by name
 #
 # Logs land in .native-work/raw/check-core/ (ignored). Exits non-zero if any
@@ -34,19 +37,25 @@ DESKTOP_STEPS=(
   "desktop-test|cargo test --features test-utils"
   "desktop-clippy|cargo clippy --all-targets --features test-utils -- -D warnings"
 )
+# Run in native/ (the other steps run in src-tauri/).
+NATIVE_STEPS=(
+  "native-test|cargo test"
+  "native-clippy|cargo clippy --all-targets -- -D warnings"
+)
 
 steps=()
 wanted=()
 for arg in "$@"; do
   case "$arg" in
     --desktop) steps+=("${DESKTOP_STEPS[@]}") ;;
-    --all) steps+=("${CORE_STEPS[@]}" "${DESKTOP_STEPS[@]}") ;;
+    --native) steps+=("${NATIVE_STEPS[@]}") ;;
+    --all) steps+=("${CORE_STEPS[@]}" "${DESKTOP_STEPS[@]}" "${NATIVE_STEPS[@]}") ;;
     *) wanted+=("$arg") ;;
   esac
 done
 if [ "${#wanted[@]}" -gt 0 ]; then
   for name in "${wanted[@]}"; do
-    for step in "${CORE_STEPS[@]}" "${DESKTOP_STEPS[@]}"; do
+    for step in "${CORE_STEPS[@]}" "${DESKTOP_STEPS[@]}" "${NATIVE_STEPS[@]}"; do
       [ "${step%%|*}" = "$name" ] && steps+=("$step")
     done
   done
@@ -66,8 +75,6 @@ for step in "${steps[@]}"; do
   esac
 done
 
-cd "$REPO/src-tauri" || exit 2
-
 failed=0
 summary=()
 for step in "${steps[@]}"; do
@@ -75,8 +82,12 @@ for step in "${steps[@]}"; do
   cmd="${step#*|}"
   log="$LOG_DIR/$name.log"
   echo "==> $name: $cmd"
+  case "$name" in
+    native-*) dir="$REPO/native" ;;
+    *) dir="$REPO/src-tauri" ;;
+  esac
   start=$(date +%s)
-  bash -c "$cmd" > "$log" 2>&1
+  (cd "$dir" && bash -c "$cmd") > "$log" 2>&1
   status=$?
   secs=$(( $(date +%s) - start ))
   if [ "$status" -eq 0 ]; then verdict="ok"; else verdict="FAILED($status)"; failed=1; fi
