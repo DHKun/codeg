@@ -12,12 +12,14 @@
 
 | 图 | 内容 |
 |---|---|
-| `1-new-conversation.png` | 点文件夹上的「+」之后：选 agent 的空白页，输入框已聚焦 |
+| `1-new-conversation.png` | 点文件夹上的「+」之后：选 agent 的空白页，输入框已聚焦，会话已连上，模型选择器已经换成 Smart |
 | `2-permission.png` | 发出第一句话后：用户消息、思考、流式文字、工具卡片、权限请求，发送键变成停止键 |
 | `3-allowed.png` | 点「Allow」之后：工具卡片打勾并带输出，回合结束 |
 | `4-streaming.png` | 长回答正在流式输出 |
 | `5-stopped.png` | 点停止之后 |
+| `5b-model.png` | 问它用的是哪个模型：答的是第一句话之前选的那个 |
 | `6-reopened.png` | 关掉窗口重新启动，从历史里打开同一个会话。没有启动 agent 进程 |
+| `6b-connected.png` | 点「连接」之后：不发话也连上了，模型选择器是上次选的 Smart |
 | `7-not-installed.png` | 选了一个哪里都没装的 agent：话先留着，给出安装按钮 |
 
 `6-reopened.png` 里最后一个工具卡片可能没有打勾、少一句收尾的话。这是核心记录自定义 agent 历史时的已知行为，不是界面的问题，见 `CORE_PATCHES.md`「观察到的核心行为」。

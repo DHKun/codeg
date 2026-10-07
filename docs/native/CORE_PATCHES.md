@@ -38,8 +38,9 @@
 | `native/src/core.rs` 的 `APPEARANCE_MODE_KEY` | `commands/windows.rs` 的 `APPEARANCE_MODE_DB_KEY` | 那个文件只在 Tauri 构建里存在。键名 `appearance_mode` 和取值 `system` / `light` / `dark` 是照抄的 |
 | `native/src/core.rs` 的 `set_language_settings` | `commands/system_settings.rs` 的 `update_system_language_settings` | 上游那个函数带 Tauri 参数。原生端写同一个键、发同一个事件 |
 | `native/src/core.rs` 的 `Core::boot` | `src/bin/codeg_server.rs` 的 `async_main` | 启动顺序照抄到建路由之前。上游往启动流程里加东西时，这里要跟着看要不要加 |
-| `native/src/core.rs` 的 `Core::connect` | `commands/acp.rs` 的 `acp_connect`（Tauri 命令） | 上游那个函数带窗口参数。步骤照抄：算环境 → 确认已安装 → `spawn_agent`。区别是原生端暂时不传首选模式和首选配置项（模型、权限模式的选择器还没做） |
-| `native/src/live.rs` | `src/contexts/` 下前端的实时消息归并逻辑 | 把 `AcpEvent` 归并成界面上的条目。现在只处理文字、思考、工具调用、权限、状态、错误这几类事件，其余 30 多种事件忽略。上游新增事件类型不会让它编译失败，要靠对照 `PARITY.md` 发现 |
+| `native/src/core.rs` 的 `Core::connect` | `commands/acp.rs` 的 `acp_connect`（Tauri 命令） | 上游那个函数带窗口参数。步骤照抄：算环境 → 确认已安装 → `spawn_agent`。首选模式和首选配置项取自原生端自己记的选择（见下一行） |
+| `native/src/core.rs` 的 `SelectorPrefs` | `src/lib/selector-prefs-storage.ts` | 每个 agent 上次选的模式和配置项。结构相同（`modeId`、`configValues`），存的地方不同：旧版在 webview 的本地存储里，原生端在 `app_metadata` 的 `native_selector_prefs`。旧版那边对个别 agent 的旧值有修补逻辑（`healLegacyValues`），原生端没有旧值，不需要 |
+| `native/src/live.rs` | `src/contexts/` 下前端的实时消息归并逻辑 | 把 `AcpEvent` 归并成界面上的条目。现在只处理文字、思考、工具调用、权限、状态、错误、模式和配置项这几类事件，其余 30 多种事件忽略。上游新增事件类型不会让它编译失败，要靠对照 `PARITY.md` 发现 |
 
 ## 观察到的核心行为（没有改）
 

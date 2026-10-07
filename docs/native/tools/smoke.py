@@ -376,10 +376,15 @@ def check_session() -> dict:
     run.find_window()
     send = lambda text: run.link("codeg://dev/send?text=" + urllib.parse.quote(text))
 
+    result["agents_before_any_conversation"] = fake_agents()
     result["handover_ms"] = run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['agent']}")
-    time.sleep(0.5)
+    # A new conversation opens its session at once, so the model can be
+    # chosen before the first prompt.
+    result["connected_on_opening"] = run.wait_for("connected as")
+    run.link("codeg://dev/select?id=model&value=smart")
+    time.sleep(0.8)
     run.screenshot("1-new-conversation.png", shots)
-    result["agents_before_sending"] = fake_agents()
+    result["agents_with_new_conversation_open"] = fake_agents()
 
     t0 = time.monotonic()
     send("写个文件")
@@ -405,6 +410,12 @@ def check_session() -> dict:
     time.sleep(0.5)
     run.screenshot("5-stopped.png", shots)
 
+    # The agent names the model it was set to before the first prompt.
+    send("which model?")
+    result["model_turn_over"] = run.wait_for_count("[native] turn over", 3)
+    time.sleep(0.5)
+    run.screenshot("5b-model.png", shots)
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()
@@ -429,12 +440,19 @@ def check_session() -> dict:
     result["agents_after_close"] = fake_agents()
 
     # Open it again from the stored history. Reading starts no agent.
-    again = Run("session-reopen", ["codeg://session/1"], seconds=20, data=SESSION_DATA)
+    again = Run("session-reopen", ["codeg://session/1"], env=dict(os.environ, CODEG_NATIVE_DEV="1"),
+                seconds=20, data=SESSION_DATA)
     result["reopened"] = again.wait_for("[native] conversation 1 turns=")
     again.find_window()
     time.sleep(0.8)
     again.screenshot("6-reopened.png", shots)
     result["agents_while_reading"] = fake_agents()
+    # Asked to, it connects without a prompt, and comes up with the model
+    # that was chosen in the earlier session.
+    again.link("codeg://dev/connect")
+    result["connected_when_asked"] = again.wait_for("connected as")
+    time.sleep(0.8)
+    again.screenshot("6b-connected.png", shots)
     again.stop()
     return result
 

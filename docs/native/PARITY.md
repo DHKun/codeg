@@ -106,7 +106,7 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 1.1 | 连接 agent、新建会话、恢复会话 | `chat/conversation-shell`、`contexts/` | `acp_connect`、`acp_preflight`、`acp_get_session_snapshot`、`create_conversation` | `acp://event` | — | 进行中。连接、新建、恢复都已打通（Claude Code 实测，假 agent 有自动化测试）；首选模式和配置项没传，没有自动重连 |
+| 1.1 | 连接 agent、新建会话、恢复会话 | `chat/conversation-shell`、`contexts/` | `acp_connect`、`acp_preflight`、`acp_get_session_snapshot`、`create_conversation` | `acp://event` | — | 进行中。连接、新建、恢复都已打通（Claude Code 实测，假 agent 有自动化测试），连接时带上次的选择；没有自动重连 |
 | 1.2 | 多行输入框，Enter 与 Shift+Enter，提交键可配 | `chat/composer/rich-composer`、`submit-key` | — | — | 富文本输入，输入法 | 进行中。多行自动增高，Enter 发送，Shift+Enter 换行；提交键不可配 |
 | 1.3 | `@` 引用：文件、会话、agent、提交 | `chat/file-mention-menu`、`composer/reference-*`、`use-reference-search` | `list_workspace_files`、`list_all_conversations` | — | 输入框内嵌标记，弹出菜单 | 未开始 |
 | 1.4 | 斜杠命令、专家命令 | `chat/composer/composer-commands`、`experts-command-menu` | `acp_list_agent_skills`、`experts_list` | — | 弹出菜单 | 未开始 |
@@ -121,8 +121,8 @@
 | 1.13 | 权限确认 | `chat/permission-dialog` | `acp_respond_permission` | `acp://event` | — | 进行中。显示 agent 给的全部选项并回传所选；选项附带的说明（`_meta.permission`）没显示，排队的多个请求一次只显示一个 |
 | 1.14 | agent 提问与回答 | `chat/ask-question-card`、`question-dialog` | `acp_answer_question`、`get_question_settings` | `acp://event`、`question-settings://changed` | — | 未开始 |
 | 1.15 | 计划卡片与计划审批 | `chat/plan-approval-card`、`agent-plan-overlay`、`message/plan-card` | `acp_answer_plan_approval` | `acp://event` | — | 未开始 |
-| 1.16 | 模型、模式、会话配置项切换 | `chat/model-option-picker`、`mode-selector`、`session-config-selector` | `acp_set_mode`、`acp_set_config_option`、`acp_describe_agent_options` | `acp://event` | 下拉选择 | 未开始 |
-| 1.17 | agent 选择器 | `chat/agent-selector` | `acp_list_agents`、`acp_get_agent_status` | `app://acp-agents-updated` | — | 进行中。新会话的空白页上列出全部 agent 供选；没有图标、没有安装状态、不记上次的选择 |
+| 1.16 | 模型、模式、会话配置项切换 | `chat/model-option-picker`、`mode-selector`、`session-config-selector` | `acp_set_mode`、`acp_set_config_option`、`acp_describe_agent_options` | `acp://event` | 下拉选择 | 进行中。agent 报上来的模式和配置项各有一个下拉或开关，选择按 agent 记住并在下次连接时应用；选项的说明文字没显示，没有搜索，没有「推荐值」提示 |
+| 1.17 | agent 选择器 | `chat/agent-selector` | `acp_list_agents`、`acp_get_agent_status` | `app://acp-agents-updated` | — | 进行中。新会话的空白页上列出全部 agent 供选，换 agent 会重新连接；没有图标、没有安装状态、不记上次的选择 |
 | 1.18 | 5000 条消息的长会话 | `message/virtualized-message-thread`、`message-list-view` | `get_folder_conversation_turns`（分页） | — | 虚拟列表 | 未开始 |
 | 1.19 | 消息导航、用户消息折叠、回合统计 | `message/conversation-message-nav`、`collapsible-user-message`、`turn-stats`、`live-turn-stats` | `turn_timings` | — | — | 未开始 |
 | 1.20 | 上下文用量、压缩卡片 | `chat/composer-context-usage`、`message/context-compaction-card` | — | `acp://event` | — | 未开始 |
