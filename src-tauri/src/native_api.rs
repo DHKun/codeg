@@ -1,0 +1,66 @@
+//! Entry points for the native desktop shell in `native/`.
+//!
+//! The native shell links this crate and calls it in-process. Nearly all of
+//! what it needs is already `pub`. This module wraps the few pieces that are
+//! crate-private, so that their visibility never has to change in the files
+//! the upstream project maintains: one new file and one `pub mod` line are
+//! the whole footprint. Nothing here adds behaviour of its own.
+//!
+//! Each addition is listed in `docs/native/CORE_PATCHES.md`.
+
+use sea_orm::DatabaseConnection;
+
+use crate::chat_channel::manager::ChatChannelManager;
+use crate::commands::conversations::{self, ListAllConversationsOptions};
+use crate::commands::system_settings;
+use crate::models::system::SystemLanguageSettings;
+use crate::models::{AgentType, DbConversationSummary};
+use crate::web::event_bridge::EventEmitter;
+
+/// The `app_metadata` key the language settings are stored under.
+pub const SYSTEM_LANGUAGE_SETTINGS_KEY: &str = system_settings::SYSTEM_LANGUAGE_SETTINGS_KEY;
+
+/// The event announcing that the language settings changed.
+pub const LANGUAGE_SETTINGS_UPDATED_EVENT: &str = system_settings::LANGUAGE_SETTINGS_UPDATED_EVENT;
+
+/// What the conversation list can be narrowed by; all optional.
+#[derive(Default)]
+pub struct ConversationFilter {
+    pub folder_ids: Option<Vec<i32>>,
+    pub agent_type: Option<AgentType>,
+    pub search: Option<String>,
+    pub sort_by: Option<String>,
+    pub status: Option<String>,
+    pub include_children: bool,
+}
+
+/// `commands::conversations::list_all_conversations_core`: the sidebar's
+/// conversation list, including its refresh of Codex-generated titles.
+pub async fn list_all_conversations(
+    conn: &DatabaseConnection,
+    emitter: &EventEmitter,
+    chat_channel_manager: &ChatChannelManager,
+    filter: ConversationFilter,
+) -> Result<Vec<DbConversationSummary>, crate::app_error::AppCommandError> {
+    conversations::list_all_conversations_core(
+        conn,
+        emitter,
+        chat_channel_manager,
+        ListAllConversationsOptions {
+            folder_ids: filter.folder_ids,
+            agent_type: filter.agent_type,
+            search: filter.search,
+            sort_by: filter.sort_by,
+            status: filter.status,
+            include_children: filter.include_children,
+        },
+    )
+    .await
+}
+
+/// `commands::system_settings::load_system_language_settings`.
+pub async fn load_system_language_settings(
+    conn: &DatabaseConnection,
+) -> Result<SystemLanguageSettings, crate::app_error::AppCommandError> {
+    system_settings::load_system_language_settings(conn).await
+}
