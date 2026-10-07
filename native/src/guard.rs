@@ -272,7 +272,15 @@ pub unsafe fn adopt_shell_env() -> ShellEnvSource {
         }
     };
     for (key, value) in &vars {
-        std::env::set_var(key, value);
+        // A fresh probe started from this very environment, so whatever it
+        // reports is this launch's truth. A cached one came from an earlier
+        // launch: it fills in what is missing and supplies PATH, but does not
+        // override a variable this launch was explicitly given.
+        let cached_and_already_set =
+            source == ShellEnvSource::Cache && key != "PATH" && std::env::var_os(key).is_some();
+        if !cached_and_already_set {
+            std::env::set_var(key, value);
+        }
     }
     source
 }
