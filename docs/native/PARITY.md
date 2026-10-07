@@ -116,8 +116,8 @@
 | 1.8 | 代码块高亮与复制 | `ai-elements/code-block` | — | — | 语法高亮 | 未开始 |
 | 1.9 | 数学公式、mermaid 图 | `ai-elements/mermaid-block` | — | — | 先显示源码，后补渲染 | 未开始 |
 | 1.10 | 推理过程折叠 | `ai-elements/reasoning` | — | `acp://event` | — | 进行中。思考过程显示前 8 行，不能展开 |
-| 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 进行中。统一的卡片：名称、状态、输入（一行一个字段）、输出，各截到固定行数；没有按工具种类分样式，不能展开 |
-| 1.12 | 工具输出里的 diff、终端输出、搜索结果、JSON 树、文件树 | `ai-elements/terminal`、`json-tree`、`file-tree`、`message/search-results-output` | — | — | diff 视图，等宽文本 | 未开始 |
+| 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 进行中。命令、读文件、改文件、搜索、抓取各有样式，其余按字段全部显示；点标题行展开。待办列表、子 agent、提问等还没有专门的卡片，没有图标 |
+| 1.12 | 工具输出里的 diff、终端输出、搜索结果、JSON 树、文件树 | `ai-elements/terminal`、`json-tree`、`file-tree`、`message/search-results-output` | — | — | diff 视图，等宽文本 | 进行中。改文件显示逐行对比（上下文加删改，无行内对比、无高亮）；命令和搜索的输出按等宽文字显示并截断；没有 JSON 树、文件树、ANSI 颜色 |
 | 1.13 | 权限确认 | `chat/permission-dialog` | `acp_respond_permission` | `acp://event` | — | 进行中。显示 agent 给的全部选项并回传所选；选项附带的说明（`_meta.permission`）没显示，排队的多个请求一次只显示一个 |
 | 1.14 | agent 提问与回答 | `chat/ask-question-card`、`question-dialog` | `acp_answer_question`、`get_question_settings` | `acp://event`、`question-settings://changed` | — | 未开始 |
 | 1.15 | 计划卡片与计划审批 | `chat/plan-approval-card`、`agent-plan-overlay`、`message/plan-card` | `acp_answer_plan_approval` | `acp://event` | — | 未开始 |

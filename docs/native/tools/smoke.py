@@ -416,6 +416,12 @@ def check_session() -> dict:
     time.sleep(0.5)
     run.screenshot("5b-model.png", shots)
 
+    # One tool of each kind: a command, a read, a search, an edit.
+    send("run the tools")
+    result["tools_turn_over"] = run.wait_for_count("[native] turn over", 4)
+    time.sleep(0.5)
+    run.screenshot("5c-tools.png", shots)
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()
