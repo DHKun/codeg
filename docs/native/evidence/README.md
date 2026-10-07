@@ -1,0 +1,39 @@
+# 实测留档
+
+每个里程碑在真窗口里跑过之后留下的截图。只放**不含真实会话内容**的截图：用假 agent 跑出来的，或者专门为冒烟测试发的几句话。带真实会话标题的截图留在 `.native-work/raw/native/`，不进仓库。
+
+这些图都由 `docs/native/tools/smoke.py` 生成，重跑会覆盖。
+
+## phase3/
+
+阶段 3：一次完整的对话。数字见 `PROGRESS.md`。
+
+### 假 agent（`smoke.py session`，可随时重跑，不花额度）
+
+| 图 | 内容 |
+|---|---|
+| `1-new-conversation.png` | 点文件夹上的「+」之后：选 agent 的空白页，输入框已聚焦 |
+| `2-permission.png` | 发出第一句话后：用户消息、思考、流式文字、工具卡片、权限请求，发送键变成停止键 |
+| `3-allowed.png` | 点「Allow」之后：工具卡片打勾并带输出，回合结束 |
+| `4-streaming.png` | 长回答正在流式输出 |
+| `5-stopped.png` | 点停止之后 |
+| `6-reopened.png` | 关掉窗口重新启动，从历史里打开同一个会话。没有启动 agent 进程 |
+| `7-not-installed.png` | 选了一个哪里都没装的 agent：话先留着，给出安装按钮 |
+
+`6-reopened.png` 里最后一个工具卡片可能没有打勾、少一句收尾的话。这是核心记录自定义 agent 历史时的已知行为，不是界面的问题，见 `CORE_PATCHES.md`「观察到的核心行为」。
+
+### 真实的 Claude Code（`smoke.py claude`，四句很短的话，会用订阅额度）
+
+2026-10-07 跑了一次。
+
+| 图 | 内容 |
+|---|---|
+| `claude-1-not-installed.png` | 本机当时没装 `claude-agent-acp` 适配器：给出安装按钮 |
+| `claude-2-answer.png` | 装好后自动连上并发出留着的那句话，得到回答 |
+| `claude-3-permission.png` | 让它建一个文件：Claude Code 自己的三个权限选项 |
+| `claude-4-tool-done.png` | 允许之后：文件写好 |
+| `claude-5-streaming.png`、`claude-6-stopped.png` | 让它从 1 数到 300，中途停止 |
+| `claude-7-reopened.png` | 关掉重开，历史来自 Claude Code 自己的会话文件 |
+| `claude-8-resumed.png` | 接着问「我第一句问的是什么」，它答得出来：恢复的是同一个会话 |
+
+`claude-1` 到 `claude-6` 和 `claude-8` 是那一次真实运行时截的，之后界面有三处小改动没有重截（重截要再花额度）：用户消息改为原样显示而不按 Markdown 解析；工具输入改为一行一个字段；「未安装」的提示改用界面语言。`claude-7` 是改完之后重截的（只读历史，不启动 agent），`7-not-installed.png` 是改完之后的安装提示。

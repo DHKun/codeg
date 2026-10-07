@@ -8,18 +8,33 @@ machine, run against a scratch data directory.
 Checks:
   guard     a launch carrying the probe marker exits at once; a launch with
             the AppImage variables set runs as one process and keeps none of
-            them (the recursion the Tauri build fell into)
+            them (the recursion the Tauri build fell into); what one launch
+            was given (a data directory, a debug switch) does not reach the
+            next launch through the cached shell environment
   instance  a second launch hands over to the first and exits
   startup   process start to first frame and to core ready, five launches
   wayland   starts without DISPLAY; is not an X11 client
   geometry  maximise, restore, move to the other display: the app's own
             idea of its viewport follows the window, and screenshots are kept
   idle      frames committed, CPU used and memory held while sitting still
+  session   a whole conversation with the scripted agent, in the real window:
+            new conversation, send, streamed answer, tool call, permission,
+            stop, close, reopen from history. No model, no tokens.
 
 The scratch directory is .native-work/smoke-data; the first run fills it by
 importing the agents' local sessions (read-only on their side). Screenshots
 show real conversation titles, so they stay in .native-work/raw/native/ and
 are never committed. Needs kdotool and spectacle.
+
+  claude    (only when named) the same with the real Claude Code: four short
+            prompts, which use the subscription. Installs the adapter through
+            the app's own install offer if it is missing.
+
+`session` uses a directory of its own (.native-work/session-data, made anew
+on every run) that holds nothing but the scripted agent's made-up exchange,
+so its screenshots are kept in docs/native/evidence/. It needs
+`cargo build --release --example fake_agent_setup` as well, and drives the
+window with `codeg://dev/…` links (native/src/link.rs).
 """
 
 from __future__ import annotations
@@ -27,16 +42,22 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 BINARY = REPO / "native" / "target" / "release" / "codeg-native"
 DATA = REPO / ".native-work" / "smoke-data"
 RAW = REPO / ".native-work" / "raw" / "native"
+SESSION_DATA = REPO / ".native-work" / "session-data"
+SESSION_WORKSPACE = REPO / ".native-work" / "session-workspace"
+FAKE_AGENT_SETUP = REPO / "native" / "target" / "release" / "examples" / "fake_agent_setup"
+EVIDENCE = REPO / "docs" / "native" / "evidence"
 APP_ID = "codeg-native"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -49,12 +70,14 @@ def sh(cmd: list[str], timeout: float = 20) -> str:
 
 
 class Run:
-    def __init__(self, tag: str, args: list[str] | None = None, env: dict | None = None, seconds: float = 20):
+    def __init__(self, tag: str, args: list[str] | None = None, env: dict | None = None, seconds: float = 20,
+                 data: Path = DATA):
         RAW.mkdir(parents=True, exist_ok=True)
         self.log_path = RAW / f"{tag}.log"
         self.log = open(self.log_path, "wb")
+        self.data = data
         self.proc = subprocess.Popen(
-            [str(BINARY), "--data-dir", str(DATA), "--exit-after", str(seconds), *(args or [])],
+            [str(BINARY), "--data-dir", str(data), "--exit-after", str(seconds), *(args or [])],
             stdout=self.log, stderr=self.log, stdin=subprocess.DEVNULL, env=env or dict(os.environ),
         )
         self.window: str | None = None
@@ -100,10 +123,48 @@ class Run:
         lines = [l for l in self.text().splitlines() if "[native] viewport=" in l]
         return dict(re.findall(r"(\w+)=(\S+)", lines[-1].split("[native] ")[1])) if lines else {}
 
-    def screenshot(self, name: str) -> None:
+    def screenshot(self, name: str, directory: Path = RAW) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
         self.kdo("windowactivate")
         time.sleep(0.4)
-        sh(["spectacle", "-b", "-n", "-a", "-o", str(RAW / name)])
+        sh(["spectacle", "-b", "-n", "-a", "-o", str(directory / name)])
+
+    def count(self, needle: str) -> int:
+        return self.text().count(needle)
+
+    def wait_for_count(self, needle: str, count: int, timeout: float = 15) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            if self.count(needle) >= count:
+                return True
+            time.sleep(0.05)
+        return self.count(needle) >= count
+
+    def link(self, url: str) -> float:
+        """Hand a link to the running instance, as a second launch does."""
+        t0 = time.monotonic()
+        subprocess.run([str(BINARY), "--data-dir", str(self.data), url], timeout=10, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return round((time.monotonic() - t0) * 1000, 1)
+
+    def cpu_percent(self, seconds: float) -> float:
+        def ticks() -> int:
+            fields = Path(f"/proc/{self.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return int(fields[11]) + int(fields[12])
+        before, t0 = ticks(), time.monotonic()
+        time.sleep(seconds)
+        return round((ticks() - before) * 10 / (time.monotonic() - t0) / 10, 2)
+
+    def memory_mb(self) -> dict:
+        """PSS, and the part of it that is the process's own.
+
+        The rest is files mapped from disk (the binary, fonts, the GPU
+        driver's libraries), counted in proportion to how many processes
+        share them, so it moves with what else is running on the desktop.
+        """
+        rollup = Path(f"/proc/{self.proc.pid}/smaps_rollup").read_text()
+        field = lambda name: round(int(re.search(rf"{name}:\s+(\d+)", rollup)[1]) / 1024, 1)
+        return {"pss": field("Pss"), "private": field("Pss_Anon")}
 
     def stop(self) -> int | None:
         if self.proc.poll() is None:
@@ -148,11 +209,35 @@ def check_guard() -> dict:
     count = instances()
     run.stop()
     text = run.text()
+
+    # One launch's own variables must not become the next launch's. The
+    # first launch, on another directory, carries a canary and leaves the
+    # shell-environment cache behind; the second must still keep its home
+    # in its own data directory.
+    other = REPO / ".native-work" / "guard-data"
+    first = Run("guard-first", env=dict(os.environ, SMOKE_CANARY="1", CODEG_NATIVE_DEV="1"), seconds=8, data=other)
+    first.wait_for("[native] first frame")
+    time.sleep(2.5)  # long enough for the background refresh of the cache
+    first.stop()
+    cache = Path(os.environ.get("XDG_RUNTIME_DIR", "")) / "codeg-native" / "shell-env.json"
+    cached = json.loads(cache.read_text())["vars"] if cache.exists() else {}
+    leaked = sorted(key for key in cached if key.startswith("CODEG_") or key in ("SMOKE_CANARY", "WAYLAND_DEBUG"))
+    second = Run("guard-second", seconds=8)
+    second.wait_for("[native] first frame")
+    source = re.search(r"shell environment: (\w+)", second.text())
+    home = re.search(r"home in (\S+);", second.text())
+    second.stop()
+    shutil.rmtree(other, ignore_errors=True)
     return {
         "marked_launch": probe_exit,
         "instances_with_appimage_vars": count,
         "children_alive": len(children),
         "started_normally": "[native] first frame" in text,
+        "cache_entries": len(cached),
+        "cache_has_path": "PATH" in cached,
+        "leaked_into_cache": leaked,
+        "second_launch_env_source": source[1] if source else None,
+        "second_launch_home_is_its_own": bool(home) and home[1] == str(DATA),
     }
 
 
@@ -259,16 +344,214 @@ def check_idle() -> dict:
     frames = commits() - before_commits
     rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()
     pss = int(re.search(r"Pss:\s+(\d+)", rollup)[1]) / 1024
+    private = int(re.search(r"Pss_Anon:\s+(\d+)", rollup)[1]) / 1024
     rss = int(re.search(r"Rss:\s+(\d+)", rollup)[1]) / 1024
     threads = int(re.search(r"Threads:\s+(\d+)", Path(f"/proc/{pid}/status").read_text())[1])
     run.stop()
     return {"seconds": round(seconds, 1), "surface_commits": frames, "cpu_ms": used_ms,
             "cpu_percent": round(used_ms / seconds / 10, 2), "pss_mb": round(pss, 1),
-            "rss_mb": round(rss, 1), "threads": threads}
+            "private_mb": round(private, 1), "rss_mb": round(rss, 1), "threads": threads}
 
+
+def fake_agents() -> int:
+    """Scripted-agent processes started from the session scratch directory."""
+    return len(sh(["pgrep", "-f", str(SESSION_DATA / "acp-binaries")]).split())
+
+
+def check_session() -> dict:
+    if not FAKE_AGENT_SETUP.exists():
+        return {"error": f"{FAKE_AGENT_SETUP} is missing; build it with --example fake_agent_setup"}
+    shots = EVIDENCE / "phase3"
+    # A scratch directory of our own making, under .native-work.
+    shutil.rmtree(SESSION_DATA, ignore_errors=True)
+    setup = subprocess.run([str(FAKE_AGENT_SETUP), str(SESSION_DATA), str(SESSION_WORKSPACE)],
+                           capture_output=True, text=True, timeout=60, check=False)
+    made = dict(re.findall(r"(\w+)=(\S+)", setup.stdout))
+    if "folder" not in made:
+        return {"error": "the setup did not finish", "stderr": setup.stderr[-400:]}
+    result: dict = {"setup": made}
+
+    run = Run("session", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=120, data=SESSION_DATA)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    send = lambda text: run.link("codeg://dev/send?text=" + urllib.parse.quote(text))
+
+    result["handover_ms"] = run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['agent']}")
+    time.sleep(0.5)
+    run.screenshot("1-new-conversation.png", shots)
+    result["agents_before_sending"] = fake_agents()
+
+    t0 = time.monotonic()
+    send("写个文件")
+    result["permission_requested"] = run.wait_for("[native] permission requested")
+    result["send_to_permission_ms"] = round((time.monotonic() - t0) * 1000)
+    time.sleep(0.5)
+    result["agents_during"] = fake_agents()
+    run.screenshot("2-permission.png", shots)
+
+    run.link("codeg://dev/permit?option=allow")
+    result["first_turn_over"] = run.wait_for_count("[native] turn over", 1)
+    time.sleep(0.5)
+    run.screenshot("3-allowed.png", shots)
+
+    send("slow")
+    time.sleep(1.0)
+    result["cpu_percent_streaming"] = run.cpu_percent(3)
+    run.screenshot("4-streaming.png", shots)
+    t0 = time.monotonic()
+    run.link("codeg://dev/stop")
+    result["stopped"] = run.wait_for_count("[native] turn over", 2)
+    result["stop_ms"] = round((time.monotonic() - t0) * 1000)
+    time.sleep(0.5)
+    run.screenshot("5-stopped.png", shots)
+
+    time.sleep(3)
+    result["cpu_percent_after"] = run.cpu_percent(10)
+    result["memory_mb"] = run.memory_mb()
+
+    # An agent that is installed nowhere: the prompt is held, and the
+    # install is offered instead of a session being started.
+    run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['missing']}")
+    send("hi")
+    result["install_offered"] = run.wait_for("did not connect")
+    time.sleep(0.5)
+    run.screenshot("7-not-installed.png", shots)
+    result["agents_with_offer_standing"] = fake_agents()
+
+    # Close the window the way a user does: the agent must go with it.
+    run.kdo("windowclose")
+    try:
+        result["exit_code"] = run.proc.wait(10)
+    except subprocess.TimeoutExpired:
+        result["exit_code"] = "still running 10 s after the window closed"
+    run.stop()
+    time.sleep(0.5)
+    result["agents_after_close"] = fake_agents()
+
+    # Open it again from the stored history. Reading starts no agent.
+    again = Run("session-reopen", ["codeg://session/1"], seconds=20, data=SESSION_DATA)
+    result["reopened"] = again.wait_for("[native] conversation 1 turns=")
+    again.find_window()
+    time.sleep(0.8)
+    again.screenshot("6-reopened.png", shots)
+    result["agents_while_reading"] = fake_agents()
+    again.stop()
+    return result
+
+
+def claude_agents() -> int:
+    return len(sh(["pgrep", "-f", "claude-agent-acp"]).split())
+
+
+def check_claude() -> dict:
+    """The real agent. Short prompts only: each one is paid for."""
+    data, workspace = REPO / ".native-work" / "claude-data", REPO / ".native-work" / "claude-workspace"
+    shots = EVIDENCE / "phase3"
+    for scratch in (data, workspace):
+        shutil.rmtree(scratch, ignore_errors=True)
+    setup = subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(workspace)],
+                           capture_output=True, text=True, timeout=60, check=False)
+    made = dict(re.findall(r"(\w+)=(\S+)", setup.stdout))
+    if "folder" not in made:
+        return {"error": "the setup did not finish", "stderr": setup.stderr[-400:]}
+    result: dict = {"agents_before": claude_agents()}
+
+    run = Run("claude", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=600, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    send = lambda text: run.link("codeg://dev/send?text=" + urllib.parse.quote(text))
+    turns = 0
+
+    def turn_over(timeout: float) -> bool:
+        nonlocal turns
+        turns += 1
+        return run.wait_for_count("[native] turn over", turns, timeout)
+
+    run.link(f"codeg://dev/new?folder={made['folder']}&agent=claude_code")
+    t0 = time.monotonic()
+    send("Reply with exactly: ok")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not (run.count("connected as") or run.count("is not installed")):
+        time.sleep(0.1)
+    if run.count("is not installed"):
+        time.sleep(0.5)
+        run.screenshot("claude-1-not-installed.png", shots)
+        t_install = time.monotonic()
+        run.link("codeg://dev/install")
+        result["installed"] = run.wait_for("[native] installed ", 300)
+        result["install_s"] = round(time.monotonic() - t_install, 1)
+        t0 = time.monotonic()
+    result["connected"] = run.wait_for("connected as", 90)
+    result["connect_s"] = round(time.monotonic() - t0, 1)
+    result["first_answer"] = turn_over(120)
+    result["first_answer_s"] = round(time.monotonic() - t0, 1)
+    time.sleep(0.6)
+    run.screenshot("claude-2-answer.png", shots)
+    result["agents_during"] = claude_agents()
+
+    send("Create a file named a.txt containing hi")
+    asked = run.wait_for("[native] permission requested", 60)
+    result["permission_requested"] = asked
+    if asked:
+        time.sleep(0.6)
+        run.screenshot("claude-3-permission.png", shots)
+        run.link("codeg://dev/permit?option=allow_once")
+    result["tool_turn_over"] = turn_over(120)
+    result["file_written"] = (workspace / "a.txt").exists()
+    time.sleep(0.6)
+    run.screenshot("claude-4-tool-done.png", shots)
+
+    send("Count from 1 to 300, one number per line.")
+    time.sleep(4)
+    run.screenshot("claude-5-streaming.png", shots)
+    t0 = time.monotonic()
+    run.link("codeg://dev/stop")
+    result["stopped"] = turn_over(30)
+    result["stop_ms"] = round((time.monotonic() - t0) * 1000)
+    time.sleep(0.6)
+    run.screenshot("claude-6-stopped.png", shots)
+    result["memory_mb"] = run.memory_mb()
+
+    run.kdo("windowclose")
+    try:
+        result["exit_code"] = run.proc.wait(15)
+    except subprocess.TimeoutExpired:
+        result["exit_code"] = "still running 15 s after the window closed"
+    run.stop()
+    time.sleep(1)
+    result["agents_after_close"] = claude_agents()
+
+    # A new launch: the history comes from Claude Code's own session file,
+    # and the next prompt picks the same session up.
+    again = Run("claude-reopen", ["codeg://session/1"], env=dict(os.environ, CODEG_NATIVE_DEV="1"),
+                seconds=240, data=data)
+    result["reopened"] = again.wait_for("[native] conversation 1 turns=")
+    line = next((l for l in again.text().splitlines() if "[native] conversation 1 turns=" in l), "")
+    result["history"] = line.split("[native] conversation 1 ")[-1]
+    again.find_window()
+    time.sleep(0.8)
+    again.screenshot("claude-7-reopened.png", shots)
+    again.link("codeg://dev/send?text=" + urllib.parse.quote("What was the first thing I asked you? One short line."))
+    result["resumed"] = again.wait_for("connected as", 90) and again.wait_for_count("[native] turn over", 1, 120)
+    time.sleep(0.6)
+    again.screenshot("claude-8-resumed.png", shots)
+    again.kdo("windowclose")
+    try:
+        again.proc.wait(15)
+    except subprocess.TimeoutExpired:
+        pass
+    again.stop()
+    time.sleep(1)
+    result["agents_at_the_end"] = claude_agents()
+    return result
+
+
+#: Checks that cost something and so only run when asked for by name.
+OPT_IN = {"claude"}
 
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
-          "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle}
+          "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
+          "session": check_session, "claude": check_claude}
 
 
 def main() -> int:
@@ -278,7 +561,7 @@ def main() -> int:
     if instances():
         print("a codeg-native is already running; close it first")
         return 2
-    wanted = sys.argv[1:] or list(CHECKS)
+    wanted = sys.argv[1:] or [name for name in CHECKS if name not in OPT_IN]
     summary = {"data": ensure_data()}
     print(json.dumps(summary["data"], ensure_ascii=False))
     for name in wanted:
