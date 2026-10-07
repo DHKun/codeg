@@ -1,0 +1,16 @@
+[package]
+name = "spike-common"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The workload and measurements every GUI toolkit prototype shares"
+
+[dependencies]
+# Same PTY crate and version line as the core (src-tauri/Cargo.toml).
+portable-pty = "0.8"
+alacritty_terminal = "0.26"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The stream simulator runs on a tokio thread and hands chunks to the UI
+# through a callback, the way the core's events will reach the native shell.
+tokio = { version = "1", features = ["rt", "time"] }
