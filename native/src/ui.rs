@@ -8,11 +8,13 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use codeg_lib::models::system::{AppLocale, LanguageMode, SystemLanguageSettings};
-use codeg_lib::models::DbConversationSummary;
+use codeg_lib::db::entities::folder::FolderKind;
+use codeg_lib::models::{AgentType, DbConversationSummary};
 use codeg_lib::web::event_bridge::WebEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -20,8 +22,10 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Selectable as _, Siz
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::conversation::{ConversationEvent, ConversationView, Subject};
 use crate::core::{Appearance, Core, ImportSummary, Sidebar};
 use crate::i18n::{Catalog, Locale};
+use crate::link::DevCommand;
 
 const APP_ID: &str = "codeg-native";
 const ROW_HEIGHT: f32 = 34.0;
@@ -44,6 +48,11 @@ pub struct Launch {
     pub import: bool,
     /// Quit after this many seconds (for the smoke tests).
     pub exit_after: Option<f32>,
+    /// A conversation a `codeg://` link on the command line asked for.
+    pub open: Option<i32>,
+    /// Honour `codeg://dev/…` links (see `link.rs`). Off unless the process
+    /// was started with `CODEG_NATIVE_DEV=1`.
+    pub dev: bool,
 }
 
 enum Status {
@@ -67,7 +76,7 @@ enum Row {
 
 pub struct Shell {
     launch: Launch,
-    catalog: Catalog,
+    catalog: Rc<Catalog>,
     core: Option<Arc<Core>>,
     status: Status,
     page: Page,
@@ -75,6 +84,16 @@ pub struct Shell {
     rows: Vec<Row>,
     collapsed: HashSet<i32>,
     selected: Option<i32>,
+    /// The open conversation's view.
+    conversation: Option<Entity<ConversationView>>,
+    /// Views that were switched away from in the middle of a turn. They
+    /// keep their session until the turn is over, or they are opened again.
+    background: Vec<Entity<ConversationView>>,
+    /// What to show next. The view is made at the next frame, when there
+    /// is a window to make it in.
+    wanted: Option<Subject>,
+    /// A conversation asked for before the sidebar had loaded.
+    pending_open: Option<i32>,
     scroll: UniformListScrollHandle,
     language: SystemLanguageSettings,
     appearance: Appearance,
@@ -84,11 +103,21 @@ pub struct Shell {
     reload_wanted: bool,
     first_frame_logged: bool,
     logged_geometry: Option<(Size<Pixels>, f32, bool)>,
+    /// Where `run` finds the core after the window has closed.
+    booted: Booted,
     _tasks: Vec<Task<()>>,
 }
 
+type Booted = Arc<std::sync::Mutex<Option<Arc<Core>>>>;
+
 impl Shell {
-    fn new(launch: Launch, runtime: tokio::runtime::Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        launch: Launch,
+        runtime: tokio::runtime::Handle,
+        booted: Booted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let data_dir = launch.data_dir.clone();
         let boot = cx.spawn_in(window, async move |this, cx| {
             let booted = match runtime.spawn(Core::boot(data_dir)).await {
@@ -113,9 +142,10 @@ impl Shell {
                 cx.update(|cx| cx.quit());
             }));
         }
+        let pending_open = launch.open;
         Self {
             launch,
-            catalog: Catalog::load(Locale::from_environment()),
+            catalog: Rc::new(Catalog::load(Locale::from_environment())),
             core: None,
             status: Status::Booting,
             page: Page::Conversations,
@@ -123,6 +153,10 @@ impl Shell {
             rows: Vec::new(),
             collapsed: HashSet::new(),
             selected: None,
+            conversation: None,
+            background: Vec::new(),
+            wanted: None,
+            pending_open,
             scroll: UniformListScrollHandle::new(),
             language: SystemLanguageSettings::default(),
             appearance: Appearance::System,
@@ -132,6 +166,7 @@ impl Shell {
             reload_wanted: false,
             first_frame_logged: false,
             logged_geometry: None,
+            booted,
             _tasks: tasks,
         }
     }
@@ -165,12 +200,15 @@ impl Shell {
             });
             if let Ok((language, appearance)) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.apply_language(language, cx);
+                    this.apply_language(language, window, cx);
                     this.apply_appearance(appearance, window, cx);
                 });
             }
         });
         self._tasks.push(load);
+        if let Ok(mut booted) = self.booted.lock() {
+            *booted = Some(core.clone());
+        }
         self.core = Some(core);
         self.reload_sidebar(cx);
         if self.launch.import {
@@ -248,7 +286,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 match result {
-                    Ok(sidebar) => this.set_sidebar(sidebar),
+                    Ok(sidebar) => this.set_sidebar(sidebar, cx),
                     Err(error) => tracing::error!("[native] loading the sidebar failed: {error}"),
                 }
                 if std::mem::take(&mut this.reload_wanted) {
@@ -260,9 +298,151 @@ impl Shell {
         self._tasks.push(task);
     }
 
-    fn set_sidebar(&mut self, sidebar: Sidebar) {
+    /// Show conversation `id`. Before the list has loaded the request is
+    /// kept and honoured when it does.
+    pub fn open_conversation(&mut self, id: i32, cx: &mut Context<Self>) {
+        let summary = self.sidebar.conversations.iter().find(|conversation| conversation.id == id).cloned();
+        let (Some(summary), true) = (summary, self.core.is_some()) else {
+            self.pending_open = Some(id);
+            return;
+        };
+        self.pending_open = None;
+        self.selected = Some(id);
+        self.page = Page::Conversations;
+        if self.conversation.as_ref().is_some_and(|view| view.read(cx).conversation_id() == Some(id)) {
+            cx.notify();
+            return;
+        }
+        // Where the conversation ran: its own record of that, or its folder.
+        let folder = self.sidebar.folders.iter().find(|folder| folder.id == summary.folder_id);
+        let working_dir = summary.origin_cwd.clone().or_else(|| folder.map(|folder| folder.path.clone()));
+        self.wanted = Some(Subject {
+            conversation_id: Some(id),
+            folder_id: summary.folder_id,
+            working_dir,
+            agent: summary.agent_type,
+            external_id: summary.external_id,
+            title: summary.title,
+            branch: summary.git_branch,
+        });
+        cx.notify();
+    }
+
+    /// Start a conversation in `folder` that exists once its first prompt
+    /// is sent. `agent` defaults to the folder's own, then to Claude Code.
+    pub fn new_conversation(&mut self, folder: i32, agent: Option<AgentType>, cx: &mut Context<Self>) {
+        let Some(detail) = self.sidebar.folders.iter().find(|detail| detail.id == folder) else { return };
+        self.selected = None;
+        self.page = Page::Conversations;
+        self.wanted = Some(Subject {
+            conversation_id: None,
+            folder_id: folder,
+            working_dir: Some(detail.path.clone()),
+            agent: agent.or(detail.default_agent_type).unwrap_or(AgentType::ClaudeCode),
+            external_id: None,
+            title: None,
+            branch: detail.git_branch.clone(),
+        });
+        cx.notify();
+    }
+
+    /// Put the wanted conversation on screen. The view it replaces is closed
+    /// with its session, unless a turn is running in it: then it carries on
+    /// out of sight.
+    fn show_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(subject), Some(core)) = (self.wanted.take(), self.core.clone()) else { return };
+        if let Some(leaving) = self.conversation.take() {
+            if leaving.read(cx).is_busy() {
+                self.background.push(leaving);
+            }
+        }
+        let running = subject
+            .conversation_id
+            .and_then(|id| self.background.iter().position(|view| view.read(cx).conversation_id() == Some(id)));
+        if let Some(at) = running {
+            self.conversation = Some(self.background.remove(at));
+            return;
+        }
+        let choices = if subject.conversation_id.is_none() { core.agents() } else { Vec::new() };
+        let catalog = self.catalog.clone();
+        let view = cx.new(|cx| ConversationView::new(core, subject, catalog, choices, window, cx));
+        cx.subscribe(&view, Self::on_conversation_event).detach();
+        self.conversation = Some(view);
+    }
+
+    fn on_conversation_event(
+        &mut self,
+        view: Entity<ConversationView>,
+        event: &ConversationEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.conversation.as_ref() == Some(&view);
+        match event {
+            ConversationEvent::Linked(id) if visible => {
+                self.selected = Some(*id);
+                cx.notify();
+            }
+            ConversationEvent::Linked(_) => {}
+            // Out of sight and done: nothing keeps its session open now.
+            ConversationEvent::Settled => self.background.retain(|kept| kept != &view),
+        }
+    }
+
+    /// What a smoke test asked for, done the way the buttons do it.
+    pub fn run_dev_command(&mut self, command: DevCommand, cx: &mut Context<Self>) {
+        if !self.launch.dev {
+            tracing::warn!("[native] ignored a codeg://dev link: not started with CODEG_NATIVE_DEV=1");
+            return;
+        }
+        tracing::info!("[native] dev command {}", match &command {
+            DevCommand::New { .. } => "new",
+            DevCommand::Send(_) => "send",
+            DevCommand::Permit(_) => "permit",
+            DevCommand::Stop => "stop",
+            DevCommand::Install => "install",
+        });
+        match command {
+            DevCommand::New { folder, agent } => {
+                let agent = agent.as_deref().and_then(AgentType::from_wire);
+                self.new_conversation(folder, agent, cx);
+            }
+            DevCommand::Send(text) => self.with_conversation(cx, |view, cx| {
+                view.submit(text, cx);
+            }),
+            DevCommand::Permit(wanted) => self.with_conversation(cx, |view, cx| {
+                if let Some(option) = view.permission_option(&wanted) {
+                    view.answer_permission(option, cx);
+                }
+            }),
+            DevCommand::Stop => self.with_conversation(cx, |view, cx| view.stop(cx)),
+            DevCommand::Install => self.with_conversation(cx, |view, cx| view.accept_install(cx)),
+        }
+    }
+
+    fn with_conversation(
+        &mut self,
+        cx: &mut Context<Self>,
+        act: impl FnOnce(&mut ConversationView, &mut Context<ConversationView>),
+    ) {
+        if let Some(view) = &self.conversation {
+            view.update(cx, act);
+        }
+    }
+
+    fn set_sidebar(&mut self, sidebar: Sidebar, cx: &mut Context<Self>) {
         self.sidebar = sidebar;
         self.rebuild_rows();
+        if let Some(id) = self.pending_open {
+            self.open_conversation(id, cx);
+        }
+        // A conversation started here gets its title once its row exists.
+        if let Some(view) = &self.conversation {
+            let id = view.read(cx).conversation_id();
+            if let Some(row) = self.sidebar.conversations.iter().find(|row| Some(row.id) == id) {
+                let title = row.title.clone();
+                view.update(cx, |view, cx| view.set_title(title, cx));
+            }
+        }
         tracing::info!(
             "[native] sidebar folders={} conversations={} rows={}",
             self.sidebar.folders.len(),
@@ -327,20 +507,24 @@ impl Shell {
 
     // ---- preferences ------------------------------------------------------
 
-    fn apply_language(&mut self, settings: SystemLanguageSettings, cx: &mut Context<Self>) {
+    fn apply_language(&mut self, settings: SystemLanguageSettings, window: &mut Window, cx: &mut Context<Self>) {
         let locale = match settings.mode {
             LanguageMode::System => Locale::from_environment(),
             LanguageMode::Manual => locale_of(settings.language),
         };
         self.language = settings;
         if locale != self.catalog.locale() {
-            self.catalog = Catalog::load(locale);
+            self.catalog = Rc::new(Catalog::load(locale));
+            for view in self.conversation.iter().chain(&self.background) {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, window, cx));
+            }
         }
         cx.notify();
     }
 
-    fn choose_language(&mut self, settings: SystemLanguageSettings, cx: &mut Context<Self>) {
-        self.apply_language(settings.clone(), cx);
+    fn choose_language(&mut self, settings: SystemLanguageSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_language(settings.clone(), window, cx);
         if let Some(core) = self.core.clone() {
             let stored = core.spawn({
                 let core = core.clone();
@@ -416,15 +600,14 @@ impl Shell {
         let id = detail.id;
         let name: SharedString = detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into();
         let collapsed = self.collapsed.contains(&id);
-        h_flex()
+        let toggle = h_flex()
             .id(("folder", index))
-            .h(px(ROW_HEIGHT))
-            .w_full()
-            .px_3()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .gap_2()
             .items_center()
             .cursor_pointer()
-            .hover(|style| style.bg(cx.theme().accent))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed.remove(&id) {
                     this.collapsed.insert(id);
@@ -433,8 +616,27 @@ impl Shell {
                 cx.notify();
             }))
             .child(div().w_3().text_xs().text_color(cx.theme().muted_foreground).child(if collapsed { "▸" } else { "▾" }))
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name));
+        h_flex()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .pl_3()
+            .pr_1()
+            .gap_2()
+            .items_center()
+            .hover(|style| style.bg(cx.theme().accent))
+            .child(toggle)
             .child(div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(conversations.to_string()))
+            .child(
+                div().id(SharedString::from(format!("new-conversation-{id}"))).test_support().flex_none().child(
+                    Button::new(("new-conversation", index))
+                        .ghost()
+                        .xsmall()
+                        .label("+")
+                        .tooltip(self.t("Folder.sidebar.newConversation"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.new_conversation(id, None, cx))),
+                ),
+            )
             .into_any_element()
     }
 
@@ -458,11 +660,7 @@ impl Shell {
             .cursor_pointer()
             .when(selected, |row| row.bg(cx.theme().accent))
             .hover(|style| style.bg(cx.theme().accent))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(id);
-                this.page = Page::Conversations;
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id, cx)))
             .child(div().flex_none().size_2().rounded_full().bg(dot))
             .child(div().flex_1().min_w_0().truncate().text_sm().child(self.title_of(summary)))
             .child(
@@ -532,9 +730,9 @@ impl Shell {
     }
 
     fn render_conversation(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.selected.and_then(|id| self.sidebar.conversations.iter().find(|c| c.id == id));
-        let Some(summary) = selected else {
-            return v_flex()
+        match &self.conversation {
+            Some(view) => view.clone().into_any_element(),
+            None => v_flex()
                 .size_full()
                 .items_center()
                 .justify_center()
@@ -549,33 +747,8 @@ impl Shell {
                             &[("count", self.sidebar.conversations.len().into())],
                         )),
                 )
-                .into_any_element();
-        };
-        let line = |label: &str, value: String| {
-            h_flex()
-                .gap_3()
-                .child(div().w_24().flex_none().text_color(cx.theme().muted_foreground).child(label.to_string()))
-                .child(div().flex_1().min_w_0().child(value))
-        };
-        v_flex()
-            .size_full()
-            .p_6()
-            .gap_3()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(self.title_of(summary)))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .text_sm()
-                    .child(line("Agent", summary.agent_type.to_string()))
-                    .children(summary.model.clone().map(|model| line("Model", model)))
-                    .children(summary.git_branch.clone().map(|branch| line("Branch", branch)))
-                    .child(line(
-                        "",
-                        self.catalog.tf("ImportSessions.messageCount", &[("count", summary.message_count.into())]),
-                    ))
-                    .child(line("", summary.updated_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())),
-            )
-            .into_any_element()
+                .into_any_element(),
+        }
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -598,9 +771,9 @@ impl Shell {
             .small()
             .label(self.t("Language.followSystem"))
             .when(self.language.mode == LanguageMode::System, |button| button.primary())
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 let language = this.language.language;
-                this.choose_language(SystemLanguageSettings { mode: LanguageMode::System, language }, cx);
+                this.choose_language(SystemLanguageSettings { mode: LanguageMode::System, language }, window, cx);
             }));
         let languages = Locale::ALL.map(|locale| {
             let chosen = self.language.mode == LanguageMode::Manual && locale_of(self.language.language) == locale;
@@ -608,9 +781,10 @@ impl Shell {
                 .small()
                 .label(self.t(locale.name_key()))
                 .when(chosen, |button| button.primary())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.choose_language(
                         SystemLanguageSettings { mode: LanguageMode::Manual, language: app_locale(locale) },
+                        window,
                         cx,
                     );
                 }))
@@ -657,6 +831,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.on_frame(window);
+        self.show_wanted(window, cx);
         let page = match self.page {
             Page::Conversations => self.render_conversation(cx),
             Page::Settings => self.render_settings(cx),
@@ -682,8 +857,10 @@ impl Render for Shell {
 }
 
 /// Flatten folders and their conversations into the sidebar's rows: folders
-/// by most recently opened, conversations by most recently updated, folders
-/// with nothing in them left out, collapsed folders reduced to their header.
+/// by most recently opened, conversations by most recently updated,
+/// collapsed folders reduced to their header. A folder with nothing in it
+/// still has its header: that is where its first conversation is started.
+/// Chat folders are bookkeeping of the chat channels, not places to work in.
 fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>) -> Vec<Row> {
     let mut by_folder: HashMap<i32, Vec<usize>> = HashMap::new();
     for (index, conversation) in sidebar.conversations.iter().enumerate() {
@@ -695,7 +872,10 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>) -> Vec<Row> {
     let mut rows = Vec::new();
     for folder in folders {
         let id = sidebar.folders[folder].id;
-        let Some(mut conversations) = by_folder.remove(&id) else { continue };
+        let mut conversations = by_folder.remove(&id).unwrap_or_default();
+        if conversations.is_empty() && sidebar.folders[folder].kind == FolderKind::Chat {
+            continue;
+        }
         conversations.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
         rows.push(Row::Folder { folder, conversations: conversations.len() });
         if !collapsed.contains(&id) {
@@ -775,9 +955,16 @@ fn install_emoji_font(cx: &mut App) {
     }
 }
 
-/// Open the main window and run until it closes. `on_launch` receives the
-/// command lines of later launches that were handed to this instance.
-pub fn run(launch: Launch, runtime: tokio::runtime::Handle, later_launches: smol::channel::Receiver<Vec<String>>) {
+/// Open the main window and run until it closes. `later_launches` carries
+/// the command lines of launches that were handed to this instance. Returns
+/// the core, if it came up, so the caller can close what it still holds.
+pub fn run(
+    launch: Launch,
+    runtime: tokio::runtime::Handle,
+    later_launches: smol::channel::Receiver<Vec<String>>,
+) -> Option<Arc<Core>> {
+    let booted = Booted::default();
+    let slot = booted.clone();
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         install_emoji_font(cx);
@@ -788,24 +975,43 @@ pub fn run(launch: Launch, runtime: tokio::runtime::Handle, later_launches: smol
             window_min_size: Some(size(px(720.), px(480.))),
             ..Default::default()
         };
-        let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| Shell::new(launch, runtime, window, cx))
+        let (window, shell) = gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| Shell::new(launch, runtime, slot, window, cx))
         })
         .expect("open the main window");
         cx.activate(true);
+        // One window: closing it ends the application.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
-        // A second launch brings this window forward. (Its arguments will
-        // carry `codeg://` links once those are handled.)
+        // A second launch brings this window forward, and opens the
+        // conversation its `codeg://` link names, if it carries one.
         cx.spawn(async move |cx| {
             while let Ok(args) = later_launches.recv().await {
                 tracing::info!("[native] a later launch handed over {} argument(s)", args.len());
+                let open = crate::link::conversation_in_args(&args);
+                let commands = crate::link::dev_commands_in_args(&args);
                 cx.update(|cx| {
                     let _ = window.update(cx, |_, window, _| window.activate_window());
+                    shell.update(cx, |shell, cx| {
+                        if let Some(id) = open {
+                            shell.open_conversation(id, cx);
+                        }
+                        for command in commands {
+                            shell.run_dev_command(command, cx);
+                        }
+                    });
                 });
             }
         })
         .detach();
     });
+    let core = booted.lock().ok()?.take();
+    core
 }
 
 #[cfg(test)]
@@ -850,14 +1056,15 @@ mod tests {
         };
 
         // The most recently opened folder first, its newest conversation
-        // first; the folder with nothing in it does not appear.
+        // first; the folder with nothing in it keeps its header, which is
+        // where a first conversation is started from.
         let rows = flatten(&sidebar, &HashSet::new());
         let shown: Vec<String> = rows.iter().map(title_at).collect();
-        assert_eq!(shown, ["[newer:2]", "c", "b", "[older:1]", "a"]);
+        assert_eq!(shown, ["[newer:2]", "c", "b", "[empty:0]", "[older:1]", "a"]);
 
         // A collapsed folder keeps its header and its count.
         let rows = flatten(&sidebar, &HashSet::from([newer]));
         let shown: Vec<String> = rows.iter().map(title_at).collect();
-        assert_eq!(shown, ["[newer:2]", "[older:1]", "a"]);
+        assert_eq!(shown, ["[newer:2]", "[empty:0]", "[older:1]", "a"]);
     }
 }

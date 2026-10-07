@@ -1,0 +1,140 @@
+//! `codeg://` links (docs/url-scheme.md), as far as the native shell handles
+//! them yet: opening a conversation by its numeric id.
+//!
+//! Also the `codeg://dev/…` links, which exist only in this build and only
+//! work when it was started with `CODEG_NATIVE_DEV=1`. They press the
+//! window's own buttons from a script, for the smoke tests: this machine has
+//! no way to inject keystrokes into a Wayland session.
+
+/// The conversation a link asks to open, if it names one by number.
+///
+/// `codeg://session/<external id>` (an agent's own session id) is not
+/// handled yet and yields `None`.
+pub fn conversation_id(link: &str) -> Option<i32> {
+    let rest = link.strip_prefix("codeg://")?;
+    if let Some(id) = rest.strip_prefix("session/") {
+        return id.trim_end_matches('/').parse().ok();
+    }
+    let query = rest.strip_prefix("workspace")?.strip_prefix('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("conversationId="))
+        .and_then(|id| id.parse().ok())
+}
+
+/// The first link among a launch's arguments that names a conversation.
+pub fn conversation_in_args(args: &[String]) -> Option<i32> {
+    args.iter().find_map(|arg| conversation_id(arg))
+}
+
+/// Something a smoke test asks the window to do, as if the user had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevCommand {
+    /// Start a new conversation in a folder, with an agent given in its
+    /// stored form (`claude_code`, `custom:<id>`) or the folder's default.
+    New { folder: i32, agent: Option<String> },
+    /// Type this into the open conversation and send it.
+    Send(String),
+    /// Answer the pending permission request with the option of this id,
+    /// or the first of this kind (`allow` matches `allow_once`).
+    Permit(String),
+    /// Press stop.
+    Stop,
+    /// Accept the offer to install the agent's adapter.
+    Install,
+}
+
+/// `codeg://dev/new?folder=3&agent=custom:x`, `codeg://dev/send?text=hi%20there`,
+/// `codeg://dev/permit?option=allow`, `codeg://dev/stop`, `codeg://dev/install`.
+pub fn dev_command(link: &str) -> Option<DevCommand> {
+    let rest = link.strip_prefix("codeg://dev/")?;
+    let (verb, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let value = |key: &str| {
+        query.split('&').find_map(|pair| pair.split_once('=').filter(|(name, _)| *name == key).map(|(_, raw)| decode(raw)))
+    };
+    match verb.trim_end_matches('/') {
+        "new" => Some(DevCommand::New { folder: value("folder")?.parse().ok()?, agent: value("agent") }),
+        "send" => value("text").map(DevCommand::Send),
+        "permit" => value("option").map(DevCommand::Permit),
+        "stop" => Some(DevCommand::Stop),
+        "install" => Some(DevCommand::Install),
+        _ => None,
+    }
+}
+
+pub fn dev_commands_in_args(args: &[String]) -> Vec<DevCommand> {
+    args.iter().filter_map(|arg| dev_command(arg)).collect()
+}
+
+/// Percent-decoding, with `+` as a space. Bytes that do not decode are kept.
+fn decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |index: usize| bytes.get(index).and_then(|byte| (*byte as char).to_digit(16));
+        match (bytes[at], hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (b'+', ..) => {
+                out.push(b' ');
+                at += 1;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_links_carry_what_a_smoke_test_wants_done() {
+        assert_eq!(
+            dev_command("codeg://dev/new?folder=3&agent=custom:codeg-fake-agent"),
+            Some(DevCommand::New { folder: 3, agent: Some("custom:codeg-fake-agent".into()) })
+        );
+        assert_eq!(dev_command("codeg://dev/new?folder=3"), Some(DevCommand::New { folder: 3, agent: None }));
+        assert_eq!(
+            dev_command("codeg://dev/send?text=%E5%86%99%E4%B8%AA%E6%96%87%E4%BB%B6+now%21"),
+            Some(DevCommand::Send("写个文件 now!".into()))
+        );
+        assert_eq!(dev_command("codeg://dev/permit?option=allow"), Some(DevCommand::Permit("allow".into())));
+        assert_eq!(dev_command("codeg://dev/stop"), Some(DevCommand::Stop));
+        assert_eq!(dev_command("codeg://dev/install"), Some(DevCommand::Install));
+        // Not a dev link, an unknown verb, a missing argument.
+        assert_eq!(dev_command("codeg://session/3"), None);
+        assert_eq!(dev_command("codeg://dev/quit"), None);
+        assert_eq!(dev_command("codeg://dev/new"), None);
+        // A stray percent sign is text, not an error.
+        assert_eq!(dev_command("codeg://dev/send?text=100%"), Some(DevCommand::Send("100%".into())));
+    }
+
+    #[test]
+    fn the_documented_forms_resolve() {
+        assert_eq!(conversation_id("codeg://session/214"), Some(214));
+        assert_eq!(conversation_id("codeg://session/214/"), Some(214));
+        assert_eq!(conversation_id("codeg://workspace?conversationId=214"), Some(214));
+        assert_eq!(conversation_id("codeg://workspace?folderId=3&conversationId=214&agent=grok"), Some(214));
+        // Shows the workspace without changing the tab.
+        assert_eq!(conversation_id("codeg://open"), None);
+        assert_eq!(conversation_id("codeg://"), None);
+        // An agent's own session id: not handled yet.
+        assert_eq!(conversation_id("codeg://session/0193c0de-aaaa-7bbb-8ccc-ddddeeeeffff"), None);
+        assert_eq!(conversation_id("https://example.com/session/214"), None);
+    }
+
+    #[test]
+    fn a_launch_is_searched_for_its_link() {
+        let args = ["codeg-native".to_string(), "--data-dir".into(), "/x".into(), "codeg://session/7".into()];
+        assert_eq!(conversation_in_args(&args), Some(7));
+        assert_eq!(conversation_in_args(&args[..3]), None);
+    }
+}

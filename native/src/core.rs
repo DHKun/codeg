@@ -15,11 +15,14 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use codeg_lib::acp::error::AcpError;
+use codeg_lib::acp::types::PromptInputBlock;
+use codeg_lib::acp::{EventEnvelope, LiveSessionSnapshot};
 use codeg_lib::app_state::AppState;
 use codeg_lib::db::service::app_metadata_service;
 use codeg_lib::models::conversation::{ScanSessionStatus, SelectedSessionKey};
 use codeg_lib::models::system::SystemLanguageSettings;
-use codeg_lib::models::{DbConversationSummary, FolderDetail};
+use codeg_lib::models::{AgentType, DbConversationSummary, FolderDetail};
 use codeg_lib::native_api::{self, ConversationFilter};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEvent, WebEventBroadcaster};
 use tokio::sync::broadcast;
@@ -50,6 +53,29 @@ pub struct ImportSummary {
     pub skipped: u32,
     pub failed: u32,
     pub new_folders: u32,
+}
+
+/// A live session as of one instant, and everything that happens after it.
+pub struct Attached {
+    pub snapshot: LiveSessionSnapshot,
+    pub events: broadcast::Receiver<Arc<EventEnvelope>>,
+}
+
+/// Why a session could not be started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectError {
+    /// The agent's adapter is not installed. A session never installs
+    /// anything by itself; the user is offered the install.
+    NotInstalled(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectError::NotInstalled(message) | ConnectError::Other(message) => f.write_str(message),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,6 +181,40 @@ impl Core {
         let terminal_shell_config = state.connection_manager.terminal_shell_config();
         codeg_lib::commands::system_settings::apply_persisted_terminal_settings(conn, &terminal_shell_config).await;
 
+        // What sessions need running behind them.
+        //  - The lifecycle subscriber writes what happens on any connection
+        //    into the database: conversation status, the link between a
+        //    conversation and the agent's own session id, delegation results.
+        //  - The idle sweep closes connections nobody touches for a minute,
+        //    so an open conversation view has to keep touching its own.
+        //  - The scratch sweeps reclaim what crashed sessions left on disk.
+        tokio::spawn(codeg_lib::lifecycle_subscriber_task(
+            state.db.conn.clone(),
+            state.connection_manager.clone_ref(),
+            state.acp_event_bus.clone(),
+            Some(state.delegation_broker.clone()),
+        ));
+        if let Some(idle_timeout) = codeg_lib::idle_timeout_from_env() {
+            tokio::spawn(codeg_lib::idle_sweep_task(
+                state.connection_manager.clone_ref(),
+                idle_timeout,
+                std::time::Duration::from_secs(codeg_lib::SWEEP_INTERVAL_SECS),
+            ));
+        }
+        tokio::spawn(codeg_lib::scratch_sweep_task());
+        std::thread::spawn(|| {
+            let _ = std::panic::catch_unwind(|| {
+                codeg_lib::sweep_acp_binary_trash();
+                codeg_lib::sweep_acp_scratch_dirs();
+            });
+        });
+        {
+            let (conn, data_dir) = (state.db.conn.clone(), state.data_dir.clone());
+            tokio::spawn(async move {
+                let _ = codeg_lib::commands::conversations::gc_orphan_chat_dirs_core(&conn, &data_dir).await;
+            });
+        }
+
         Ok(Arc::new(Core {
             state,
             runtime: tokio::runtime::Handle::current(),
@@ -187,6 +247,15 @@ impl Core {
         .await
         .map_err(|error| error.to_string())?;
         Ok(Sidebar { folders, conversations })
+    }
+
+    /// The turns of a stored conversation, parsed from the agent's own
+    /// session file.
+    pub async fn conversation_turns(&self, id: i32) -> Result<Vec<codeg_lib::models::message::MessageTurn>, String> {
+        let (detail, _) = codeg_lib::commands::conversations::get_folder_conversation_core(&self.state.db.conn, id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(detail.turns)
     }
 
     /// Bring in every session the installed agents have on disk that is not
@@ -226,6 +295,119 @@ impl Core {
         summary.failed = result.failed;
         summary.new_folders = result.created_folders;
         Ok(summary)
+    }
+
+    // ---- sessions --------------------------------------------------------
+
+    /// Start (or, with `resume`, pick up) an agent session in `working_dir`.
+    /// Returns the connection id; the agent is still coming up when this
+    /// returns, and says so through its status events.
+    pub async fn connect(
+        &self,
+        agent: AgentType,
+        working_dir: Option<String>,
+        resume: Option<String>,
+    ) -> Result<String, ConnectError> {
+        let state = &self.state;
+        let other = |error: AcpError| ConnectError::Other(error.to_string());
+        let runtime_env = native_api::build_session_runtime_env(&state.db, agent, resume.as_deref(), &state.data_dir)
+            .await
+            .map_err(other)?;
+        native_api::verify_agent_installed(agent).await.map_err(|error| match error {
+            AcpError::SdkNotInstalled(message) => ConnectError::NotInstalled(message),
+            error => ConnectError::Other(error.to_string()),
+        })?;
+        state
+            .connection_manager
+            .spawn_agent(
+                agent,
+                working_dir,
+                resume,
+                runtime_env,
+                "main".to_string(),
+                state.emitter.clone(),
+                None,
+                Default::default(),
+            )
+            .await
+            .map_err(other)
+    }
+
+    /// The session's state now, and a subscription to what follows. Taken
+    /// under one read lock: events are emitted under the write lock, so none
+    /// can fall between the snapshot and the subscription.
+    pub async fn attach(&self, connection_id: &str) -> Option<Attached> {
+        let session = self.state.connection_manager.get_state(connection_id).await?;
+        let session = session.read().await;
+        Some(Attached { snapshot: session.to_snapshot(), events: session.event_stream().subscribe() })
+    }
+
+    /// Send a text prompt. `conversation_id` is `None` for the first prompt
+    /// of a new conversation; the id of the row it creates comes back.
+    pub async fn prompt(
+        &self,
+        connection_id: &str,
+        text: String,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+    ) -> Result<Option<i32>, String> {
+        self.state
+            .connection_manager
+            .send_prompt_linked_with_message_id(
+                &self.state.db,
+                connection_id,
+                vec![PromptInputBlock::Text { text }],
+                folder_id,
+                conversation_id,
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn cancel(&self, connection_id: &str) -> Result<(), String> {
+        self.state
+            .connection_manager
+            .cancel(&self.state.db.conn, connection_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn respond_permission(&self, connection_id: &str, request_id: &str, option_id: &str) -> Result<(), String> {
+        self.state
+            .connection_manager
+            .respond_permission(connection_id, request_id, option_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Every agent a conversation can be started with: the built-in ones
+    /// and those the user registered.
+    pub fn agents(&self) -> Vec<AgentType> {
+        codeg_lib::acp::registry::all_acp_agents()
+    }
+
+    /// Close every session and end its agent process. For shutdown.
+    pub async fn disconnect_all(&self) -> usize {
+        self.state.connection_manager.disconnect_all().await
+    }
+
+    /// Tell the idle sweep this connection is still wanted.
+    pub async fn touch(&self, connection_id: &str) -> bool {
+        self.state.connection_manager.touch(connection_id).await
+    }
+
+    pub async fn disconnect(&self, connection_id: &str) {
+        let _ = self.state.connection_manager.disconnect(connection_id).await;
+    }
+
+    /// Install an agent's adapter at the version the registry pins.
+    pub async fn install_agent(&self, agent: AgentType) -> Result<String, String> {
+        let task_id = format!("native-install-{}", std::process::id());
+        native_api::install_npx_agent(agent, task_id, &self.state.db, &self.state.emitter)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub async fn language_settings(&self) -> SystemLanguageSettings {

@@ -1,0 +1,1143 @@
+//! One conversation: the turns the agent's own session file holds, and
+//! after them whatever this view's own session with the agent adds — the
+//! prompt box, the answer as it streams, tool calls, permission requests.
+//!
+//! The view opens no session until the user sends something. Reading a
+//! stored conversation starts no agent process.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo};
+use codeg_lib::acp::EventEnvelope;
+use codeg_lib::models::message::{ContentBlock, MessageTurn, TurnRole};
+use codeg_lib::models::AgentType;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::core::{Attached, ConnectError, Core};
+use crate::i18n::Catalog;
+use crate::live::Live;
+
+/// Lines of a tool's input and output shown before the rest is cut.
+pub const INPUT_LINES: usize = 6;
+pub const OUTPUT_LINES: usize = 14;
+
+/// One thing to draw in the transcript.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    User { text: SharedString, images: usize },
+    Assistant { markdown: SharedString },
+    Thinking { text: SharedString },
+    Tool { name: SharedString, input: Option<SharedString>, output: Option<SharedString>, failed: bool, done: bool },
+    System { text: SharedString },
+}
+
+/// Turn the stored turns into transcript items: one per text, thinking or
+/// tool block, with each tool's result folded into the call it answers.
+pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    let mut calls: HashMap<String, usize> = HashMap::new();
+    for turn in turns {
+        let mut images = 0;
+        let mut texts: Vec<&str> = Vec::new();
+        for block in &turn.blocks {
+            match block {
+                ContentBlock::Text { text } if matches!(turn.role, TurnRole::Assistant) => {
+                    if !text.trim().is_empty() {
+                        items.push(Item::Assistant { markdown: text.clone().into() });
+                    }
+                }
+                ContentBlock::Text { text } => texts.push(text),
+                ContentBlock::Image { .. } | ContentBlock::ImageGeneration { .. } => images += 1,
+                ContentBlock::Thinking { text } => {
+                    if !text.trim().is_empty() {
+                        items.push(Item::Thinking { text: text.clone().into() });
+                    }
+                }
+                ContentBlock::ToolUse { tool_use_id, tool_name, input_preview, status, .. } => {
+                    if let Some(id) = tool_use_id {
+                        calls.insert(id.clone(), items.len());
+                    }
+                    items.push(Item::Tool {
+                        name: tool_name.clone().into(),
+                        input: input_preview.as_deref().map(tool_input),
+                        output: None,
+                        failed: status.as_deref() == Some("failed"),
+                        done: false,
+                    });
+                }
+                ContentBlock::ToolResult { tool_use_id, output_preview, is_error, .. } => {
+                    let shown = output_preview.as_deref().map(|text| clip(text, OUTPUT_LINES));
+                    let call = tool_use_id.as_ref().and_then(|id| calls.get(id)).copied();
+                    match call.and_then(|index| items.get_mut(index)) {
+                        Some(Item::Tool { output, failed, done, .. }) => {
+                            *output = shown;
+                            *failed = *failed || *is_error;
+                            *done = true;
+                        }
+                        // A result whose call is not on this page.
+                        _ => items.push(Item::Tool {
+                            name: "".into(),
+                            input: None,
+                            output: shown,
+                            failed: *is_error,
+                            done: true,
+                        }),
+                    }
+                }
+            }
+        }
+        let text = texts.join("\n").trim().to_string();
+        if !text.is_empty() || images > 0 {
+            match turn.role {
+                TurnRole::User => items.push(Item::User { text: text.into(), images }),
+                TurnRole::System => items.push(Item::System { text: text.into() }),
+                TurnRole::Assistant => {}
+            }
+        }
+    }
+    items
+}
+
+/// A tool call's input as shown in its card. Agents send a JSON object;
+/// its fields read better one to a line (`command: ls -la`), in the order
+/// the agent gave them, than as JSON. Anything else is shown as it came.
+/// Cut to [`INPUT_LINES`].
+pub fn tool_input(raw: &str) -> SharedString {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return clip(raw, INPUT_LINES);
+    };
+    let lines: Vec<String> = fields
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| match value {
+            serde_json::Value::String(text) => format!("{key}: {}", text.trim_end()),
+            other => format!("{key}: {other}"),
+        })
+        .collect();
+    clip(&lines.join("\n"), INPUT_LINES)
+}
+
+/// The first `lines` lines of `text`, with a mark where the rest was cut.
+pub fn clip(text: &str, lines: usize) -> SharedString {
+    let mut kept: Vec<&str> = text.lines().take(lines + 1).collect();
+    if kept.len() > lines {
+        kept.truncate(lines);
+        kept.push("…");
+    }
+    kept.join("\n").into()
+}
+
+enum Load {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// What a view is about: a stored conversation, or one that will exist once
+/// its first prompt is sent (`conversation_id` is `None` until then).
+#[derive(Clone, Debug)]
+pub struct Subject {
+    pub conversation_id: Option<i32>,
+    pub folder_id: i32,
+    pub working_dir: Option<String>,
+    pub agent: AgentType,
+    /// The agent's own id for the session, when there is one to pick up.
+    pub external_id: Option<String>,
+    pub title: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// What the window around a view needs to hear about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationEvent {
+    /// A new conversation got its row in the database.
+    Linked(i32),
+    /// The turn that was running is over.
+    Settled,
+}
+
+/// Where the view's own session stands, as far as the view drives it. Once
+/// a connection exists its status comes from the session itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Connecting,
+    /// The agent's adapter is missing; the user is offered the install.
+    NotInstalled(SharedString),
+    Installing,
+}
+
+/// A session this view opened. Dropping it closes the session, so a view
+/// that goes away never leaves an agent process behind.
+struct Connection {
+    id: String,
+    core: Arc<Core>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let (core, id) = (self.core.clone(), std::mem::take(&mut self.id));
+        self.core.spawn(async move { core.disconnect(&id).await });
+    }
+}
+
+enum Incoming {
+    Event(Arc<EventEnvelope>),
+    /// The view fell so far behind that the core dropped events.
+    Lagged,
+    Closed,
+}
+
+/// The assistant text being streamed, parsed as it grows instead of from
+/// the start on every chunk.
+struct Streaming {
+    /// Index into the live items.
+    at: usize,
+    view: Entity<TextViewState>,
+    pushed: usize,
+}
+
+/// How often an open session tells the core it is still wanted. The core
+/// closes a connection nobody has touched for a minute.
+const HEARTBEAT: Duration = Duration::from_secs(20);
+/// Events arrive far faster than frames; they are applied in batches this
+/// far apart so a burst costs one layout.
+const BATCH: Duration = Duration::from_millis(30);
+
+pub struct ConversationView {
+    core: Arc<Core>,
+    subject: Subject,
+    catalog: Rc<Catalog>,
+    /// Agents a conversation that has not started yet can still switch to.
+    choices: Vec<AgentType>,
+    /// The turns the agent's session file holds.
+    history: Vec<Item>,
+    /// What this view's own sessions have added since.
+    live: Live,
+    stream: Option<Streaming>,
+    list: ListState,
+    load: Load,
+    composer: Entity<TextareaState>,
+    phase: Phase,
+    connection: Option<Connection>,
+    /// Sent before the session was up; goes out as soon as it is.
+    queued: Option<String>,
+    /// Something the view itself could not do (connect, send, answer).
+    failure: Option<SharedString>,
+    _load: Task<()>,
+    _pump: Option<Task<()>>,
+    _heartbeat: Option<Task<()>>,
+    _composer: Subscription,
+}
+
+impl EventEmitter<ConversationEvent> for ConversationView {}
+
+impl ConversationView {
+    pub fn new(
+        core: Arc<Core>,
+        subject: Subject,
+        catalog: Rc<Catalog>,
+        choices: Vec<AgentType>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let load = match subject.conversation_id {
+            Some(id) => Self::load_history(core.clone(), id, cx),
+            None => Task::ready(()),
+        };
+        let placeholder = catalog.t("Folder.chat.messageInput.askAnything");
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(placeholder).auto_grow(2, 10).submit_on_enter(true)
+        });
+        // Enter sends; Shift+Enter is a new line, which the input handles.
+        let on_enter = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = event {
+                this.send(window, cx);
+            }
+        });
+        composer.update(cx, |state, cx| state.focus(window, cx));
+        Self {
+            core,
+            load: if subject.conversation_id.is_some() { Load::Loading } else { Load::Ready },
+            subject,
+            catalog,
+            choices,
+            history: Vec::new(),
+            live: Live::default(),
+            stream: None,
+            // Opens on the latest turn, as a chat does.
+            list: ListState::new(0, ListAlignment::Bottom, px(1000.)),
+            composer,
+            phase: Phase::Idle,
+            connection: None,
+            queued: None,
+            failure: None,
+            _load: load,
+            _pump: None,
+            _heartbeat: None,
+            _composer: on_enter,
+        }
+    }
+
+    fn load_history(core: Arc<Core>, id: i32, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let loaded = core.spawn({
+                let core = core.clone();
+                async move { core.conversation_turns(id).await }
+            });
+            let result = match loaded.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(turns) => {
+                        this.history = items_from_turns(&turns);
+                        this.list.reset(this.history.len() + this.live.items.len());
+                        this.load = Load::Ready;
+                        tracing::info!("[native] conversation {id} turns={} items={}", turns.len(), this.history.len());
+                    }
+                    Err(error) => {
+                        tracing::error!("[native] conversation {id} did not load: {error}");
+                        this.load = Load::Failed(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+    }
+
+    pub fn set_catalog(&mut self, catalog: Rc<Catalog>, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = catalog.t("Folder.chat.messageInput.askAnything");
+        self.composer.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+        self.catalog = catalog;
+        cx.notify();
+    }
+
+    pub fn conversation_id(&self) -> Option<i32> {
+        self.subject.conversation_id
+    }
+
+    /// The row's title, once the sidebar knows it.
+    pub fn set_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+        if self.subject.title != title {
+            self.subject.title = title;
+            cx.notify();
+        }
+    }
+
+    /// Everything on screen, oldest first.
+    pub fn transcript(&self) -> Vec<Item> {
+        self.history.iter().chain(&self.live.items).cloned().collect()
+    }
+
+    /// The option ids of the permission request waiting for an answer.
+    pub fn permission_options(&self) -> Vec<String> {
+        let options = self.live.permission.iter().flat_map(|permission| &permission.options);
+        options.map(|option| option.option_id.clone()).collect()
+    }
+
+    /// A turn is running, or about to: closing the view now would cut it off.
+    pub fn is_busy(&self) -> bool {
+        self.live.turn_active || self.queued.is_some() || matches!(self.phase, Phase::Connecting | Phase::Installing)
+    }
+
+    fn t(&self, key: &str) -> SharedString {
+        self.catalog.t(key).into()
+    }
+
+    fn title(&self) -> SharedString {
+        match self.subject.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+            Some(title) => title.to_string().into(),
+            None if self.subject.conversation_id.is_none() => self.t("Folder.sidebar.newConversation"),
+            None => self.t("ImportSessions.untitled"),
+        }
+    }
+
+    /// Nothing has been said and nothing is on its way.
+    fn untouched(&self) -> bool {
+        self.subject.conversation_id.is_none()
+            && self.connection.is_none()
+            && self.phase == Phase::Idle
+            && self.live.items.is_empty()
+            && self.queued.is_none()
+    }
+
+    // ---- the session ------------------------------------------------------
+
+    /// Send what is in the composer.
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        if self.submit(text, cx) {
+            self.composer.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    /// Send `text` as the next prompt, opening the session first if there is
+    /// none. Returns whether it was taken: not while a turn is running.
+    pub fn submit(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let text = text.trim().to_string();
+        if text.is_empty() || self.is_busy() {
+            return false;
+        }
+        self.failure = None;
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+        if self.connection.is_some() && self.live.status != Some(ConnectionStatus::Disconnected) {
+            self.prompt(text, cx);
+        } else {
+            self.queued = Some(text);
+            self.connect(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Connecting;
+        self.close_session();
+        let core = self.core.clone();
+        let (agent, working_dir) = (self.subject.agent, self.subject.working_dir.clone());
+        // Pick up where the last session left off, if there was one.
+        let resume = self.live.session_id.clone().or_else(|| self.subject.external_id.clone());
+        cx.spawn(async move |this, cx| {
+            let opened = core.spawn({
+                let core = core.clone();
+                async move {
+                    let id = core.connect(agent, working_dir, resume).await?;
+                    match core.attach(&id).await {
+                        Some(attached) => Ok((id, attached)),
+                        None => {
+                            core.disconnect(&id).await;
+                            Err(ConnectError::Other("the session closed as it opened".into()))
+                        }
+                    }
+                }
+            });
+            let result = match opened.await {
+                Ok(result) => result,
+                Err(error) => Err(ConnectError::Other(error.to_string())),
+            };
+            let opened = result.as_ref().ok().map(|(id, _)| id.clone());
+            let shown = this.update(cx, |this, cx| match result {
+                Ok((id, attached)) => this.attached(id, attached, cx),
+                Err(error) => {
+                    tracing::warn!("[native] {} did not connect: {error}", this.subject.agent);
+                    match error {
+                        ConnectError::NotInstalled(message) => this.phase = Phase::NotInstalled(message.into()),
+                        ConnectError::Other(message) => {
+                            this.phase = Phase::Idle;
+                            this.failure = Some(message.into());
+                            // Hand the text back rather than lose it.
+                            this.queued = None;
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+            // The view went away while its session was opening: nobody is
+            // left to close it.
+            if let (Err(_), Some(id)) = (shown, opened) {
+                core.spawn({
+                    let core = core.clone();
+                    async move { core.disconnect(&id).await }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn attached(&mut self, id: String, attached: Attached, cx: &mut Context<Self>) {
+        tracing::info!("[native] {} connected as {id}", self.subject.agent);
+        self.phase = Phase::Idle;
+        // What earlier sessions of this view showed stays on screen.
+        self.history.append(&mut self.live.items);
+        self.stream = None;
+        self.live = Live::from_snapshot(&attached.snapshot);
+        self.list.reset(self.history.len() + self.live.items.len());
+        self.connection = Some(Connection { id: id.clone(), core: self.core.clone() });
+        self.pump(attached, cx);
+
+        let core = self.core.clone();
+        self._heartbeat = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(HEARTBEAT).await;
+            let alive = core.spawn({
+                let (core, id) = (core.clone(), id.clone());
+                async move { core.touch(&id).await }
+            });
+            if !alive.await.unwrap_or(false) || this.upgrade().is_none() {
+                break;
+            }
+        }));
+        self.after_events(false, cx);
+    }
+
+    /// Carry the session's events from the core's runtime to this view.
+    fn pump(&mut self, attached: Attached, cx: &mut Context<Self>) {
+        let mut events = attached.events;
+        let (forward, incoming) = smol::channel::unbounded::<Incoming>();
+        self.core.spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                let (next, last) = match events.recv().await {
+                    Ok(envelope) => (Incoming::Event(envelope), false),
+                    Err(RecvError::Lagged(_)) => (Incoming::Lagged, true),
+                    Err(RecvError::Closed) => (Incoming::Closed, true),
+                };
+                if forward.send(next).await.is_err() || last {
+                    break;
+                }
+            }
+        });
+        self._pump = Some(cx.spawn(async move |this, cx| {
+            while let Ok(first) = incoming.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = incoming.try_recv() {
+                    batch.push(next);
+                }
+                if this.update(cx, |this, cx| this.on_incoming(batch, cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(BATCH).await;
+            }
+        }));
+    }
+
+    fn on_incoming(&mut self, batch: Vec<Incoming>, cx: &mut Context<Self>) {
+        let was_active = self.live.turn_active;
+        let was_asked = self.live.permission.is_some();
+        let before = self.live.items.len();
+        for incoming in batch {
+            match incoming {
+                Incoming::Event(envelope) => {
+                    self.live.apply(&envelope.payload);
+                }
+                Incoming::Lagged => {
+                    tracing::warn!("[native] fell behind the session's events; catching up from its state");
+                    self.catch_up(cx);
+                }
+                Incoming::Closed => {
+                    // The session is gone (closed for idleness, or the agent
+                    // exited). The next prompt opens a new one and resumes.
+                    self.close_session();
+                    self.live.status = Some(ConnectionStatus::Disconnected);
+                    self.live.turn_active = false;
+                    self.live.permission = None;
+                }
+            }
+        }
+        // Counts only: what is said in a conversation stays out of the log.
+        if let (false, Some(permission)) = (was_asked, &self.live.permission) {
+            tracing::info!("[native] permission requested, {} option(s)", permission.options.len());
+        }
+        if was_active && !self.live.turn_active {
+            tracing::info!("[native] turn over, {} item(s) this session", self.live.items.len());
+        }
+        self.sync_list(before);
+        self.after_events(was_active, cx);
+    }
+
+    /// The list has one row per item; keep it so after the items changed.
+    fn sync_list(&mut self, before: usize) {
+        let (stored, now) = (self.history.len(), self.live.items.len());
+        if let Some(from) = self.live.take_changed() {
+            let upto = before.min(now);
+            if from < upto {
+                self.list.remeasure_items(stored + from..stored + upto);
+            }
+        }
+        if now >= before {
+            self.list.splice(stored + before..stored + before, now - before);
+        } else {
+            self.list.splice(stored + now..stored + before, 0);
+        }
+    }
+
+    /// What follows from the session's state having moved.
+    fn after_events(&mut self, was_active: bool, cx: &mut Context<Self>) {
+        self.sync_stream(cx);
+        if let Some(id) = self.live.conversation_id.filter(|id| self.subject.conversation_id != Some(*id)) {
+            self.subject.conversation_id = Some(id);
+            cx.emit(ConversationEvent::Linked(id));
+        }
+        if self.live.status == Some(ConnectionStatus::Connected) {
+            if let Some(text) = self.queued.take() {
+                self.prompt(text, cx);
+            }
+        }
+        if was_active && !self.live.turn_active {
+            cx.emit(ConversationEvent::Settled);
+        }
+        cx.notify();
+    }
+
+    fn sync_stream(&mut self, cx: &mut Context<Self>) {
+        let streaming = match self.live.items.last() {
+            Some(Item::Assistant { markdown }) if self.live.streaming_text() => Some(markdown.clone()),
+            _ => None,
+        };
+        let Some(markdown) = streaming else {
+            self.stream = None;
+            return;
+        };
+        let at = self.live.items.len() - 1;
+        if self.stream.as_ref().is_none_or(|stream| stream.at != at || stream.pushed > markdown.len()) {
+            self.stream = Some(Streaming { at, view: cx.new(|cx| TextViewState::markdown("", cx)), pushed: 0 });
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            if let Some(more) = markdown.get(stream.pushed..).filter(|more| !more.is_empty()) {
+                stream.view.update(cx, |state, cx| state.push_str(more, cx));
+                stream.pushed = markdown.len();
+            }
+        }
+    }
+
+    fn catch_up(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let attached = core.spawn({
+                let core = core.clone();
+                async move { core.attach(&id).await }
+            });
+            let Ok(Some(attached)) = attached.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let was_active = this.live.turn_active;
+                let before = this.live.items.len();
+                this.stream = None;
+                this.live.resync(&attached.snapshot);
+                this.sync_list(before);
+                this.pump(attached, cx);
+                this.after_events(was_active, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn close_session(&mut self) {
+        self._pump = None;
+        self._heartbeat = None;
+        self.connection = None;
+    }
+
+    fn prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
+        let core = self.core.clone();
+        let (folder, conversation) = (self.subject.folder_id, self.subject.conversation_id);
+        cx.spawn(async move |this, cx| {
+            let sent = core.spawn({
+                let core = core.clone();
+                async move { core.prompt(&id, text, Some(folder), conversation).await }
+            });
+            let result = match sent.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(id)) if this.subject.conversation_id != Some(id) => {
+                        this.subject.conversation_id = Some(id);
+                        cx.emit(ConversationEvent::Linked(id));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!("[native] the prompt was not sent: {error}");
+                        this.failure = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Stop the turn that is running.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        // Not sent yet: there is nothing to stop but the intention.
+        if self.queued.take().is_some() {
+            cx.notify();
+        }
+        let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
+        self.call(cx, move |core| async move { core.cancel(&id).await });
+    }
+
+    /// The pending request's option with this id, or failing that the first
+    /// of this kind (`allow_once`) or family of kinds (`allow`). Agents name
+    /// their options differently; a script can only know the kind it wants.
+    pub fn permission_option(&self, wanted: &str) -> Option<String> {
+        let options = &self.live.permission.as_ref()?.options;
+        let by = |matches: &dyn Fn(&PermissionOptionInfo) -> bool| {
+            options.iter().find(|option| matches(option)).map(|option| option.option_id.clone())
+        };
+        by(&|option| option.option_id == wanted)
+            .or_else(|| by(&|option| option.kind == wanted))
+            .or_else(|| by(&|option| option.kind.starts_with(wanted)))
+    }
+
+    /// Answer the pending permission request with one of its options.
+    pub fn answer_permission(&mut self, option_id: String, cx: &mut Context<Self>) {
+        let (Some(connection), Some(permission)) = (&self.connection, &self.live.permission) else { return };
+        let (id, request) = (connection.id.clone(), permission.request_id.clone());
+        self.call(cx, move |core| async move { core.respond_permission(&id, &request, &option_id).await });
+    }
+
+    /// Run a core call whose only news is failure.
+    fn call<F>(&mut self, cx: &mut Context<Self>, call: impl FnOnce(Arc<Core>) -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let done = self.core.spawn(call(self.core.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = match done.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.failure = Some(error.into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Take up the offer to install the agent's adapter, if one is standing.
+    pub fn accept_install(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::NotInstalled(_)) {
+            self.install(cx);
+        }
+    }
+
+    /// Install the agent's adapter, then carry on with what was being sent.
+    fn install(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Installing;
+        let core = self.core.clone();
+        let agent = self.subject.agent;
+        cx.spawn(async move |this, cx| {
+            let installed = core.spawn({
+                let core = core.clone();
+                async move { core.install_agent(agent).await }
+            });
+            let result = match installed.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(version) => {
+                    tracing::info!("[native] installed {agent} {version}");
+                    this.connect(cx);
+                }
+                Err(error) => {
+                    tracing::error!("[native] installing {agent} failed: {error}");
+                    this.phase = Phase::Idle;
+                    this.queued = None;
+                    this.failure = Some(error.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- rendering --------------------------------------------------------
+
+    fn render_item(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let stored = self.history.len();
+        let item = if index < stored { self.history.get(index) } else { self.live.items.get(index - stored) };
+        let Some(item) = item else { return div().into_any_element() };
+        let streaming = self.stream.as_ref().filter(|stream| index >= stored && stream.at == index - stored);
+        let theme = cx.theme();
+        let body = match item {
+            Item::User { text, images } => v_flex()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .bg(theme.accent)
+                // What the user typed, as typed: line breaks kept, Markdown
+                // syntax not interpreted.
+                .child(div().child(text.clone()))
+                .when(*images > 0, |bubble| {
+                    bubble.child(div().text_xs().text_color(theme.muted_foreground).child(format!("🖼 × {images}")))
+                })
+                .into_any_element(),
+            Item::Assistant { markdown } => match streaming {
+                Some(stream) => TextView::new(&stream.view).into_any_element(),
+                None => TextView::markdown(("assistant", index), markdown.clone()).into_any_element(),
+            },
+            Item::Thinking { text } => div()
+                .pl_3()
+                .border_l_2()
+                .border_color(theme.border)
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(clip(text, 8))
+                .into_any_element(),
+            Item::System { text } => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(clip(text, 4))
+                .into_any_element(),
+            Item::Tool { name, input, output, failed, done } => {
+                let mark = match (*failed, *done) {
+                    (true, _) => ("✗", theme.danger),
+                    (false, true) => ("✓", theme.success),
+                    (false, false) => ("…", theme.muted_foreground),
+                };
+                let mono = theme.mono_font_family.clone();
+                let pane = |text: &SharedString, color: Hsla| {
+                    div().font_family(mono.clone()).text_xs().text_color(color).child(text.clone())
+                };
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().text_color(mark.1).child(mark.0))
+                            .child(div().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).child(name.clone())),
+                    )
+                    .children(input.as_ref().map(|text| pane(text, theme.foreground)))
+                    .children(output.as_ref().map(|text| {
+                        div().pt_1().border_t_1().border_color(theme.border).child(pane(text, theme.muted_foreground))
+                    }))
+                    .into_any_element()
+            }
+        };
+        div().w_full().px_6().py_2().child(body).into_any_element()
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .flex_none()
+            .h_10()
+            .px_6()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.subject.agent.to_string()),
+            )
+            .children(self.subject.branch.clone().map(|branch| {
+                div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(branch)
+            }))
+    }
+
+    /// Before the first prompt of a new conversation: which agent to ask.
+    fn render_agent_choice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let agents = self.choices.iter().enumerate().map(|(index, agent)| {
+            let agent = *agent;
+            Button::new(("agent", index))
+                .small()
+                .label(agent.to_string())
+                .when(agent == self.subject.agent, |button| button.primary())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.subject.agent = agent;
+                    cx.notify();
+                }))
+        });
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .p_6()
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(self.t("Folder.sidebar.newConversation")))
+            .child(h_flex().gap_2().flex_wrap().justify_center().max_w(px(720.)).children(agents))
+            .into_any_element()
+    }
+
+    fn render_permission(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let permission = self.live.permission.as_ref()?;
+        let options = permission.options.iter().enumerate().map(|(index, option)| {
+            let id = option.option_id.clone();
+            div().id(SharedString::from(format!("permission-{}", option.option_id))).test_support().child(
+                Button::new(("permission", index))
+                    .small()
+                    .label(option.name.clone())
+                    .when(option.kind.starts_with("allow"), |button| button.primary())
+                    .on_click(cx.listener(move |this, _, _, cx| this.answer_permission(id.clone(), cx))),
+            )
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().warning)
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(permission.title.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(self.t("Folder.chat.permissionDialog.subtitle")),
+                        ),
+                )
+                .child(h_flex().gap_2().flex_wrap().children(options))
+                .into_any_element(),
+        )
+    }
+
+    fn render_install(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (message, installing) = match &self.phase {
+            Phase::NotInstalled(message) => (message.clone(), false),
+            Phase::Installing => (self.t("McpSettings.actions.installing"), true),
+            _ => return None,
+        };
+        Some(
+            h_flex()
+                .gap_3()
+                .p_3()
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(div().flex_1().min_w_0().text_sm().child(message))
+                .child(
+                    div().id("install-agent").test_support().child(
+                        Button::new("install")
+                            .small()
+                            .primary()
+                            .loading(installing)
+                            .label(self.t("AcpAgentSettings.actions.install"))
+                            .on_click(cx.listener(|this, _, _, cx| this.accept_install(cx))),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The line under the composer: what the session is doing.
+    fn session_line(&self, cx: &mut Context<Self>) -> (SharedString, Hsla) {
+        let theme = cx.theme();
+        if let Some(failure) = self.failure.clone().or_else(|| self.live.error.clone().map(Into::into)) {
+            return (failure, theme.danger);
+        }
+        let key = match (&self.phase, &self.live.status) {
+            (Phase::Connecting, _) | (_, Some(ConnectionStatus::Connecting)) => "Folder.chat.chatInput.connecting",
+            (Phase::Installing, _) => "McpSettings.actions.installing",
+            (Phase::NotInstalled(_), _) => "Folder.chat.agentSelector.notInstalled",
+            (_, Some(ConnectionStatus::Prompting)) => "Folder.chat.reasoning.thinking",
+            (_, Some(ConnectionStatus::Connected)) => "Folder.statusBar.connection.connected",
+            (_, Some(ConnectionStatus::Error)) => "Folder.chat.connectionLifecycle.errors.connectionFailed",
+            (_, Some(ConnectionStatus::Disconnected)) | (_, None) => "Folder.statusBar.connection.disconnected",
+        };
+        (self.t(key), theme.muted_foreground)
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (line, color) = self.session_line(cx);
+        let running = self.live.turn_active || self.queued.is_some();
+        let button = if running {
+            div().id("stop-button").test_support().child(
+                Button::new("stop")
+                    .danger()
+                    .label(self.t("Folder.chat.asyncTasks.stop"))
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+            )
+        } else {
+            div().id("send-button").test_support().child(
+                Button::new("send")
+                    .primary()
+                    .label(self.t("Folder.chat.messageInput.send"))
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+            )
+        };
+        v_flex()
+            .flex_none()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            // Sent, and waiting for the session to come up.
+            .children(self.queued.clone().map(|text| {
+                div().p_3().rounded_lg().bg(cx.theme().accent).opacity(0.6).text_sm().child(clip(&text, 4))
+            }))
+            .children(self.render_install(cx))
+            .children(self.render_permission(cx))
+            .child(div().id("composer").test_support().child(Textarea::new(&self.composer)))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(color).child(line))
+                    .child(button),
+            )
+    }
+
+    fn notice(&self, text: String, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .p_6()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(text)
+            .into_any_element()
+    }
+}
+
+impl Render for ConversationView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.history.is_empty() && self.live.items.is_empty();
+        let body = match &self.load {
+            Load::Loading => self.notice(self.catalog.t("SystemSettings.loading"), cx),
+            Load::Failed(error) => self.notice(error.clone(), cx),
+            Load::Ready if self.untouched() => self.render_agent_choice(cx),
+            Load::Ready if empty => div().flex_1().into_any_element(),
+            Load::Ready => list(self.list.clone(), cx.processor(Self::render_item))
+                .w_full()
+                .flex_1()
+                .into_any_element(),
+        };
+        v_flex().size_full().child(self.render_header(cx)).child(body).child(self.render_composer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Named imports: a glob would bring in gpui's `test` macro, which
+    // shadows the built-in `#[test]`.
+    use super::{items_from_turns, tool_input, Item, INPUT_LINES, OUTPUT_LINES};
+    use codeg_lib::models::message::{ContentBlock, MessageTurn, TurnRole};
+
+    fn turn(role: TurnRole, blocks: Vec<ContentBlock>) -> MessageTurn {
+        MessageTurn {
+            id: "t".into(),
+            role,
+            blocks,
+            timestamp: chrono::Utc::now(),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+        }
+    }
+
+    fn text(value: &str) -> ContentBlock {
+        ContentBlock::Text { text: value.into() }
+    }
+
+    #[test]
+    fn a_tool_result_is_folded_into_the_call_it_answers() {
+        let turns = [
+            turn(TurnRole::User, vec![text("列出文件")]),
+            turn(
+                TurnRole::Assistant,
+                vec![
+                    ContentBlock::Thinking { text: "先看目录".into() },
+                    text("我来看一下。"),
+                    ContentBlock::ToolUse {
+                        tool_use_id: Some("call-1".into()),
+                        tool_name: "Bash".into(),
+                        input_preview: Some(r#"{"command":"ls"}"#.into()),
+                        status: None,
+                        meta: None,
+                    },
+                ],
+            ),
+            // The result arrives in a later turn, as the agents record it.
+            turn(
+                TurnRole::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: Some("call-1".into()),
+                    output_preview: Some("a.rs\nb.rs".into()),
+                    is_error: false,
+                    agent_stats: None,
+                    images: vec![],
+                }],
+            ),
+            turn(TurnRole::Assistant, vec![text("有两个文件。")]),
+        ];
+        let items = items_from_turns(&turns);
+        assert_eq!(
+            items,
+            [
+                Item::User { text: "列出文件".into(), images: 0 },
+                Item::Thinking { text: "先看目录".into() },
+                Item::Assistant { markdown: "我来看一下。".into() },
+                Item::Tool {
+                    name: "Bash".into(),
+                    input: Some("command: ls".into()),
+                    output: Some("a.rs\nb.rs".into()),
+                    failed: false,
+                    done: true,
+                },
+                Item::Assistant { markdown: "有两个文件。".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_input_is_shown_field_by_field() {
+        assert_eq!(
+            tool_input(r#"{"file_path":"/w/a.txt","content":"hi\n","limit":3,"all":false,"cwd":null}"#).as_ref(),
+            // In the agent's own order, nulls left out.
+            "file_path: /w/a.txt\ncontent: hi\nlimit: 3\nall: false"
+        );
+        // A long field is cut like any other text.
+        let script = serde_json::json!({ "command": (0..20).map(|n| format!("echo {n}")).collect::<Vec<_>>().join("\n") });
+        let shown = tool_input(&script.to_string());
+        assert_eq!(shown.lines().count(), INPUT_LINES + 1);
+        assert!(shown.starts_with("command: echo 0\necho 1") && shown.ends_with('…'));
+        // Not an object: as it came.
+        assert_eq!(tool_input("ls -la").as_ref(), "ls -la");
+        assert_eq!(tool_input("[1,2]").as_ref(), "[1,2]");
+    }
+
+    #[test]
+    fn long_tool_text_is_cut_and_a_failed_result_marks_the_call() {
+        let long: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        let turns = [turn(
+            TurnRole::Assistant,
+            vec![
+                ContentBlock::ToolUse {
+                    tool_use_id: Some("c".into()),
+                    tool_name: "Read".into(),
+                    input_preview: Some(long.clone()),
+                    status: None,
+                    meta: None,
+                },
+                ContentBlock::ToolResult {
+                    tool_use_id: Some("c".into()),
+                    output_preview: Some(long),
+                    is_error: true,
+                    agent_stats: None,
+                    images: vec![],
+                },
+            ],
+        )];
+        let items = items_from_turns(&turns);
+        let [Item::Tool { input: Some(input), output: Some(output), failed, done, .. }] = items.as_slice() else {
+            panic!("one tool item expected, got {items:?}");
+        };
+        assert_eq!(input.lines().count(), INPUT_LINES + 1);
+        assert_eq!(output.lines().count(), OUTPUT_LINES + 1);
+        assert!(input.ends_with('…') && output.ends_with('…'));
+        assert!(*failed && *done);
+    }
+}

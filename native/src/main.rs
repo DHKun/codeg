@@ -1,14 +1,10 @@
-//! Codeg's native desktop shell: gpui over the codeg core, no webview.
+//! The startup sequence of Codeg's native desktop shell.
 //!
 //! Startup order matters and is documented in docs/native/ARCHITECTURE.md.
 //! Everything that touches the process environment happens here, in `main`,
 //! while there is still only one thread.
 
-mod core;
-mod guard;
-mod i18n;
-mod instance;
-mod ui;
+use codeg_native::{guard, instance, link, ui};
 
 use std::hash::{Hash as _, Hasher as _};
 use std::path::PathBuf;
@@ -41,8 +37,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 let seconds = iter.next().ok_or("--exit-after needs a number of seconds")?;
                 options.exit_after = Some(seconds.parse().map_err(|_| format!("not a number: {seconds}"))?);
             }
-            // Links are handled once conversations can be opened; accepted
-            // now so the scheme handler can already point here.
+            // Read separately, by `link::conversation_in_args`.
             link if link.starts_with("codeg://") => {}
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -133,9 +128,10 @@ fn main() -> ExitCode {
 
     let _log_guard = codeg_lib::logging::init::init_desktop();
     tracing::info!(
-        "[native] codeg-native {} starting; data in {}; shell environment: {shell_env:?}",
+        "[native] codeg-native {} starting; data in {}; home in {}; shell environment: {shell_env:?}",
         env!("CARGO_PKG_VERSION"),
-        data_dir.display()
+        data_dir.display(),
+        std::env::var_os("CODEG_HOME").map(PathBuf::from).unwrap_or_default().display()
     );
     if shell_env == guard::ShellEnvSource::Cache {
         guard::refresh_shell_env_cache();
@@ -148,11 +144,23 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    ui::run(
-        ui::Launch { data_dir, import: options.import, exit_after: options.exit_after },
+    let dev = std::env::var_os("CODEG_NATIVE_DEV").is_some_and(|value| value == "1");
+    let core = ui::run(
+        ui::Launch {
+            data_dir,
+            import: options.import,
+            exit_after: options.exit_after,
+            open: link::conversation_in_args(&args),
+            dev,
+        },
         runtime.handle().clone(),
         later_launches,
     );
+    // No agent process outlives the window.
+    if let Some(core) = core {
+        let closed = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(3), core.disconnect_all()).await });
+        tracing::info!("[native] closed {:?} session(s) on the way out", closed.ok());
+    }
     runtime.shutdown_timeout(Duration::from_secs(2));
     ExitCode::SUCCESS
 }

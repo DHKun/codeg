@@ -1,0 +1,518 @@
+//! What an agent is doing right now, folded from the core's session snapshot
+//! and event stream into transcript items.
+//!
+//! This is the native counterpart of the web UI's live-message reducer: pure
+//! state in, state out, so it is tested without a window or an agent.
+
+use std::collections::HashMap;
+
+use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo};
+use codeg_lib::acp::{
+    AcpEvent, LiveContentBlock, LiveSessionSnapshot, ToolCallOutput, ToolCallState, ToolCallStatus, UserMessageBlock,
+};
+use gpui_kit::SharedString;
+
+use crate::conversation::{clip, tool_input, Item, OUTPUT_LINES};
+
+/// A tool call waiting for the user's decision.
+#[derive(Clone, Debug)]
+pub struct Permission {
+    pub request_id: String,
+    pub title: String,
+    pub options: Vec<PermissionOptionInfo>,
+}
+
+#[derive(Default)]
+pub struct Live {
+    pub status: Option<ConnectionStatus>,
+    /// The turns of this session that are not in the stored history yet.
+    pub items: Vec<Item>,
+    pub permission: Option<Permission>,
+    /// A prompt is in flight: between sending it and the turn completing.
+    pub turn_active: bool,
+    pub error: Option<String>,
+    /// Set when the core links the session to a conversation row: for a new
+    /// conversation this is how the view learns its id.
+    pub conversation_id: Option<i32>,
+    /// The agent's own id for this session: what a later connection passes
+    /// to pick the session up again.
+    pub session_id: Option<String>,
+    tool_at: HashMap<String, usize>,
+    /// Tool output as received, before clipping; appends arrive in pieces.
+    tool_output: HashMap<String, String>,
+    /// Whether the last item is assistant text or thinking still being
+    /// streamed into (so the next delta extends it instead of starting anew).
+    streaming_text: bool,
+    streaming_thought: bool,
+    /// The lowest index of an item changed since [`Live::take_changed`].
+    changed_from: Option<usize>,
+}
+
+impl Live {
+    /// Start from where the session already is: attaching to a session that
+    /// is mid-turn must show what has streamed so far.
+    pub fn from_snapshot(snapshot: &LiveSessionSnapshot) -> Self {
+        let mut live = Live { status: Some(snapshot.status.clone()), ..Default::default() };
+        live.conversation_id = snapshot.conversation_id;
+        live.session_id = snapshot.external_id.clone();
+        live.error = snapshot.last_error.as_ref().map(|error| error.message.clone());
+        // The prompt of the turn that is running: its one-shot event is not
+        // repeated for whoever attaches later.
+        if let Some(pending) = &snapshot.pending_user_message {
+            live.push_user(&pending.blocks);
+        }
+        if let Some(message) = &snapshot.live_message {
+            for block in &message.content {
+                match block {
+                    LiveContentBlock::Text { text, parent_tool_use_id: None } => live.push_text(text),
+                    LiveContentBlock::Thinking { text, parent_tool_use_id: None } => live.push_thought(text),
+                    LiveContentBlock::ToolCallRef { tool_call_id } => {
+                        if let Some(call) = snapshot.active_tool_calls.iter().find(|call| &call.id == tool_call_id) {
+                            live.push_tool_state(call);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            live.turn_active = true;
+        }
+        live.permission = snapshot.pending_permission.as_ref().map(|pending| Permission {
+            request_id: pending.request_id.clone(),
+            title: permission_title(&pending.tool_call),
+            options: pending.options.clone(),
+        });
+        live
+    }
+
+    /// The lowest index of an item added or altered since the last call:
+    /// what the list has to lay out again.
+    pub fn take_changed(&mut self) -> Option<usize> {
+        self.changed_from.take()
+    }
+
+    fn touch(&mut self, index: usize) {
+        self.changed_from = Some(self.changed_from.map_or(index, |from| from.min(index)));
+    }
+
+    /// Whether the last item is assistant text the agent may still add to.
+    pub fn streaming_text(&self) -> bool {
+        self.streaming_text
+    }
+
+    /// Catch up after events were lost. What the session has streamed since
+    /// the last prompt is rebuilt from `snapshot`; the turns before it, which
+    /// no snapshot carries, are kept as they were.
+    pub fn resync(&mut self, snapshot: &LiveSessionSnapshot) {
+        let fresh = Live::from_snapshot(snapshot);
+        self.status = fresh.status;
+        self.permission = fresh.permission;
+        self.turn_active = fresh.turn_active;
+        self.conversation_id = fresh.conversation_id.or(self.conversation_id);
+        self.session_id = fresh.session_id.or(self.session_id.take());
+        // No turn is running: what is on screen is all there will ever be.
+        if snapshot.live_message.is_none() {
+            return;
+        }
+        let keep = match (self.items.iter().rposition(|item| matches!(item, Item::User { .. })), fresh.items.first()) {
+            // The snapshot brings the running turn's prompt itself.
+            (Some(at), Some(Item::User { .. })) => at,
+            (Some(at), _) => at + 1,
+            (None, _) => 0,
+        };
+        self.items.truncate(keep);
+        self.tool_at.retain(|_, at| *at < keep);
+        self.tool_at.extend(fresh.tool_at.into_iter().map(|(id, at)| (id, at + keep)));
+        self.tool_output.extend(fresh.tool_output);
+        self.items.extend(fresh.items);
+        self.streaming_text = fresh.streaming_text;
+        self.streaming_thought = fresh.streaming_thought;
+        self.touch(keep);
+    }
+
+    /// Fold one event in. Returns whether anything the view shows changed.
+    pub fn apply(&mut self, event: &AcpEvent) -> bool {
+        match event {
+            AcpEvent::UserMessage { blocks, .. } => {
+                self.push_user(blocks);
+                self.error = None;
+            }
+            // Text of a sub-agent belongs inside its tool card; not shown yet.
+            AcpEvent::ContentDelta { text, parent_tool_use_id: None } => self.push_text(text),
+            AcpEvent::Thinking { text, parent_tool_use_id: None } => self.push_thought(text),
+            AcpEvent::ToolCall { tool_call_id, title, kind, status, content, raw_input, raw_output, .. } => {
+                self.close_streams();
+                let output = raw_output.clone().or_else(|| content.clone());
+                if let Some(text) = &output {
+                    self.tool_output.insert(tool_call_id.clone(), text.clone());
+                }
+                self.tool_at.insert(tool_call_id.clone(), self.items.len());
+                self.touch(self.items.len());
+                self.items.push(Item::Tool {
+                    name: if title.is_empty() { kind.clone() } else { title.clone() }.into(),
+                    input: raw_input.as_deref().map(tool_input),
+                    output: output.as_deref().map(|text| clip(text, OUTPUT_LINES)),
+                    failed: status == "failed",
+                    done: matches!(status.as_str(), "completed" | "failed"),
+                });
+            }
+            AcpEvent::ToolCallUpdate {
+                tool_call_id, title, status, content, raw_input, raw_output, raw_output_append, ..
+            } => {
+                let Some(at) = self.tool_at.get(tool_call_id).copied() else { return false };
+                self.touch(at);
+                let Some(Item::Tool { name, input, output, failed, done }) = self.items.get_mut(at) else {
+                    return false;
+                };
+                if let Some(title) = title.as_ref().filter(|title| !title.is_empty()) {
+                    *name = title.clone().into();
+                }
+                if let Some(text) = raw_input {
+                    *input = Some(tool_input(text));
+                }
+                if let Some(text) = raw_output.as_ref().or(content.as_ref()) {
+                    let whole = self.tool_output.entry(tool_call_id.clone()).or_default();
+                    if raw_output_append.unwrap_or(false) {
+                        whole.push_str(text);
+                    } else {
+                        *whole = text.clone();
+                    }
+                    *output = Some(clip(whole, OUTPUT_LINES));
+                }
+                if let Some(status) = status {
+                    *failed = status == "failed";
+                    *done = matches!(status.as_str(), "completed" | "failed");
+                }
+            }
+            AcpEvent::PermissionRequest { request_id, tool_call, options, .. } => {
+                self.permission = Some(Permission {
+                    request_id: request_id.clone(),
+                    title: permission_title(tool_call),
+                    options: options.clone(),
+                });
+            }
+            AcpEvent::PermissionResolved { request_id } => {
+                if self.permission.as_ref().is_some_and(|pending| &pending.request_id == request_id) {
+                    self.permission = None;
+                }
+            }
+            AcpEvent::TurnComplete { .. } => {
+                // The streams stay open: the core can announce the end of a
+                // turn before the last of its text, and that text belongs to
+                // the sentence already on screen.
+                self.turn_active = false;
+                self.permission = None;
+            }
+            AcpEvent::StatusChanged { status } => self.status = Some(status.clone()),
+            AcpEvent::ConversationLinked { conversation_id, .. } => self.conversation_id = Some(*conversation_id),
+            AcpEvent::SessionStarted { session_id } => self.session_id = Some(session_id.clone()),
+            AcpEvent::Error { message, .. } => {
+                self.close_streams();
+                self.turn_active = false;
+                self.error = Some(message.clone());
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn push_user(&mut self, blocks: &[UserMessageBlock]) {
+        let text: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                UserMessageBlock::Text { text } => Some(text.as_str()),
+                UserMessageBlock::Image { .. } => None,
+            })
+            .collect();
+        let images = blocks.iter().filter(|block| matches!(block, UserMessageBlock::Image { .. })).count();
+        self.close_streams();
+        self.touch(self.items.len());
+        self.items.push(Item::User { text: text.join("\n").into(), images });
+        self.turn_active = true;
+    }
+
+    fn close_streams(&mut self) {
+        self.streaming_text = false;
+        self.streaming_thought = false;
+    }
+
+    fn push_text(&mut self, text: &str) {
+        self.streaming_thought = false;
+        self.touch(self.items.len().saturating_sub(usize::from(self.streaming_text)));
+        match self.items.last_mut() {
+            Some(Item::Assistant { markdown }) if self.streaming_text => {
+                *markdown = SharedString::from(format!("{markdown}{text}"));
+            }
+            _ => {
+                self.items.push(Item::Assistant { markdown: text.to_string().into() });
+                self.streaming_text = true;
+            }
+        }
+    }
+
+    fn push_thought(&mut self, text: &str) {
+        self.streaming_text = false;
+        self.touch(self.items.len().saturating_sub(usize::from(self.streaming_thought)));
+        match self.items.last_mut() {
+            Some(Item::Thinking { text: thought }) if self.streaming_thought => {
+                *thought = SharedString::from(format!("{thought}{text}"));
+            }
+            _ => {
+                self.items.push(Item::Thinking { text: text.to_string().into() });
+                self.streaming_thought = true;
+            }
+        }
+    }
+
+    fn push_tool_state(&mut self, call: &ToolCallState) {
+        self.close_streams();
+        let output = call.output.as_ref().map(|output| match output {
+            ToolCallOutput::Text { content } => content.clone(),
+            ToolCallOutput::Error { message } => message.clone(),
+            ToolCallOutput::Json { value } => value.to_string(),
+        });
+        if let Some(text) = &output {
+            self.tool_output.insert(call.id.clone(), text.clone());
+        }
+        self.tool_at.insert(call.id.clone(), self.items.len());
+        self.touch(self.items.len());
+        self.items.push(Item::Tool {
+            name: call.label.clone().into(),
+            input: call.input.as_ref().map(|input| tool_input(&input.to_string())),
+            output: output.as_deref().map(|text| clip(text, OUTPUT_LINES)),
+            failed: matches!(call.status, ToolCallStatus::Failed),
+            done: matches!(call.status, ToolCallStatus::Completed | ToolCallStatus::Failed),
+        });
+    }
+}
+
+/// What to call the tool in the permission prompt.
+fn permission_title(tool_call: &serde_json::Value) -> String {
+    ["title", "kind", "toolCallId"]
+        .iter()
+        .find_map(|key| tool_call.get(key).and_then(|value| value.as_str()))
+        .filter(|title| !title.is_empty())
+        .unwrap_or("tool")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Live, Permission};
+    use crate::conversation::Item;
+    use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo};
+    use codeg_lib::acp::{AcpEvent, LiveSessionSnapshot, UserMessageBlock};
+
+    fn delta(text: &str) -> AcpEvent {
+        AcpEvent::ContentDelta { text: text.into(), parent_tool_use_id: None }
+    }
+
+    fn tool_call(id: &str, title: &str, input: &str) -> AcpEvent {
+        AcpEvent::ToolCall {
+            tool_call_id: id.into(),
+            title: title.into(),
+            kind: "execute".into(),
+            status: "pending".into(),
+            content: None,
+            raw_input: Some(input.into()),
+            raw_output: None,
+            locations: None,
+            meta: None,
+            images: None,
+        }
+    }
+
+    fn tool_update(id: &str, status: Option<&str>, output: Option<&str>, append: bool) -> AcpEvent {
+        AcpEvent::ToolCallUpdate {
+            tool_call_id: id.into(),
+            title: None,
+            status: status.map(Into::into),
+            content: None,
+            raw_input: None,
+            raw_output: output.map(Into::into),
+            raw_output_append: Some(append),
+            locations: None,
+            meta: None,
+            images: None,
+        }
+    }
+
+    #[test]
+    fn a_turn_streams_into_items_in_the_order_it_happened() {
+        let mut live = Live::default();
+        let events = [
+            AcpEvent::StatusChanged { status: ConnectionStatus::Prompting },
+            AcpEvent::UserMessage {
+                message_id: "m1".into(),
+                blocks: vec![UserMessageBlock::Text { text: "跑一下测试".into() }],
+            },
+            AcpEvent::Thinking { text: "先看".into(), parent_tool_use_id: None },
+            AcpEvent::Thinking { text: "配置".into(), parent_tool_use_id: None },
+            delta("好的，"),
+            delta("我来跑。"),
+            tool_call("c1", "cargo test", r#"{"command":"cargo test"}"#),
+            tool_update("c1", Some("in_progress"), Some("running 3 tests\n"), true),
+            tool_update("c1", None, Some("test result: ok\n"), true),
+            tool_update("c1", Some("completed"), None, false),
+            delta("全部通过。"),
+        ];
+        for event in &events {
+            assert!(live.apply(event));
+        }
+        assert!(live.turn_active);
+        assert_eq!(
+            live.items,
+            [
+                Item::User { text: "跑一下测试".into(), images: 0 },
+                Item::Thinking { text: "先看配置".into() },
+                // Deltas of one stretch of text are one item …
+                Item::Assistant { markdown: "好的，我来跑。".into() },
+                Item::Tool {
+                    name: "cargo test".into(),
+                    input: Some("command: cargo test".into()),
+                    // … and appended output accumulates.
+                    output: Some("running 3 tests\ntest result: ok".into()),
+                    failed: false,
+                    done: true,
+                },
+                // … but text after a tool call starts a new item.
+                Item::Assistant { markdown: "全部通过。".into() },
+            ]
+        );
+
+        live.apply(&AcpEvent::TurnComplete {
+            session_id: "s".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        });
+        assert!(!live.turn_active);
+        // Text that arrives after the turn was announced over still belongs
+        // to it …
+        live.apply(&delta("共 3 个。"));
+        assert_eq!(live.items.last(), Some(&Item::Assistant { markdown: "全部通过。共 3 个。".into() }));
+        // … but the next turn's text does not glue onto it.
+        live.apply(&AcpEvent::UserMessage { message_id: "m2".into(), blocks: vec![] });
+        live.apply(&delta("下一轮"));
+        assert_eq!(live.items.len(), 7);
+    }
+
+    #[test]
+    fn what_changed_is_reported_from_the_lowest_item_touched() {
+        let mut live = Live::default();
+        live.apply(&AcpEvent::UserMessage { message_id: "m".into(), blocks: vec![] });
+        live.apply(&tool_call("c1", "ls", "{}"));
+        live.apply(&delta("一"));
+        assert_eq!(live.take_changed(), Some(0));
+        assert_eq!(live.take_changed(), None);
+
+        // More of the same text: only the last item.
+        live.apply(&delta("二"));
+        assert_eq!(live.take_changed(), Some(2));
+        // An update to an earlier tool call reaches back to it.
+        live.apply(&delta("三"));
+        live.apply(&tool_update("c1", Some("completed"), Some("a\n"), false));
+        assert_eq!(live.take_changed(), Some(1));
+        // A status change alters no item.
+        live.apply(&AcpEvent::StatusChanged { status: ConnectionStatus::Connected });
+        assert_eq!(live.take_changed(), None);
+    }
+
+    #[test]
+    fn after_lost_events_the_running_turn_is_rebuilt_and_earlier_turns_are_kept() {
+        let mut live = Live::default();
+        for event in [
+            AcpEvent::UserMessage { message_id: "m1".into(), blocks: vec![] },
+            delta("第一轮的回答"),
+            AcpEvent::UserMessage {
+                message_id: "m2".into(),
+                blocks: vec![UserMessageBlock::Text { text: "第二问".into() }],
+            },
+            delta("只收到一半"),
+        ] {
+            live.apply(&event);
+        }
+        live.take_changed();
+
+        let snapshot: LiveSessionSnapshot = serde_json::from_value(serde_json::json!({
+            "connection_id": "c",
+            "conversation_id": 7,
+            "folder_id": 1,
+            "status": "prompting",
+            "external_id": "s",
+            "live_message": {
+                "id": "a2",
+                "role": "assistant",
+                "started_at": "2026-10-07T00:00:00Z",
+                "content": [
+                    { "kind": "text", "text": "只收到一半，现在完整了" },
+                    { "kind": "tool_call_ref", "tool_call_id": "c9" },
+                ],
+            },
+            "active_tool_calls": [{
+                "id": "c9", "kind": "execute", "label": "ls", "status": "in_progress",
+                "input": { "command": "ls" }, "output": null, "content": null, "locations": null, "meta": null,
+            }],
+            "pending_permission": null,
+            "pending_user_message": { "message_id": "m2", "blocks": [{ "type": "text", "text": "第二问" }] },
+            "modes": null, "current_mode": null, "config_options": null, "prompt_capabilities": null,
+            "usage": null, "fork_supported": false, "available_commands": [], "selectors_ready": true,
+            "event_seq": 40,
+        }))
+        .expect("a snapshot");
+        live.resync(&snapshot);
+
+        assert_eq!(live.items.len(), 5);
+        assert_eq!(live.items[1], Item::Assistant { markdown: "第一轮的回答".into() });
+        assert_eq!(live.items[2], Item::User { text: "第二问".into(), images: 0 });
+        assert_eq!(live.items[3], Item::Assistant { markdown: "只收到一半，现在完整了".into() });
+        assert!(live.turn_active);
+        assert_eq!((live.conversation_id, live.take_changed()), (Some(7), Some(2)));
+        // The rebuilt tool call is still found by the updates that follow.
+        assert!(live.apply(&tool_update("c9", Some("completed"), Some("a.rs"), false)));
+        assert!(matches!(&live.items[4], Item::Tool { done: true, output: Some(output), .. } if output == "a.rs"));
+    }
+
+    #[test]
+    fn a_permission_request_waits_until_it_is_resolved() {
+        let mut live = Live::default();
+        let option = |id: &str, name: &str| PermissionOptionInfo {
+            option_id: id.into(),
+            name: name.into(),
+            kind: "allow_once".into(),
+            meta: None,
+        };
+        live.apply(&tool_call("c1", "Write a.txt", "{}"));
+        live.apply(&AcpEvent::PermissionRequest {
+            request_id: "r1".into(),
+            tool_call: serde_json::json!({ "toolCallId": "c1", "title": "Write a.txt" }),
+            options: vec![option("allow", "Allow"), option("reject", "Reject")],
+            queued: 0,
+        });
+        let Some(Permission { request_id, title, options }) = live.permission.clone() else {
+            panic!("a permission should be pending");
+        };
+        assert_eq!((request_id.as_str(), title.as_str(), options.len()), ("r1", "Write a.txt", 2));
+
+        // Someone else's resolution does not clear ours.
+        live.apply(&AcpEvent::PermissionResolved { request_id: "other".into() });
+        assert!(live.permission.is_some());
+        live.apply(&AcpEvent::PermissionResolved { request_id: "r1".into() });
+        assert!(live.permission.is_none());
+    }
+
+    #[test]
+    fn an_error_ends_the_turn_and_is_kept_for_display() {
+        let mut live = Live::default();
+        live.apply(&AcpEvent::UserMessage { message_id: "m".into(), blocks: vec![] });
+        live.apply(&AcpEvent::Error {
+            message: "agent exited".into(),
+            agent_type: "claude_code".into(),
+            code: None,
+            details: None,
+            terminal: true,
+        });
+        assert!(!live.turn_active);
+        assert_eq!(live.error.as_deref(), Some("agent exited"));
+        // Events the view does not show report "nothing changed".
+        assert!(!live.apply(&AcpEvent::UsageUpdate { used: 1, size: 2 }));
+    }
+}

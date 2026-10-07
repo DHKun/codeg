@@ -1,0 +1,129 @@
+//! What the tests that run a real session share: a home of their own, and
+//! the scripted agent (`fake_agent.py`) installed in it.
+//!
+//! Each of those tests is the only one in its file. They point the core at
+//! their own directories through the environment, which is only sound while
+//! nothing else in the process is reading it.
+
+// Every test file compiles its own copy of this module and uses its own
+// part of it.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+
+use codeg_lib::models::AgentType;
+use codeg_native::conversation::Item;
+use codeg_native::core::Core;
+
+pub const AGENT_ID: &str = "codeg-fake-agent";
+const VERSION: &str = "1.0.0";
+/// A path with a directory in it: the core then accepts a script as the
+/// agent's entry point (a bare file name must be a native executable).
+const ENTRY: &str = "bin/fake-agent";
+
+/// The directories one test runs in.
+pub struct Sandbox {
+    _dir: tempfile::TempDir,
+    pub data: PathBuf,
+    pub workspace: PathBuf,
+    /// The agent's entry point; also what its processes are found by.
+    pub agent_entry: String,
+}
+
+impl Sandbox {
+    /// Make the directories, point the core at them, and install the agent.
+    ///
+    /// # Safety
+    /// Sets environment variables: call it first thing, from the only test
+    /// in the process.
+    pub unsafe fn enter() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home, workspace) = (dir.path().join("data"), dir.path().join("home"), dir.path().join("workspace"));
+        for path in [&data, &home, &workspace] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::env::set_var("CODEG_HOME", &data);
+        std::env::set_var("CODEG_DATA_DIR", &data);
+        // Whatever the core or an agent keeps under the home directory
+        // lands here, not in the developer's own.
+        std::env::set_var("HOME", &home);
+        let agent_entry = install_fake_agent(&data).to_str().unwrap().to_string();
+        Self { _dir: dir, data, workspace, agent_entry }
+    }
+
+    pub fn workspace(&self) -> String {
+        self.workspace.to_str().unwrap().to_string()
+    }
+
+    /// How many agent processes this sandbox has running.
+    pub fn agents_running(&self) -> usize {
+        processes_mentioning(&self.agent_entry).len()
+    }
+}
+
+/// Put the scripted agent where the core looks for an installed binary agent.
+pub fn install_fake_agent(data: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let entry = data
+        .join("acp-binaries")
+        .join(AGENT_ID)
+        .join(VERSION)
+        .join(codeg_lib::acp::registry::current_platform())
+        .join(ENTRY);
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_agent.py"), &entry).unwrap();
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    entry
+}
+
+/// Register the scripted agent the way a user registers an agent of their own.
+pub async fn register_fake_agent(core: &Core) -> AgentType {
+    register_binary_agent(core, AGENT_ID, "Fake agent", ENTRY).await
+}
+
+/// Register an agent that is not installed anywhere: nothing is in the
+/// core's cache under its id, and no program of its name is on the PATH.
+/// (Not a built-in agent: whether those are installed depends on the machine.)
+pub async fn register_missing_agent(core: &Core) -> AgentType {
+    register_binary_agent(core, "codeg-missing-agent", "Missing agent", "bin/codeg-missing-agent").await
+}
+
+async fn register_binary_agent(core: &Core, id: &str, name: &str, entry: &str) -> AgentType {
+    let platform = codeg_lib::acp::registry::current_platform();
+    let def = serde_json::from_value(serde_json::json!({
+        "registry_id": id,
+        "name": name,
+        "version": VERSION,
+        "distribution_kind": "binary",
+        // Never fetched: a session uses what is installed and downloads nothing.
+        "spec": { "binary": { platform: { "archive": format!("https://invalid.example/{id}.tar.gz"), "cmd": entry } } },
+        "source": "manual",
+        "supports_mcp": false,
+    }))
+    .expect("a custom agent definition");
+    codeg_lib::commands::custom_agents::acp_save_custom_agent_core(def, &core.state.db, &core.state.emitter)
+        .await
+        .expect("the agent is registered");
+    AgentType::custom(id).expect("a valid id")
+}
+
+/// The processes whose command line mentions `needle`.
+fn processes_mentioning(needle: &str) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read(entry.path().join("cmdline")) {
+            if String::from_utf8_lossy(&raw).contains(needle) {
+                found.push(pid);
+            }
+        }
+    }
+    found
+}
+
+pub fn said(text: &str) -> Item {
+    Item::Assistant { markdown: text.to_string().into() }
+}

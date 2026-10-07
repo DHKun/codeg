@@ -1,0 +1,14 @@
+//! Codeg's native desktop shell: gpui over the codeg core, no webview.
+//!
+//! The binary (`main.rs`) is only the startup sequence; everything else
+//! lives in this library so that tests under `tests/` can drive it from a
+//! process of their own, with their own data directory.
+
+pub mod conversation;
+pub mod core;
+pub mod guard;
+pub mod i18n;
+pub mod instance;
+pub mod link;
+pub mod live;
+pub mod ui;
