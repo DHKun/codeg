@@ -1,10 +1,11 @@
 //! Prepare a data directory for trying the shell without a real agent:
 //! install the scripted agent (`tests/fake_agent.py`) in it, register it as
-//! a custom agent, and add one folder to start conversations in.
+//! a custom agent, register a second agent that is installed nowhere (to
+//! see the install offer), and add one folder to start conversations in.
 //!
 //!     cargo run --example fake_agent_setup -- DATA_DIR WORKSPACE_DIR
 //!
-//! Prints the folder's id and the agent's stored name. The smoke test
+//! Prints the folder's id and the agents' stored names. The smoke test
 //! (docs/native/tools/smoke.py session) runs this against a scratch
 //! directory and then drives the window with `codeg://dev/…` links.
 
@@ -37,15 +38,16 @@ fn main() -> ExitCode {
     common::install_fake_agent(&data);
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime");
-    let (folder, agent) = runtime.block_on(async {
+    let (folder, agent, missing) = runtime.block_on(async {
         let core = Core::boot(data.clone()).await.expect("the core boots");
         let agent = common::register_fake_agent(&core).await;
+        let missing = common::register_missing_agent(&core).await;
         let folder = folder_service::add_folder(&core.state.db.conn, workspace.to_str().expect("a UTF-8 path"))
             .await
             .expect("the folder is added");
-        (folder.id, agent)
+        (folder.id, agent, missing)
     });
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
-    println!("folder={folder} agent={}", agent.as_wire());
+    println!("folder={folder} agent={} missing={}", agent.as_wire(), missing.as_wire());
     ExitCode::SUCCESS
 }

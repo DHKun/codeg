@@ -904,7 +904,17 @@ impl ConversationView {
 
     fn render_install(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (message, installing) = match &self.phase {
-            Phase::NotInstalled(message) => (message.clone(), false),
+            // The core's own message stays in the log; this is the catalog's.
+            Phase::NotInstalled(_) => {
+                // Claude Code and Codex are reached through an adapter
+                // package that is separate from the vendor's own CLI.
+                let key = match self.subject.agent {
+                    AgentType::ClaudeCode | AgentType::Codex => "Folder.chat.acpConnections.blocked.adapterMissing",
+                    _ => "Folder.chat.acpConnections.blocked.sdkMissing",
+                };
+                let agent = self.subject.agent.to_string();
+                (self.catalog.tf(key, &[("agent", agent.as_str().into())]).into(), false)
+            }
             Phase::Installing => (self.t("McpSettings.actions.installing"), true),
             _ => return None,
         };
