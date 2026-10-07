@@ -132,10 +132,14 @@ INSTA_UPDATE=auto cargo test --features test-utils     # 自动写新 .snap
 
 ```bash
 cd native
-cargo test
+cargo test                                 # 含两条对着假 agent 跑完整对话的测试，不用模型、不花额度
 cargo clippy --all-targets -- -D warnings
-cargo build --release                      # 产物：native/target/release/codeg-native
+cargo build --release --example fake_agent_setup --bin codeg-native   # 产物：native/target/release/codeg-native
 
 docs/native/tools/check-core.sh --all      # 核心（无 Tauri）、上游桌面构建、原生端，一起检查
-python3 docs/native/tools/smoke.py         # 真机冒烟：启动防护、单实例、启动时间、Wayland、最大化、空闲
+python3 docs/native/tools/smoke.py         # 真机冒烟：启动防护、单实例、启动时间、Wayland、最大化、空闲、一次完整对话（假 agent）
+python3 docs/native/tools/smoke.py claude  # 真实的 Claude Code，四句短话，会用订阅额度，只在需要时跑
 ```
+
+- 跑真会话的测试用假 agent（`native/tests/fake_agent.py`）。不要让测试依赖本机装了哪些真 agent。
+- 会话内容、令牌、密钥不进日志：原生端的日志只记数量和状态。

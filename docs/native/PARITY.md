@@ -40,7 +40,7 @@
 |---|---|---|---|---|
 | S1 | `fix-path-env` | 抓登录 shell 的环境变量 | 自己实现：清理环境、超时、防重入标记、失败回退（故障一） | 完成。`native/src/guard.rs`，结果在登录会话内缓存 |
 | S2 | `tauri-plugin-single-instance` | 单实例，第二次启动把参数转给已运行的实例 | Unix socket 或 D-Bus 名字 | 完成。`native/src/instance.rs`，`flock` 加 Unix socket |
-| S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 进行中。链接已能交到运行中的实例，还没有处理，也没注册 scheme |
+| S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 进行中。`codeg://session/<数字>` 和 `codeg://workspace?conversationId=` 能打开对应会话（冷启动和已在运行两种情况都行）；按 agent 自己的会话 id 打开、注册 scheme 还没做 |
 | S4 | `tauri-plugin-window-state` | 记住窗口大小、位置、最大化 | 自己存。Wayland 客户端不能设置自己的位置，位置只能靠 KWin | 未开始 |
 | S5 | `tauri-plugin-dialog` | 文件和目录选择、确认框 | xdg-desktop-portal FileChooser，弹 KDE 原生对话框 | 未开始 |
 | S6 | `tauri-plugin-opener` | 用系统程序打开文件、目录、链接 | portal OpenURI 或 `xdg-open` | 未开始 |
@@ -53,7 +53,7 @@
 | S13 | `handle_main_close_request` | 关闭主窗口时按设置隐藏、询问或退出；有运行中的终端要确认 | 照搬逻辑 | 未开始 |
 | S14 | `workspace_windows` | 多个工作区窗口，退出时记录、下次启动恢复 | 多窗口 | 未开始 |
 | S15 | `commands/windows.rs` | 设置、提交、合并、stash、推送、导入会话、项目启动器各自的独立窗口 | 多窗口或应用内面板，按「轻快」取舍 | 未开始 |
-| S16 | `shut_down` | 退出时收尾：停终端、停预览服务、记桌宠状态 | 照搬 | 未开始 |
+| S16 | `shut_down` | 退出时收尾：停终端、停预览服务、记桌宠状态 | 照搬 | 进行中。关窗即退出，退出前关闭全部会话并结束 agent 进程（实测无残留）；「关到托盘」和退出确认没做 |
 | S17 | `apply_webview_rendering_override` | WebKit 渲染模式开关 | 不需要 | 不做 |
 | S18 | `app_menu`（仅 macOS） | 应用菜单 | — | 不做 |
 
@@ -93,8 +93,8 @@
 | # | 功能点 | 前端参照 | 后端接口 | 原生能力 | 状态 |
 |---|---|---|---|---|---|
 | 0.1 | 工程结构，依赖 `codeg_lib` 并关默认 feature | — | — | — | 完成 |
-| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 进行中。已启动 B1–B5、B8–B10，其余按阶段启动，见 `ARCHITECTURE.md` |
-| 0.3 | 事件通道与节流 | `lib/transport/` | 见「事件怎么到界面」 | 跨线程通道 | 进行中。旁路事件已通并批量处理；ACP 流式事件阶段 3 接 |
+| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 进行中。已启动 B1–B10、B14、B17，其余按功能启动，见 `ARCHITECTURE.md` |
+| 0.3 | 事件通道与节流 | `lib/transport/` | 见「事件怎么到界面」 | 跨线程通道 | 完成。旁路事件和每个连接的 ACP 流式事件都已接通，批量处理，落后时从快照补齐 |
 | 0.4 | 单实例、日志 | — | S2、B2 | — | 完成 |
 | 0.5 | 主窗口与布局骨架 | `layout/sidebar`、`app-title-bar`、`status-bar` | — | 分栏、标题栏 | 完成。侧栏、主区、状态栏、可拖动分栏；标题栏用系统的 |
 | 0.6 | 主题：明暗、强调色、字体 | `appearance-provider`、`theme-provider`、`lib/theme-presets` | `update_appearance_mode` | 主题系统 | 进行中。明暗和跟随系统已做；强调色和字体设置没做 |
@@ -106,23 +106,23 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 1.1 | 连接 agent、新建会话、恢复会话 | `chat/conversation-shell`、`contexts/` | `acp_connect`、`acp_preflight`、`acp_get_session_snapshot`、`create_conversation` | `acp://event` | — | 未开始 |
-| 1.2 | 多行输入框，Enter 与 Shift+Enter，提交键可配 | `chat/composer/rich-composer`、`submit-key` | — | — | 富文本输入，输入法 | 未开始 |
+| 1.1 | 连接 agent、新建会话、恢复会话 | `chat/conversation-shell`、`contexts/` | `acp_connect`、`acp_preflight`、`acp_get_session_snapshot`、`create_conversation` | `acp://event` | — | 进行中。连接、新建、恢复都已打通（Claude Code 实测，假 agent 有自动化测试）；首选模式和配置项没传，没有自动重连 |
+| 1.2 | 多行输入框，Enter 与 Shift+Enter，提交键可配 | `chat/composer/rich-composer`、`submit-key` | — | — | 富文本输入，输入法 | 进行中。多行自动增高，Enter 发送，Shift+Enter 换行；提交键不可配 |
 | 1.3 | `@` 引用：文件、会话、agent、提交 | `chat/file-mention-menu`、`composer/reference-*`、`use-reference-search` | `list_workspace_files`、`list_all_conversations` | — | 输入框内嵌标记，弹出菜单 | 未开始 |
 | 1.4 | 斜杠命令、专家命令 | `chat/composer/composer-commands`、`experts-command-menu` | `acp_list_agent_skills`、`experts_list` | — | 弹出菜单 | 未开始 |
 | 1.5 | 附件和图片：选择、拖入、粘贴、缩略图 | `chat/composer/use-composer-attachments`、`composer-image-thumbnails`、`clipboard-actions` | `create_chat_dir`、`read_file_base64` | — | 剪贴板读图，拖放，图片解码 | 未开始 |
-| 1.6 | 发送、排队、中止 | `chat/message-input`、`message-queue-display` | `acp_prompt`、`acp_cancel` | `acp://event` | — | 未开始 |
-| 1.7 | 流式 Markdown | `message/live-transcript-view`、`ai-elements/message` | — | `acp://event` | 增量 Markdown，节流 | 未开始 |
+| 1.6 | 发送、排队、中止 | `chat/message-input`、`message-queue-display` | `acp_prompt`、`acp_cancel` | `acp://event` | — | 进行中。发送和中止已做；回合进行中不能再发（没有排队） |
+| 1.7 | 流式 Markdown | `message/live-transcript-view`、`ai-elements/message` | — | `acp://event` | 增量 Markdown，节流 | 进行中。流式增量解析（只解析新增部分）；用户消息按原文显示。表格、公式等见 1.8、1.9 |
 | 1.8 | 代码块高亮与复制 | `ai-elements/code-block` | — | — | 语法高亮 | 未开始 |
 | 1.9 | 数学公式、mermaid 图 | `ai-elements/mermaid-block` | — | — | 先显示源码，后补渲染 | 未开始 |
-| 1.10 | 推理过程折叠 | `ai-elements/reasoning` | — | `acp://event` | — | 未开始 |
-| 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 未开始 |
+| 1.10 | 推理过程折叠 | `ai-elements/reasoning` | — | `acp://event` | — | 进行中。思考过程显示前 8 行，不能展开 |
+| 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 进行中。统一的卡片：名称、状态、输入（一行一个字段）、输出，各截到固定行数；没有按工具种类分样式，不能展开 |
 | 1.12 | 工具输出里的 diff、终端输出、搜索结果、JSON 树、文件树 | `ai-elements/terminal`、`json-tree`、`file-tree`、`message/search-results-output` | — | — | diff 视图，等宽文本 | 未开始 |
-| 1.13 | 权限确认 | `chat/permission-dialog` | `acp_respond_permission` | `acp://event` | — | 未开始 |
+| 1.13 | 权限确认 | `chat/permission-dialog` | `acp_respond_permission` | `acp://event` | — | 进行中。显示 agent 给的全部选项并回传所选；选项附带的说明（`_meta.permission`）没显示，排队的多个请求一次只显示一个 |
 | 1.14 | agent 提问与回答 | `chat/ask-question-card`、`question-dialog` | `acp_answer_question`、`get_question_settings` | `acp://event`、`question-settings://changed` | — | 未开始 |
 | 1.15 | 计划卡片与计划审批 | `chat/plan-approval-card`、`agent-plan-overlay`、`message/plan-card` | `acp_answer_plan_approval` | `acp://event` | — | 未开始 |
 | 1.16 | 模型、模式、会话配置项切换 | `chat/model-option-picker`、`mode-selector`、`session-config-selector` | `acp_set_mode`、`acp_set_config_option`、`acp_describe_agent_options` | `acp://event` | 下拉选择 | 未开始 |
-| 1.17 | agent 选择器 | `chat/agent-selector` | `acp_list_agents`、`acp_get_agent_status` | `app://acp-agents-updated` | — | 未开始 |
+| 1.17 | agent 选择器 | `chat/agent-selector` | `acp_list_agents`、`acp_get_agent_status` | `app://acp-agents-updated` | — | 进行中。新会话的空白页上列出全部 agent 供选；没有图标、没有安装状态、不记上次的选择 |
 | 1.18 | 5000 条消息的长会话 | `message/virtualized-message-thread`、`message-list-view` | `get_folder_conversation_turns`（分页） | — | 虚拟列表 | 未开始 |
 | 1.19 | 消息导航、用户消息折叠、回合统计 | `message/conversation-message-nav`、`collapsible-user-message`、`turn-stats`、`live-turn-stats` | `turn_timings` | — | — | 未开始 |
 | 1.20 | 上下文用量、压缩卡片 | `chat/composer-context-usage`、`message/context-compaction-card` | — | `acp://event` | — | 未开始 |
@@ -133,7 +133,7 @@
 | 1.25 | 生成的图片、HTML 文件预览、回复产物 | `message/generated-images-block`、`html-file-previews`、`reply-artifacts` | `read_file_base64` | — | 图片；HTML 预览要走浏览器辅助进程 | 未开始 |
 | 1.26 | 选中文字后的操作气泡、引用到输入框 | `message/selection-action-bubble`、`composer/quote-decoration` | — | — | 文本选择 | 未开始 |
 | 1.27 | 从消息创建待办任务 | `message/use-create-task-from-message` | `work_task_create` | — | — | 未开始 |
-| 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 未开始 |
+| 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 进行中。连接中、已连接、已断开、出错都有一行状态；agent 未安装时给安装按钮；配置过期等提示没做 |
 | 1.29 | Pi 项目信任提示 | `chat/pi-project-trust-banner` | `acp_pi_project_trust_state` 等 | — | — | 未开始 |
 | 1.30 | 欢迎页与快捷操作 | `chat/welcome-hero`、`quick-actions` | `quick_messages_list` | — | — | 未开始 |
 | 1.31 | 把内容导出为图片 | `html-to-image` 的调用处 | — | — | 离屏渲染成图 | 未开始 |
@@ -142,11 +142,11 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 2.1 | 侧栏会话列表，按文件夹和分组聚合 | `conversations/sidebar-conversation-list`、`sidebar-conversation-grouping` | `get_sidebar_data`、`list_all_conversations` | `conversation://changed`、`conversations://bulk-changed` | 虚拟列表 | 未开始 |
-| 2.2 | 运行状态点、悬停详情 | `conversations/conversation-status-dot`、`sidebar-conversation-hover-details` | — | `conversation://changed` | 悬浮卡片 | 未开始 |
+| 2.1 | 侧栏会话列表，按文件夹和分组聚合 | `conversations/sidebar-conversation-list`、`sidebar-conversation-grouping` | `get_sidebar_data`、`list_all_conversations` | `conversation://changed`、`conversations://bulk-changed` | 虚拟列表 | 进行中。按文件夹聚合，空文件夹也显示；没有分组、置顶区、聊天区 |
+| 2.2 | 运行状态点、悬停详情 | `conversations/conversation-status-dot`、`sidebar-conversation-hover-details` | — | `conversation://changed` | 悬浮卡片 | 进行中。状态点三种颜色；没有悬停详情 |
 | 2.3 | 搜索会话 | `conversations/search-command-dialog` | `list_conversations` | — | 命令面板式弹窗 | 未开始 |
 | 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 进行中。能一键导入全部可导入的会话；没有勾选界面 |
-| 2.5 | 查看各 agent 的历史会话（15 个解析器） | `message/session-viewer-host` | `get_conversation`、`get_folder_conversation` | — | — | 未开始 |
+| 2.5 | 查看各 agent 的历史会话（15 个解析器） | `message/session-viewer-host` | `get_conversation`、`get_folder_conversation` | — | — | 进行中。Claude Code 和自定义 agent 的历史已在界面里看过；其余解析器走的是同一条路，还没逐个在界面上核对 |
 | 2.6 | 重命名、置顶、改状态、删除 | `conversations/conversation-manage-dialog` | `update_conversation_title`、`update_conversation_pinned`、`update_conversation_status`、`delete_conversation` | `conversation://changed` | — | 未开始 |
 | 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 未开始 |
 | 2.8 | 会话详情面板 | `conversations/conversation-detail-panel`、`session-details-content` | `acp_get_session_snapshot_by_conversation` | — | — | 未开始 |
