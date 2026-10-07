@@ -6,8 +6,8 @@
 
 - 分支：`native-rewrite`（从 `fe9fa637` 分出，未推送）。
 - 阶段 0（清点）：**完成**。
-- 阶段 1（GUI 框架实测）：**完成，等用户选框架**。结论和手动检查步骤在 `TOOLKIT.md`。
-- 阶段 2 还没开始。用户选定框架之前不要动。
+- 阶段 1（GUI 框架实测）：**完成**。用户 2026-10-07 选定 **gpui**（`gpui-kit` =0.7.1）。
+- 阶段 2（骨架）：**进行中**。
 - `src-tauri/` 和 `src/` 至今没有任何改动，所以还没有 `CORE_PATCHES.md`。
 
 ## 阶段 0 的结果
@@ -103,6 +103,7 @@
 | 基线用回收站里的 AppImage 副本，不还原 | 不动你的回收站和 `~/Applications` |
 | 只给 gpui、iced、egui 做原型，其余候选只做书面评估 | 文档要求至少这三个；其余的理由写在 `TOOLKIT.md` |
 | `upstream` remote 留到阶段 2 开始前再加 | 这两阶段不合并上游 |
+| GUI 框架用 gpui（`gpui-kit` =0.7.1） | 用户 2026-10-07 定的，原话「就用gpui，其他你看着来就行」。手动检查的结果用户没有反馈，中文输入等项在阶段 2 结束时再请用户看 |
 | 终端测试用 btop 和 nvim 代替 htop 和 vim | 后两者这台机器没装；前两者对终端的要求不低于它们 |
 | btop 的截图不提交，留在 `spikes/results/raw/` | 里面有这台机器的进程列表 |
 | 提交的原型截图缩到了 60% | 清晰度本来就要用户亲眼看，截图只用来证明布局正确，没必要占体积 |
@@ -118,20 +119,44 @@
 - iced：稳，但虚拟列表、终端（`iced_term` 宽字符错位、没有输入法）、图片粘贴、浮层进程都要自己做；内存 224 MB，首帧 490 ms。
 - egui：帧率最好、体积最小，但输入框一有焦点就以刷新率持续重绘（CPU 10.8%），没有系统字体回退，emoji 只有单色。不建议用在这个项目上。
 
+## 阶段 2 做到哪了（2026-10-07 中断于此）
+
+**已做**
+
+- 加了 `upstream` remote 并 fetch：`upstream/main` 就是 `fe9fa637`，目前没有要合并的。
+- 新建了 `native/`（包名和二进制名都是 `codeg-native`），独立的包，不建 workspace，不改 `src-tauri/Cargo.toml`。`native/Cargo.lock` 是从 `src-tauri/Cargo.lock` 复制来的，为的是让核心的依赖版本与上游一致。
+- 下载了 `native/assets/fonts/Twemoji.Mozilla.ttf`（COLRv0，1.5 MB），打算用它解决 emoji 空白。
+- 写了三个纯逻辑模块，**都还没有编译过，也没跑过测试**：
+  - `native/src/guard.rs`：清理启动器变量、防重入标记、带时限的登录 shell 环境探测及其缓存。
+  - `native/src/instance.rs`：单实例（`flock` 加 Unix socket）。
+  - `native/src/i18n.rs`：直接读 `src/i18n/messages/*.json`，支持占位符和复数。
+- `native/src/main.rs` 还不存在，所以 `native/` 现在编不出东西。
+
+**已经想好、还没写的设计**
+
+- 启动顺序：发现防重入标记就退出 → 清理环境 → 单实例 → 采用 shell 环境 → 定数据目录 → 日志 → tokio 运行时 → gpui。前五步必须在起任何线程之前。
+- 探测 shell 环境在这台机器上要 295 毫秒（`zsh -ilc`），会吃掉大半启动预算。所以结果缓存在 `$XDG_RUNTIME_DIR/codeg-native/shell-env.json`（内存文件系统，注销即清，环境里的密钥不落盘），每次登录后第一次启动才真的探测。
+- 开发期数据目录：`CODEG_DATA_DIR` 和 `CODEG_HOME` 都默认指到 `~/.local/share/app.codeg-native`，与旧版的 `app.codeg` 分开。
+- 骨架阶段不启动「安装内置技能」这个后台任务，因为它写死 `$HOME/.codeg/skills`。聊天渠道、自动化引擎、待办引擎、配置同步也留到做对应功能时再启动。
+- 核心的启动照抄 `src/bin/codeg_server.rs` 到建路由之前为止。版本号传 `codeg_lib::commands::config_sync::APP_VERSION`。
+- 界面调核心：核心函数在 tokio 上跑，界面在 gpui 执行器里 await 它的 `JoinHandle`。事件用一个 tokio 任务把 `WebEventBroadcaster` 转进 `smol::channel`。
+- 会话列表用 `list_all_conversations_core` 和 `list_all_folder_details_core`。开发库是空的，要先用 `scan_importable_sessions_core` 和 `import_selected_sessions_core` 把本机的 agent 会话导进来（只读用户的会话文件，只写开发库）。
+- 语言和外观设置：核心里对应的函数是 `pub(crate)`，原生端直接用 `app_metadata_service` 读写同样的键（`system_language_settings`、`appearance_mode`），格式与旧版一致。
+- emoji：`cx.text_system().add_fonts` 注册 Twemoji，再把它放进根元素的字体回退链。看过 gpui 的源码，用户指定的回退链先于系统回退生效，所以这个办法应该可行，但**还没有实际验证**。
+
 ## 下一步
 
-1. **等用户**：做 `TOOLKIT.md` 最后一节的手动检查（文字清晰度、中文输入、粘贴图片、终端、浮层），然后选框架。
-2. 选定之后进入阶段 2（骨架）。开始前：
-   - 添加 `upstream` remote（`https://github.com/spacering-net/codeg.git`）。
-   - 如果选的是 gpui：先验证随应用带位图 emoji 字体能否解决 emoji 空白。
-   - 定工程结构（新 crate 依赖 `codeg_lib` 并关默认 feature），写 `ARCHITECTURE.md`。
-   - 把 `keyring` 从 `tauri-runtime` 里拆出来，查清核心里哪些路径直接用 `$HOME`（见「影响后续设计的发现」第 2 条），改动记入 `CORE_PATCHES.md`。
-3. `spikes/` 在选定框架、把有用的代码（终端控件、测量脚本）挪走之后可以删掉。
+1. 让 `native/` 编过：写 `main.rs`、`core.rs`、`events.rs` 和界面（侧栏会话列表、主区占位、状态栏、设置里的语言和外观两项）。先跑 `cargo test` 验证上面三个模块。
+2. 验证 emoji 回退链。
+3. 真实启动，截图，测首帧、空闲 CPU、内存，查原生 Wayland 和最大化；带着 `ARGV0`、`APPIMAGE` 启动确认不递归。
+4. 写 `ARCHITECTURE.md`，更新 `PARITY.md` 第 0 组的状态，在 `CLAUDE.md` 和 `AGENTS.md` 里补原生端的构建和检查命令。
+5. 之后是阶段 3：用 Claude Code 打通一次完整对话。
+6. `spikes/` 在把终端控件和测量脚本挪走之后可以删掉。
 
 ## 未决问题
 
-1. **选哪个 GUI 框架。** 推荐 gpui，等用户做完手动检查后拍板。
-2. **手动检查的结果**：文字清晰度、fcitx5 的预编辑和候选窗位置、终端里的输入法、浮层点击穿透。这些我判断不了。
+1. ~~选哪个 GUI 框架~~：已定 gpui。
+2. **手动检查的结果用户还没有反馈**：文字清晰度、fcitx5 的预编辑和候选窗位置、终端里的输入法、浮层点击穿透。这些我判断不了，骨架做出来之后要再请用户看。
 3. **gpui 的 emoji 空白怎么解决**还没有验证（打算随应用带位图 emoji 字体）。
 4. **性能目标是否按文档第 10 节的建议值定**，见「对性能目标的看法」。原型的首帧是 250–490 ms，但那是没有接核心的空壳；接上核心（数据库迁移、后台任务）之后 0.5 秒是否还够得着要到阶段 2 才知道。
 5. **旧版「打开一个会话后」的内存没有测。** 你的真实数据里没有会话，而旧版打开会话时会自动连接 agent 并恢复那个会话，拿你的真实会话去试有干扰它的风险。如果想要这个数字，可以由你手动在旧版里打开一个会话，我来采样。

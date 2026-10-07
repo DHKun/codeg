@@ -1,0 +1,399 @@
+//! What runs before anything else at startup, so that launching codeg can
+//! never launch codeg.
+//!
+//! The Tauri build once recursed into 488 processes and 35 GB: it captured
+//! the login shell's environment with `zsh -ilc env`, the AppImage runtime
+//! had exported `ARGV0=<the AppImage>`, zsh used that as `argv[0]` for every
+//! external command, and `mise activate` in `~/.zshrc` took `argv[0]` to mean
+//! "run me as that program". Three independent things here stop that chain:
+//!
+//! 1. [`scrub_process_env`] drops launcher variables before any child exists.
+//! 2. The shell probe exports [`PROBE_MARKER`]; a codeg that starts with the
+//!    marker set knows it is a descendant of a probe and exits at once
+//!    ([`is_probe_descendant`]).
+//! 3. The probe runs in its own process group under a deadline, and losing it
+//!    only means falling back to the environment we were started with.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Set on the shell probe and everything it starts.
+pub const PROBE_MARKER: &str = "CODEG_NATIVE_SHELL_PROBE";
+
+/// Exported by AppImage-style launchers; meaningless or harmful to children.
+const LAUNCHER_VARS: [&str; 4] = ["ARGV0", "APPIMAGE", "APPDIR", "OWD"];
+/// Search paths a bundle points at itself, which must not reach other programs.
+const BUNDLE_PATH_VARS: [&str; 3] = ["LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME"];
+/// Shell bookkeeping that describes the probe, not the user's environment.
+const SHELL_NOISE: [&str; 5] = ["_", "SHLVL", "PWD", "OLDPWD", PROBE_MARKER];
+
+const PROBE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// True in a process that descends from our own shell probe.
+pub fn is_probe_descendant() -> bool {
+    std::env::var_os(PROBE_MARKER).is_some()
+}
+
+/// `env` without the launcher variables, and without bundle search paths
+/// that point inside `bundle_dirs` (the executable's directory, `$APPDIR`).
+pub fn scrubbed(
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+    bundle_dirs: &[PathBuf],
+) -> Vec<(OsString, OsString)> {
+    let inside_bundle = |path: &OsStr| {
+        let path = Path::new(path);
+        !path.as_os_str().is_empty() && bundle_dirs.iter().any(|dir| path.starts_with(dir))
+    };
+    env.into_iter()
+        .filter_map(|(key, value)| {
+            let name = key.to_string_lossy();
+            if LAUNCHER_VARS.contains(&name.as_ref()) {
+                return None;
+            }
+            if BUNDLE_PATH_VARS.contains(&name.as_ref()) {
+                let kept: Vec<PathBuf> = std::env::split_paths(&value)
+                    .filter(|entry| !inside_bundle(entry.as_os_str()))
+                    .collect();
+                if kept.is_empty() {
+                    return None;
+                }
+                return Some((key, std::env::join_paths(kept).ok()?));
+            }
+            Some((key, value))
+        })
+        .collect()
+}
+
+fn bundle_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
+        // An installed binary sits in a shared bin directory; only a private
+        // directory counts as "the bundle".
+        if !matches!(dir.file_name().and_then(OsStr::to_str), Some("bin")) {
+            dirs.push(dir);
+        }
+    }
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(appdir));
+    }
+    dirs
+}
+
+/// Apply [`scrubbed`] to this process.
+///
+/// # Safety
+///
+/// Changes the environment, so it must run while the process is still
+/// single-threaded: first thing in `main`.
+pub unsafe fn scrub_process_env() {
+    let dirs = bundle_dirs();
+    let before: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let after: BTreeMap<OsString, OsString> = scrubbed(before.clone(), &dirs).into_iter().collect();
+    for (key, value) in before {
+        match after.get(&key) {
+            None => std::env::remove_var(&key),
+            Some(kept) if *kept != value => std::env::set_var(&key, kept),
+            Some(_) => {}
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    Spawn(String),
+    TimedOut,
+    Failed(Option<i32>),
+    Garbled,
+}
+
+/// The environment an interactive login `shell` ends up with.
+pub fn probe_shell_env(shell: &Path, deadline: Duration) -> Result<BTreeMap<String, String>, ProbeError> {
+    // Delimiters, because rc files may print anything before and after.
+    const MARK: &str = "__CODEG_ENV__";
+    let script = format!("printf '%s' '{MARK}'; command env -0; printf '%s' '{MARK}'");
+    probe_with(Command::new(shell).args(["-ilc", &script]), std::env::vars_os(), MARK, deadline)
+}
+
+/// Run `command` as the probe: with `base_env` scrubbed and the marker set,
+/// in its own process group, under `deadline`.
+fn probe_with(
+    command: &mut Command,
+    base_env: impl IntoIterator<Item = (OsString, OsString)>,
+    mark: &str,
+    deadline: Duration,
+) -> Result<BTreeMap<String, String>, ProbeError> {
+    let mut child = command
+        .env_clear()
+        .envs(scrubbed(base_env, &bundle_dirs()))
+        .env(PROBE_MARKER, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // Its own group, so the deadline can take down whatever the rc
+        // files started along with the shell.
+        .process_group(0)
+        .spawn()
+        .map_err(|error| ProbeError::Spawn(error.to_string()))?;
+
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                // SAFETY: plain syscall on a group we created; the pid is ours.
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                let _ = child.wait();
+                return Err(ProbeError::TimedOut);
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(ProbeError::Failed(status.code()));
+    }
+    parse_env_block(&bytes, mark).ok_or(ProbeError::Garbled)
+}
+
+/// The `KEY=VALUE\0…` block between two `mark`s.
+fn parse_env_block(bytes: &[u8], mark: &str) -> Option<BTreeMap<String, String>> {
+    let text = String::from_utf8_lossy(bytes);
+    let start = text.find(mark)? + mark.len();
+    let end = start + text[start..].rfind(mark)?;
+    let vars: BTreeMap<String, String> = text[start..end]
+        .split('\0')
+        .filter_map(|entry| entry.split_once('='))
+        .filter(|(key, _)| !key.is_empty() && !SHELL_NOISE.contains(key) && !LAUNCHER_VARS.contains(key))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    (!vars.is_empty()).then_some(vars)
+}
+
+/// A probe result kept for the rest of the login session.
+///
+/// The probe costs about 0.3 s with a typical zsh setup, most of the startup
+/// budget, so its result is reused. The cache lives under `$XDG_RUNTIME_DIR`,
+/// which is memory-backed, private to the user and emptied at logout: the
+/// environment may hold API keys, and this way they are never written to disk.
+#[derive(Serialize, Deserialize)]
+struct Cached {
+    shell: PathBuf,
+    /// Modification times of the shell's startup files when the probe ran.
+    rc_stamp: Vec<(PathBuf, u64)>,
+    vars: BTreeMap<String, String>,
+}
+
+fn cache_path() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(runtime).join("codeg-native").join("shell-env.json"))
+}
+
+fn rc_stamp(home: &Path) -> Vec<(PathBuf, u64)> {
+    [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".profile", ".bash_profile", ".bashrc"]
+        .iter()
+        .map(|name| home.join(name))
+        .filter_map(|path| {
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((path, modified.duration_since(UNIX_EPOCH).ok()?.as_secs()))
+        })
+        .collect()
+}
+
+fn read_cache(path: &Path, shell: &Path, stamp: &[(PathBuf, u64)]) -> Option<BTreeMap<String, String>> {
+    let cached: Cached = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (cached.shell == shell && cached.rc_stamp == stamp).then_some(cached.vars)
+}
+
+fn write_cache(path: &Path, cached: &Cached) {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let Some(dir) = path.parent() else { return };
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let temporary = path.with_extension("tmp");
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|file| serde_json::to_writer(file, cached).map_err(std::io::Error::other));
+    if written.is_ok() {
+        let _ = std::fs::rename(&temporary, path);
+    }
+}
+
+/// How the login shell's environment was obtained, for the startup log.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShellEnvSource {
+    Cache,
+    Probe(Duration),
+    /// The probe did not work; the process keeps the environment it had.
+    Inherited(ProbeError),
+}
+
+/// Give this process the login shell's environment (PATH above all), so the
+/// agents and tools it starts are found the way they are in a terminal.
+///
+/// # Safety
+///
+/// Changes the environment, so it must run while the process is still
+/// single-threaded: in `main`, before the runtimes start.
+pub unsafe fn adopt_shell_env() -> ShellEnvSource {
+    let shell = PathBuf::from(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
+    let stamp = dirs::home_dir().map(|home| rc_stamp(&home)).unwrap_or_default();
+    let cache = cache_path();
+
+    let (vars, source) = match cache.as_deref().and_then(|path| read_cache(path, &shell, &stamp)) {
+        Some(vars) => (vars, ShellEnvSource::Cache),
+        None => {
+            let started = Instant::now();
+            match probe_shell_env(&shell, PROBE_DEADLINE) {
+                Ok(vars) => {
+                    if let Some(path) = &cache {
+                        write_cache(path, &Cached { shell: shell.clone(), rc_stamp: stamp, vars: vars.clone() });
+                    }
+                    (vars, ShellEnvSource::Probe(started.elapsed()))
+                }
+                Err(error) => return ShellEnvSource::Inherited(error),
+            }
+        }
+    };
+    for (key, value) in &vars {
+        std::env::set_var(key, value);
+    }
+    source
+}
+
+/// Re-run the probe off the main thread and store the result for the next
+/// launch, so a change the startup files' timestamps do not show (a tool
+/// version manager's own config, say) is picked up one launch later.
+pub fn refresh_shell_env_cache() {
+    let Some(path) = cache_path() else { return };
+    let _ = std::thread::Builder::new().name("shell-env-refresh".into()).spawn(move || {
+        let shell = PathBuf::from(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
+        let stamp = dirs::home_dir().map(|home| rc_stamp(&home)).unwrap_or_default();
+        if let Ok(vars) = probe_shell_env(&shell, PROBE_DEADLINE) {
+            write_cache(&path, &Cached { shell, rc_stamp: stamp, vars });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+    }
+
+    fn get<'a>(vars: &'a [(OsString, OsString)], key: &str) -> Option<&'a str> {
+        vars.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.to_str())
+    }
+
+    #[test]
+    fn launcher_variables_never_reach_a_child() {
+        // The exact trio the AppImage runtime exported in the incident.
+        let out = scrubbed(
+            env(&[
+                ("ARGV0", "/home/u/Applications/codeg"),
+                ("APPIMAGE", "/home/u/Applications/codeg"),
+                ("APPDIR", "/tmp/.mount_codegX"),
+                ("OWD", "/home/u"),
+                ("PATH", "/usr/bin"),
+            ]),
+            &[],
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(get(&out, "PATH"), Some("/usr/bin"));
+    }
+
+    #[test]
+    fn bundle_search_paths_are_trimmed_not_dropped_wholesale() {
+        let bundle = [PathBuf::from("/tmp/.mount_codegX")];
+        let out = scrubbed(
+            env(&[
+                ("LD_LIBRARY_PATH", "/tmp/.mount_codegX/usr/lib:/opt/cuda/lib64"),
+                ("PYTHONHOME", "/tmp/.mount_codegX/usr"),
+                ("PYTHONPATH", "/home/u/py"),
+            ]),
+            &bundle,
+        );
+        // The user's own entry survives; the bundle's does not.
+        assert_eq!(get(&out, "LD_LIBRARY_PATH"), Some("/opt/cuda/lib64"));
+        assert_eq!(get(&out, "PYTHONHOME"), None);
+        assert_eq!(get(&out, "PYTHONPATH"), Some("/home/u/py"));
+    }
+
+    #[test]
+    fn the_env_block_is_read_between_the_marks_only() {
+        let bytes = b"rc file chatter\n__M__PATH=/a:/b\0EDITOR=nvim\0_=/usr/bin/env\0SHLVL=2\0ARGV0=/x\0EMPTY=\0__M__goodbye";
+        let vars = parse_env_block(bytes, "__M__").expect("a block");
+        assert_eq!(vars.get("PATH").map(String::as_str), Some("/a:/b"));
+        assert_eq!(vars.get("EDITOR").map(String::as_str), Some("nvim"));
+        assert_eq!(vars.get("EMPTY").map(String::as_str), Some(""));
+        // Shell bookkeeping and launcher variables are not adopted.
+        assert!(!vars.contains_key("_") && !vars.contains_key("SHLVL") && !vars.contains_key("ARGV0"));
+        assert_eq!(parse_env_block(b"no marks here", "__M__"), None);
+    }
+
+    #[test]
+    fn the_probe_marks_its_descendants_and_hides_launcher_variables() {
+        // Report, from inside the probe, what a program started there sees.
+        let script = format!(
+            "printf '%s' __M__; printf 'SAW_MARKER=%s\\0' \"${PROBE_MARKER}\"; \
+             printf 'SAW_ARGV0=%s\\0' \"${{ARGV0-unset}}\"; printf '%s' __M__"
+        );
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script]);
+        let launched_from_an_appimage =
+            env(&[("ARGV0", "/home/u/Applications/codeg"), ("PATH", "/usr/bin:/bin")]);
+        let vars = probe_with(&mut command, launched_from_an_appimage, "__M__", Duration::from_secs(5))
+            .expect("the probe runs");
+        // A codeg started in there would find the marker and exit; and zsh
+        // would have no ARGV0 to hand to `mise`.
+        assert_eq!(vars.get("SAW_MARKER").map(String::as_str), Some("1"));
+        assert_eq!(vars.get("SAW_ARGV0").map(String::as_str), Some("unset"));
+    }
+
+    #[test]
+    fn a_shell_that_hangs_is_killed_at_the_deadline() {
+        let mut command = Command::new("/bin/sh");
+        // The background sleep stands in for something an rc file left running.
+        command.args(["-c", "sleep 30 & sleep 30"]);
+        let started = Instant::now();
+        let result = probe_with(&mut command, env(&[("PATH", "/usr/bin:/bin")]), "__M__", Duration::from_millis(200));
+        assert_eq!(result, Err(ProbeError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(3), "the deadline must hold");
+    }
+
+    #[test]
+    fn a_cache_is_only_trusted_for_the_same_shell_and_startup_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codeg-native").join("shell-env.json");
+        let stamp = vec![(PathBuf::from("/home/u/.zshrc"), 100)];
+        let vars: BTreeMap<String, String> = [("PATH".to_string(), "/a".to_string())].into();
+        write_cache(&path, &Cached { shell: "/usr/bin/zsh".into(), rc_stamp: stamp.clone(), vars: vars.clone() });
+
+        assert_eq!(read_cache(&path, Path::new("/usr/bin/zsh"), &stamp), Some(vars));
+        assert_eq!(read_cache(&path, Path::new("/usr/bin/bash"), &stamp), None);
+        let edited = vec![(PathBuf::from("/home/u/.zshrc"), 101)];
+        assert_eq!(read_cache(&path, Path::new("/usr/bin/zsh"), &edited), None);
+
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the cache may hold API keys");
+    }
+}
