@@ -400,6 +400,8 @@ impl Shell {
             DevCommand::Permit(_) => "permit",
             DevCommand::Stop => "stop",
             DevCommand::Install => "install",
+            DevCommand::Connect => "connect",
+            DevCommand::Select { .. } => "select",
         });
         match command {
             DevCommand::New { folder, agent } => {
@@ -416,6 +418,11 @@ impl Shell {
             }),
             DevCommand::Stop => self.with_conversation(cx, |view, cx| view.stop(cx)),
             DevCommand::Install => self.with_conversation(cx, |view, cx| view.accept_install(cx)),
+            DevCommand::Connect => self.with_conversation(cx, |view, cx| view.connect_now(cx)),
+            DevCommand::Select { id, value } => self.with_conversation(cx, |view, cx| {
+                let selector = view.selector_for(id, value);
+                view.choose(selector, cx);
+            }),
         }
     }
 

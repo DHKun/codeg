@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo};
+use codeg_lib::acp::types::{
+    ConnectionStatus, PermissionOptionInfo, SessionConfigKindInfo, SessionConfigOptionInfo, SessionModeStateInfo,
+};
 use codeg_lib::acp::{
     AcpEvent, LiveContentBlock, LiveSessionSnapshot, ToolCallOutput, ToolCallState, ToolCallStatus, UserMessageBlock,
 };
@@ -37,6 +39,11 @@ pub struct Live {
     /// The agent's own id for this session: what a later connection passes
     /// to pick the session up again.
     pub session_id: Option<String>,
+    /// What the agent lets the user choose for this session: its modes, and
+    /// its other selectors (model, reasoning effort, …), each with the value
+    /// in force. Both are the agent's to define and can change at any time.
+    pub modes: Option<SessionModeStateInfo>,
+    pub config_options: Vec<SessionConfigOptionInfo>,
     tool_at: HashMap<String, usize>,
     /// Tool output as received, before clipping; appends arrive in pieces.
     tool_output: HashMap<String, String>,
@@ -55,6 +62,11 @@ impl Live {
         let mut live = Live { status: Some(snapshot.status.clone()), ..Default::default() };
         live.conversation_id = snapshot.conversation_id;
         live.session_id = snapshot.external_id.clone();
+        live.modes = snapshot.modes.clone();
+        if let (Some(modes), Some(current)) = (live.modes.as_mut(), &snapshot.current_mode) {
+            modes.current_mode_id = current.clone();
+        }
+        live.config_options = snapshot.config_options.clone().unwrap_or_default();
         live.error = snapshot.last_error.as_ref().map(|error| error.message.clone());
         // The prompt of the turn that is running: its one-shot event is not
         // repeated for whoever attaches later.
@@ -109,6 +121,8 @@ impl Live {
         self.turn_active = fresh.turn_active;
         self.conversation_id = fresh.conversation_id.or(self.conversation_id);
         self.session_id = fresh.session_id.or(self.session_id.take());
+        self.modes = fresh.modes;
+        self.config_options = fresh.config_options;
         // No turn is running: what is on screen is all there will ever be.
         if snapshot.live_message.is_none() {
             return;
@@ -205,6 +219,12 @@ impl Live {
             AcpEvent::StatusChanged { status } => self.status = Some(status.clone()),
             AcpEvent::ConversationLinked { conversation_id, .. } => self.conversation_id = Some(*conversation_id),
             AcpEvent::SessionStarted { session_id } => self.session_id = Some(session_id.clone()),
+            AcpEvent::SessionModes { modes } => self.modes = Some(modes.clone()),
+            AcpEvent::ModeChanged { mode_id } => match self.modes.as_mut() {
+                Some(modes) => modes.current_mode_id = mode_id.clone(),
+                None => return false,
+            },
+            AcpEvent::SessionConfigOptions { config_options } => self.config_options = config_options.clone(),
             AcpEvent::Error { message, .. } => {
                 self.close_streams();
                 self.turn_active = false;
@@ -282,6 +302,19 @@ impl Live {
             failed: matches!(call.status, ToolCallStatus::Failed),
             done: matches!(call.status, ToolCallStatus::Completed | ToolCallStatus::Failed),
         });
+    }
+}
+
+/// The name of the value a selector is set to, for its button.
+pub fn selected_name(option: &SessionConfigOptionInfo) -> String {
+    match &option.kind {
+        SessionConfigKindInfo::Select(select) => select
+            .options
+            .iter()
+            .chain(select.groups.iter().flat_map(|group| &group.options))
+            .find(|choice| choice.value == select.current_value)
+            .map_or_else(|| select.current_value.clone(), |choice| choice.name.clone()),
+        SessionConfigKindInfo::Boolean(flag) => if flag.current_value { "✓" } else { "✗" }.to_string(),
     }
 }
 

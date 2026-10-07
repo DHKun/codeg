@@ -11,6 +11,7 @@
 //! `~/.codeg/skills` whatever `CODEG_HOME` says, which would touch the
 //! Tauri build's files during development.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -30,12 +31,38 @@ use tokio::sync::broadcast;
 /// The `app_metadata` key the Tauri build keeps the theme mode under
 /// (`commands/windows.rs`, which only exists in the Tauri build).
 const APPEARANCE_MODE_KEY: &str = "appearance_mode";
+/// Where the selector choices are kept (see [`SelectorPrefs`]).
+const SELECTOR_PREFS_KEY: &str = "native_selector_prefs";
 
 pub struct Core {
     pub state: Arc<AppState>,
     runtime: tokio::runtime::Handle,
     /// Subscribed before anything can emit; the UI takes it once.
     events: Mutex<Option<broadcast::Receiver<WebEvent>>>,
+    /// One writer at a time on the stored selector choices.
+    selector_prefs: tokio::sync::Mutex<()>,
+}
+
+/// What the user last picked in an agent's selectors (model, mode, and
+/// whatever else the agent offers), applied to that agent's next session
+/// before it reports its selectors, so a new conversation starts where the
+/// last one left off.
+///
+/// The web UI keeps the same thing, in the same shape, in the webview's
+/// local storage, which this build cannot read: the choices are per build.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SelectorPrefs {
+    #[serde(default, rename = "modeId", skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, rename = "configValues", skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_values: BTreeMap<String, String>,
+}
+
+/// One selector, set to one value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selector {
+    Mode(String),
+    Config { id: String, value: String },
 }
 
 /// What the sidebar shows.
@@ -219,6 +246,7 @@ impl Core {
             state,
             runtime: tokio::runtime::Handle::current(),
             events: Mutex::new(Some(events)),
+            selector_prefs: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -317,6 +345,9 @@ impl Core {
             AcpError::SdkNotInstalled(message) => ConnectError::NotInstalled(message),
             error => ConnectError::Other(error.to_string()),
         })?;
+        // The core applies these before the session reports its selectors,
+        // and drops any the agent no longer offers.
+        let prefs = self.selector_prefs(agent).await;
         state
             .connection_manager
             .spawn_agent(
@@ -326,11 +357,51 @@ impl Core {
                 runtime_env,
                 "main".to_string(),
                 state.emitter.clone(),
-                None,
-                Default::default(),
+                prefs.mode_id,
+                prefs.config_values,
             )
             .await
             .map_err(other)
+    }
+
+    /// Set one of a session's selectors, and remember the choice for the
+    /// agent's later sessions. The session answers with its selectors as
+    /// they are afterwards, through its events.
+    pub async fn select(&self, connection_id: &str, agent: AgentType, selector: Selector) -> Result<(), String> {
+        let manager = &self.state.connection_manager;
+        match selector.clone() {
+            Selector::Mode(mode) => manager.set_mode(connection_id, mode).await,
+            Selector::Config { id, value } => manager.set_config_option(connection_id, id, value).await,
+        }
+        .map_err(|error| error.to_string())?;
+        self.remember_selector(agent, selector).await
+    }
+
+    async fn all_selector_prefs(&self) -> BTreeMap<String, SelectorPrefs> {
+        match app_metadata_service::get_value(&self.state.db.conn, SELECTOR_PREFS_KEY).await {
+            Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+            _ => BTreeMap::new(),
+        }
+    }
+
+    pub async fn selector_prefs(&self, agent: AgentType) -> SelectorPrefs {
+        self.all_selector_prefs().await.remove(agent.as_wire().as_ref()).unwrap_or_default()
+    }
+
+    async fn remember_selector(&self, agent: AgentType, selector: Selector) -> Result<(), String> {
+        let _one_writer = self.selector_prefs.lock().await;
+        let mut all = self.all_selector_prefs().await;
+        let prefs = all.entry(agent.as_wire().into_owned()).or_default();
+        match selector {
+            Selector::Mode(mode) => prefs.mode_id = Some(mode),
+            Selector::Config { id, value } => {
+                prefs.config_values.insert(id, value);
+            }
+        }
+        let raw = serde_json::to_string(&all).map_err(|error| error.to_string())?;
+        app_metadata_service::upsert_value(&self.state.db.conn, SELECTOR_PREFS_KEY, &raw)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// The session's state now, and a subscription to what follows. Taken

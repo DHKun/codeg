@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{ConversationView, Item, Subject};
-use codeg_native::core::Core;
+use codeg_native::core::{Core, Selector};
 use codeg_native::i18n::{Catalog, Locale};
 use common::{register_fake_agent, said, Sandbox};
 use gpui_kit::test::TestWindowExt as _;
@@ -81,8 +81,19 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
         .expect("open the test window")
     });
 
-    // Nothing runs until something is sent.
-    assert_eq!(sandbox.agents_running(), 0);
+    // A new conversation opens its session at once, so the agent's
+    // selectors are there before the first prompt.
+    until(cx, &view, "the session", |view| view.is_connected() && !view.selectors().is_empty());
+    assert_eq!(sandbox.agents_running(), 1);
+    assert_eq!(view.update(cx, |view, _| view.selectors()), [("model".to_string(), "fast".to_string())]);
+    // Its menu opens and closes; picking from it is what `choose` does.
+    drive(cx, window, |window, cx| {
+        window.click("selector-model", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+    });
+    view.update(cx, |view, cx| view.choose(Selector::Config { id: "model".into(), value: "smart".into() }, cx));
+    until(cx, &view, "the model to change", |view| view.selectors() == [("model".to_string(), "smart".to_string())]);
 
     // Type a prompt and press the send button.
     drive(cx, window, |window, cx| {
@@ -133,6 +144,15 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     until(cx, &view, "the stop", |view| !view.is_busy());
     assert!(stopped.elapsed() < Duration::from_secs(3), "stopping took {:?}", stopped.elapsed());
     drive(cx, window, |window, _| assert!(window.try_find("send-button").is_some()));
+
+    // The agent answers with the model that was picked.
+    drive(cx, window, |window, cx| {
+        window.click("composer", cx);
+        window.input("which model?", cx);
+        window.press("enter", cx);
+    });
+    until(cx, &view, "the agent to name its model", |view| view.transcript().last() == Some(&said("model=smart")));
+    until(cx, &view, "that short turn to be over", |view| !view.is_busy());
 
     // Closing the window closes the session, and with it the agent.
     drop(view);

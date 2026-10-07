@@ -2,28 +2,31 @@
 //! after them whatever this view's own session with the agent adds — the
 //! prompt box, the answer as it streams, tool calls, permission requests.
 //!
-//! The view opens no session until the user sends something. Reading a
-//! stored conversation starts no agent process.
+//! Opening a stored conversation starts no agent process: its session is
+//! opened by the first prompt, or by asking for it. A new conversation
+//! opens its session at once, so that the agent's selectors (model, mode)
+//! are there to be set before the first prompt.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo};
+use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo, SessionConfigKindInfo};
 use codeg_lib::acp::EventEnvelope;
 use codeg_lib::models::message::{ContentBlock, MessageTurn, TurnRole};
 use codeg_lib::models::AgentType;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::core::{Attached, ConnectError, Core};
+use crate::core::{Attached, ConnectError, Core, Selector};
 use crate::i18n::Catalog;
-use crate::live::Live;
+use crate::live::{selected_name, Live};
 
 /// Lines of a tool's input and output shown before the rest is cut.
 pub const INPUT_LINES: usize = 6;
@@ -230,6 +233,9 @@ pub struct ConversationView {
     connection: Option<Connection>,
     /// Sent before the session was up; goes out as soon as it is.
     queued: Option<String>,
+    /// A prompt that could not be sent after all, on its way back into the
+    /// composer rather than lost.
+    returned: Option<String>,
     /// Something the view itself could not do (connect, send, answer).
     failure: Option<SharedString>,
     _load: Task<()>,
@@ -264,7 +270,8 @@ impl ConversationView {
             }
         });
         composer.update(cx, |state, cx| state.focus(window, cx));
-        Self {
+        let starts_new = subject.conversation_id.is_none();
+        let mut view = Self {
             core,
             load: if subject.conversation_id.is_some() { Load::Loading } else { Load::Ready },
             subject,
@@ -279,12 +286,17 @@ impl ConversationView {
             phase: Phase::Idle,
             connection: None,
             queued: None,
+            returned: None,
             failure: None,
             _load: load,
             _pump: None,
             _heartbeat: None,
             _composer: on_enter,
+        };
+        if starts_new {
+            view.connect(cx);
         }
+        view
     }
 
     fn load_history(core: Arc<Core>, id: i32, cx: &mut Context<Self>) -> Task<()> {
@@ -345,9 +357,28 @@ impl ConversationView {
         options.map(|option| option.option_id.clone()).collect()
     }
 
+    /// The agent's selectors, as `(id, value in force)`. The modes, when
+    /// the agent has them apart from its other selectors, come as `mode`.
+    pub fn selectors(&self) -> Vec<(String, String)> {
+        let mode = self.live.modes.iter().map(|modes| ("mode".to_string(), modes.current_mode_id.clone()));
+        let options = self.live.config_options.iter().map(|option| {
+            let value = match &option.kind {
+                SessionConfigKindInfo::Select(select) => select.current_value.clone(),
+                SessionConfigKindInfo::Boolean(flag) => flag.current_value.to_string(),
+            };
+            (option.id.clone(), value)
+        });
+        mode.chain(options).collect()
+    }
+
+    /// Whether the view has a session open with its agent.
+    pub fn is_connected(&self) -> bool {
+        self.connection.is_some() && self.live.status == Some(ConnectionStatus::Connected)
+    }
+
     /// A turn is running, or about to: closing the view now would cut it off.
     pub fn is_busy(&self) -> bool {
-        self.live.turn_active || self.queued.is_some() || matches!(self.phase, Phase::Connecting | Phase::Installing)
+        self.live.turn_active || self.queued.is_some() || self.phase == Phase::Installing
     }
 
     fn t(&self, key: &str) -> SharedString {
@@ -362,13 +393,14 @@ impl ConversationView {
         }
     }
 
-    /// Nothing has been said and nothing is on its way.
+    /// A new conversation in which nothing has been said yet: the agent
+    /// can still be changed.
     fn untouched(&self) -> bool {
         self.subject.conversation_id.is_none()
-            && self.connection.is_none()
-            && self.phase == Phase::Idle
+            && self.history.is_empty()
             && self.live.items.is_empty()
             && self.queued.is_none()
+            && !self.live.turn_active
     }
 
     // ---- the session ------------------------------------------------------
@@ -391,14 +423,56 @@ impl ConversationView {
         self.failure = None;
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
-        if self.connection.is_some() && self.live.status != Some(ConnectionStatus::Disconnected) {
+        if self.is_connected() {
             self.prompt(text, cx);
         } else {
+            // Goes out when the session is up. One may be on its way already.
             self.queued = Some(text);
-            self.connect(cx);
+            let open = self.connection.is_some() && self.live.status != Some(ConnectionStatus::Disconnected);
+            if !open && self.phase != Phase::Connecting {
+                self.connect(cx);
+            }
         }
         cx.notify();
         true
+    }
+
+    /// Open the session without sending anything, to set its selectors first.
+    pub fn connect_now(&mut self, cx: &mut Context<Self>) {
+        if self.connection.is_none() && self.phase == Phase::Idle {
+            self.failure = None;
+            self.connect(cx);
+        }
+    }
+
+    /// Ask a new conversation's agent to be another one. Only before
+    /// anything has been said.
+    pub fn choose_agent(&mut self, agent: AgentType, cx: &mut Context<Self>) {
+        if !self.untouched() || agent == self.subject.agent {
+            return;
+        }
+        self.subject.agent = agent;
+        self.failure = None;
+        // A session with the other agent is of no use now.
+        self.live = Live::default();
+        self.connect(cx);
+    }
+
+    /// The selector `id` set to `value`: one of the agent's selectors if it
+    /// has one of that id, otherwise its mode for the id `mode`.
+    pub fn selector_for(&self, id: String, value: String) -> Selector {
+        if id == "mode" && !self.live.config_options.iter().any(|option| option.id == id) {
+            Selector::Mode(value)
+        } else {
+            Selector::Config { id, value }
+        }
+    }
+
+    /// Set one of the session's selectors.
+    pub fn choose(&mut self, selector: Selector, cx: &mut Context<Self>) {
+        let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
+        let agent = self.subject.agent;
+        self.call(cx, move |core| async move { core.select(&id, agent, selector).await });
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -427,25 +501,31 @@ impl ConversationView {
                 Err(error) => Err(ConnectError::Other(error.to_string())),
             };
             let opened = result.as_ref().ok().map(|(id, _)| id.clone());
-            let shown = this.update(cx, |this, cx| match result {
-                Ok((id, attached)) => this.attached(id, attached, cx),
-                Err(error) => {
-                    tracing::warn!("[native] {} did not connect: {error}", this.subject.agent);
-                    match error {
-                        ConnectError::NotInstalled(message) => this.phase = Phase::NotInstalled(message.into()),
-                        ConnectError::Other(message) => {
-                            this.phase = Phase::Idle;
-                            this.failure = Some(message.into());
-                            // Hand the text back rather than lose it.
-                            this.queued = None;
-                        }
-                    }
-                    cx.notify();
+            let shown = this.update(cx, |this, cx| {
+                // The agent was changed while this one was starting.
+                if this.subject.agent != agent {
+                    return false;
                 }
+                match result {
+                    Ok((id, attached)) => this.attached(id, attached, cx),
+                    Err(error) => {
+                        tracing::warn!("[native] {} did not connect: {error}", this.subject.agent);
+                        match error {
+                            ConnectError::NotInstalled(message) => this.phase = Phase::NotInstalled(message.into()),
+                            ConnectError::Other(message) => {
+                                this.phase = Phase::Idle;
+                                this.failure = Some(message.into());
+                                this.returned = this.queued.take();
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                true
             });
-            // The view went away while its session was opening: nobody is
-            // left to close it.
-            if let (Err(_), Some(id)) = (shown, opened) {
+            // The view went away while its session was opening, or no longer
+            // wants it: nobody is left to close it.
+            if let (Err(_) | Ok(false), Some(id)) = (shown, opened) {
                 core.spawn({
                     let core = core.clone();
                     async move { core.disconnect(&id).await }
@@ -513,13 +593,15 @@ impl ConversationView {
     }
 
     fn on_incoming(&mut self, batch: Vec<Incoming>, cx: &mut Context<Self>) {
-        let was_active = self.live.turn_active;
+        // A short turn can begin and end inside one batch.
+        let mut was_active = self.live.turn_active;
         let was_asked = self.live.permission.is_some();
         let before = self.live.items.len();
         for incoming in batch {
             match incoming {
                 Incoming::Event(envelope) => {
                     self.live.apply(&envelope.payload);
+                    was_active |= self.live.turn_active;
                 }
                 Incoming::Lagged => {
                     tracing::warn!("[native] fell behind the session's events; catching up from its state");
@@ -740,7 +822,7 @@ impl ConversationView {
                 Err(error) => {
                     tracing::error!("[native] installing {agent} failed: {error}");
                     this.phase = Phase::Idle;
-                    this.queued = None;
+                    this.returned = this.queued.take();
                     this.failure = Some(error.into());
                     cx.notify();
                 }
@@ -851,10 +933,7 @@ impl ConversationView {
                 .small()
                 .label(agent.to_string())
                 .when(agent == self.subject.agent, |button| button.primary())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.subject.agent = agent;
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_agent(agent, cx)))
         });
         v_flex()
             .flex_1()
@@ -941,6 +1020,130 @@ impl ConversationView {
         )
     }
 
+    /// One button per selector the agent offers, each opening its choices.
+    fn render_selectors(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.connection.is_none() {
+            return Vec::new();
+        }
+        let view = cx.entity().downgrade();
+        struct Choice {
+            name: String,
+            value: String,
+            in_force: bool,
+        }
+        struct Group {
+            heading: Option<String>,
+            choices: Vec<Choice>,
+        }
+        /// A selector with a list to pick from.
+        struct Select {
+            id: String,
+            label: String,
+            groups: Vec<Group>,
+            /// How a picked value becomes a selector.
+            selector: Rc<dyn Fn(String) -> Selector>,
+        }
+        let mut selects: Vec<Select> = Vec::new();
+        let mut toggles: Vec<AnyElement> = Vec::new();
+
+        // Agents that predate selectors report their modes apart; the ones
+        // that have selectors list the mode among them.
+        let mode_is_a_selector = self.live.config_options.iter().any(|option| option.category.as_deref() == Some("mode"));
+        if let Some(modes) = self.live.modes.as_ref().filter(|_| !mode_is_a_selector) {
+            let current = modes.available_modes.iter().find(|mode| mode.id == modes.current_mode_id);
+            let label = current.map_or_else(|| modes.current_mode_id.clone(), |mode| mode.name.clone());
+            let choices = modes
+                .available_modes
+                .iter()
+                .map(|mode| Choice {
+                    name: mode.name.clone(),
+                    value: mode.id.clone(),
+                    in_force: mode.id == modes.current_mode_id,
+                })
+                .collect();
+            selects.push(Select {
+                id: "mode".into(),
+                label,
+                groups: vec![Group { heading: None, choices }],
+                selector: Rc::new(Selector::Mode),
+            });
+        }
+        for (index, option) in self.live.config_options.iter().enumerate() {
+            let id = option.id.clone();
+            match &option.kind {
+                SessionConfigKindInfo::Select(select) => {
+                    let choices_of = |options: &[codeg_lib::acp::types::SessionConfigSelectOptionInfo]| {
+                        options
+                            .iter()
+                            .map(|choice| Choice {
+                                name: choice.name.clone(),
+                                value: choice.value.clone(),
+                                in_force: choice.value == select.current_value,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let mut groups = Vec::new();
+                    if !select.options.is_empty() {
+                        groups.push(Group { heading: None, choices: choices_of(&select.options) });
+                    }
+                    groups.extend(select.groups.iter().map(|group| Group {
+                        heading: Some(group.name.clone()),
+                        choices: choices_of(&group.options),
+                    }));
+                    let label = format!("{}: {}", option.name, selected_name(option));
+                    selects.push(Select {
+                        id: id.clone(),
+                        label,
+                        groups,
+                        selector: Rc::new(move |value| Selector::Config { id: id.clone(), value }),
+                    });
+                }
+                SessionConfigKindInfo::Boolean(flag) => {
+                    let turned = (!flag.current_value).to_string();
+                    toggles.push(
+                        div()
+                            .id(SharedString::from(format!("selector-{id}")))
+                            .test_support()
+                            .child(
+                                Button::new(("toggle", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(format!("{} {}", option.name, selected_name(option)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.choose(Selector::Config { id: id.clone(), value: turned.clone() }, cx)
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        let buttons = selects.into_iter().enumerate().map(|(index, Select { id, label, groups, selector })| {
+            let view = view.clone();
+            let button = Button::new(("selector", index)).ghost().xsmall().label(label).dropdown_menu(
+                move |mut menu, _, _| {
+                    for group in &groups {
+                        if let Some(heading) = &group.heading {
+                            menu = menu.separator().label(heading.clone());
+                        }
+                        for Choice { name, value, in_force } in &group.choices {
+                            let (view, selector, value) = (view.clone(), selector.clone(), value.clone());
+                            menu = menu.item(PopupMenuItem::new(name.clone()).checked(*in_force).on_click(
+                                move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| this.choose(selector(value.clone()), cx));
+                                },
+                            ));
+                        }
+                    }
+                    menu.max_h(px(420.)).scrollable(true)
+                },
+            );
+            div().id(SharedString::from(format!("selector-{id}"))).test_support().child(button).into_any_element()
+        });
+        buttons.chain(toggles).collect()
+    }
+
     /// The line under the composer: what the session is doing.
     fn session_line(&self, cx: &mut Context<Self>) -> (SharedString, Hsla) {
         let theme = cx.theme();
@@ -994,7 +1197,20 @@ impl ConversationView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(color).child(line))
+                    .child(div().flex_none().max_w(px(360.)).truncate().text_xs().text_color(color).child(line))
+                    // A stored conversation is only read until asked otherwise.
+                    .when(self.connection.is_none() && self.phase == Phase::Idle && !running, |row| {
+                        row.child(
+                            div().id("connect-button").test_support().child(
+                                Button::new("connect")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(self.t("AcpAgentSettings.openCode.connect.action"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.connect_now(cx))),
+                            ),
+                        )
+                    })
+                    .child(h_flex().flex_1().min_w_0().gap_1().flex_wrap().children(self.render_selectors(cx)))
                     .child(button),
             )
     }
@@ -1011,7 +1227,16 @@ impl ConversationView {
 }
 
 impl Render for ConversationView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A prompt that could not be sent goes back where it was typed, in
+        // front of whatever has been typed since.
+        if let Some(text) = self.returned.take() {
+            self.composer.update(cx, |state, cx| {
+                let typed = state.value().to_string();
+                let both = if typed.trim().is_empty() { text } else { format!("{text}\n{typed}") };
+                state.set_value(both, window, cx);
+            });
+        }
         let empty = self.history.is_empty() && self.live.items.is_empty();
         let body = match &self.load {
             Load::Loading => self.notice(self.catalog.t("SystemSettings.loading"), cx),

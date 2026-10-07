@@ -11,6 +11,9 @@ containing "fail" answers the prompt with an error.
 
 It can also load a session it is given the id of, replaying one old exchange
 the way real agents replay their history.
+
+It offers one selector, a model with two values, and a prompt containing
+"model" is answered with the one in force.
 """
 import json
 import queue
@@ -22,6 +25,15 @@ out_lock = threading.Lock()
 replies = {}  # id of a request we sent -> queue for its response
 cancelled = threading.Event()
 next_id = [1000]
+config = {"model": "fast"}
+
+
+def config_options():
+    return [{
+        "id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": config["model"],
+        "options": [{"value": "fast", "name": "Fast"}, {"value": "smart", "name": "Smart"}],
+    }]
 
 
 def send(message):
@@ -51,6 +63,10 @@ def run_prompt(request_id, params):
     said = " ".join(block.get("text", "") for block in params.get("prompt", []) if block.get("type") == "text")
     cancelled.clear()
 
+    if "model" in said:
+        text(session, f"model={config['model']}")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
     if "fail" in said:
         send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32000, "message": "the fake agent was told to fail"}})
         return
@@ -114,12 +130,16 @@ def main():
             }})
         elif method == "session/new":
             sessions += 1
-            send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": f"fake-session-{sessions}"}})
+            send({"jsonrpc": "2.0", "id": request_id,
+                  "result": {"sessionId": f"fake-session-{sessions}", "configOptions": config_options()}})
+        elif method == "session/set_config_option":
+            config[params["configId"]] = params["value"]
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})
         elif method == "session/load":
             session = params["sessionId"]
             update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "旧问题"}})
             text(session, "旧回答")
-            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})
         elif method == "session/prompt":
             threading.Thread(target=run_prompt, args=(request_id, params), daemon=True).start()
         elif method == "session/cancel":

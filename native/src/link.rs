@@ -42,10 +42,15 @@ pub enum DevCommand {
     Stop,
     /// Accept the offer to install the agent's adapter.
     Install,
+    /// Open the conversation's session without sending anything.
+    Connect,
+    /// Set one of the agent's selectors (`id=mode` for its modes).
+    Select { id: String, value: String },
 }
 
 /// `codeg://dev/new?folder=3&agent=custom:x`, `codeg://dev/send?text=hi%20there`,
-/// `codeg://dev/permit?option=allow`, `codeg://dev/stop`, `codeg://dev/install`.
+/// `codeg://dev/permit?option=allow`, `codeg://dev/stop`, `codeg://dev/install`,
+/// `codeg://dev/connect`, `codeg://dev/select?id=model&value=opus`.
 pub fn dev_command(link: &str) -> Option<DevCommand> {
     let rest = link.strip_prefix("codeg://dev/")?;
     let (verb, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -58,6 +63,8 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "permit" => value("option").map(DevCommand::Permit),
         "stop" => Some(DevCommand::Stop),
         "install" => Some(DevCommand::Install),
+        "connect" => Some(DevCommand::Connect),
+        "select" => Some(DevCommand::Select { id: value("id")?, value: value("value")? }),
         _ => None,
     }
 }
@@ -109,6 +116,12 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/permit?option=allow"), Some(DevCommand::Permit("allow".into())));
         assert_eq!(dev_command("codeg://dev/stop"), Some(DevCommand::Stop));
         assert_eq!(dev_command("codeg://dev/install"), Some(DevCommand::Install));
+        assert_eq!(dev_command("codeg://dev/connect"), Some(DevCommand::Connect));
+        assert_eq!(
+            dev_command("codeg://dev/select?id=model&value=smart"),
+            Some(DevCommand::Select { id: "model".into(), value: "smart".into() })
+        );
+        assert_eq!(dev_command("codeg://dev/select?id=model"), None);
         // Not a dev link, an unknown verb, a missing argument.
         assert_eq!(dev_command("codeg://session/3"), None);
         assert_eq!(dev_command("codeg://dev/quit"), None);

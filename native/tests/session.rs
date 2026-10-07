@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use codeg_lib::acp::types::ConnectionStatus;
 use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{items_from_turns, Item};
-use codeg_native::core::{Attached, ConnectError, Core};
-use codeg_native::live::Live;
+use codeg_native::core::{Attached, ConnectError, Core, Selector};
+use codeg_native::live::{selected_name, Live};
 use common::{register_fake_agent, register_missing_agent, said, Sandbox};
 
 /// A session as the window holds it: the reducer, fed from the stream.
@@ -74,6 +74,15 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         let mut session = Session { live: Live::from_snapshot(&attached.snapshot), attached, seen: Vec::new() };
         session.until("the handshake", |live| live.status == Some(ConnectionStatus::Connected)).await;
         assert_eq!(sandbox.agents_running(), 1, "one agent process");
+
+        // The agent offers a model selector. Setting it takes effect in the
+        // session, and is remembered for the agent.
+        let model = |live: &Live| live.config_options.iter().find(|option| option.id == "model").map(selected_name);
+        session.until("the selectors", |live| model(live).is_some()).await;
+        assert_eq!(model(&session.live).as_deref(), Some("Fast"));
+        core.select(&connection, agent, Selector::Config { id: "model".into(), value: "smart".into() }).await.unwrap();
+        session.until("the model to change", |live| model(live).as_deref() == Some("Smart")).await;
+        assert_eq!(core.selector_prefs(agent).await.config_values.get("model").map(String::as_str), Some("smart"));
 
         // Turn 1: text, a tool call that asks first, allowed.
         let conversation = core
@@ -181,6 +190,9 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         let attached = core.attach(&connection).await.expect("the connection exists");
         let mut session = Session { live: Live::from_snapshot(&attached.snapshot), attached, seen: Vec::new() };
         session.until("the second handshake", |live| live.status == Some(ConnectionStatus::Connected)).await;
+        // A new agent process starts on its own default; the remembered
+        // choice is put back before the session is handed over.
+        session.until("the remembered model", |live| model(live).as_deref() == Some("Smart")).await;
         let linked = core.prompt(&connection, "接着写".into(), Some(folder), Some(conversation)).await.unwrap();
         assert!(linked.is_none() || linked == Some(conversation), "no second row: {linked:?}");
         session.until("the permission request after resuming", |live| live.permission.is_some()).await;
@@ -190,6 +202,8 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         core.respond_permission(&connection, &permission.request_id, "allow").await.unwrap();
         session.until("the end of the resumed turn", |live| !live.turn_active && live.items.last() == Some(&said("写好了。"))).await;
         assert_eq!(core.sidebar().await.unwrap().conversations.len(), 1, "still one conversation");
+        core.prompt(&connection, "which model?".into(), Some(folder), Some(conversation)).await.unwrap();
+        session.until("the agent to name its model", |live| live.items.last() == Some(&said("model=smart"))).await;
 
         core.disconnect(&connection).await;
         let deadline = Instant::now() + Duration::from_secs(5);
