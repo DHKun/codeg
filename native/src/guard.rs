@@ -34,6 +34,35 @@ const BUNDLE_PATH_VARS: [&str; 3] = ["LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOM
 /// Shell bookkeeping that describes the probe, not the user's environment.
 const SHELL_NOISE: [&str; 5] = ["_", "SHLVL", "PWD", "OLDPWD", PROBE_MARKER];
 
+/// Where this build keeps its data is decided by the launch itself (its
+/// arguments, its own environment), never by a shell startup file: a
+/// development run must not be steered into the real data by an export
+/// meant for the Tauri build.
+const NEVER_FROM_SHELL: [&str; 2] = ["CODEG_HOME", "CODEG_DATA_DIR"];
+/// What a login starts with before any startup file has run.
+const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// The variables that describe the login session rather than one launch.
+/// The probe is given these and nothing else (see [`session_base`]).
+const SESSION_VARS: [&str; 16] = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "DESKTOP_SESSION",
+    "XMODIFIERS",
+    "GTK_IM_MODULE",
+    "QT_IM_MODULE",
+];
+const SESSION_PREFIXES: [&str; 3] = ["LC_", "XDG_", "KDE_"];
+
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
 /// True in a process that descends from our own shell probe.
@@ -113,12 +142,34 @@ pub enum ProbeError {
     Garbled,
 }
 
-/// The environment an interactive login `shell` ends up with.
+/// The part of `env` that belongs to the login session, with the PATH a
+/// login starts from.
+///
+/// The probe's result is kept and reused by later launches, so it has to be
+/// what the shell's startup files make of the *session*. Started from a
+/// launch's whole environment it would also carry that launch's own
+/// variables (a data directory, a debug switch) into every launch after it.
+pub fn session_base(env: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    let mut base: Vec<(OsString, OsString)> = env
+        .into_iter()
+        .filter(|(key, _)| {
+            let name = key.to_string_lossy();
+            SESSION_VARS.contains(&name.as_ref()) || SESSION_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        })
+        .collect();
+    base.push(("PATH".into(), SYSTEM_PATH.into()));
+    base
+}
+
+/// The environment an interactive login `shell` builds for this session.
 pub fn probe_shell_env(shell: &Path, deadline: Duration) -> Result<BTreeMap<String, String>, ProbeError> {
     // Delimiters, because rc files may print anything before and after.
     const MARK: &str = "__CODEG_ENV__";
     let script = format!("printf '%s' '{MARK}'; command env -0; printf '%s' '{MARK}'");
-    probe_with(Command::new(shell).args(["-ilc", &script]), std::env::vars_os(), MARK, deadline)
+    let mut vars =
+        probe_with(Command::new(shell).args(["-ilc", &script]), session_base(std::env::vars_os()), MARK, deadline)?;
+    vars.retain(|key, _| !NEVER_FROM_SHELL.contains(&key.as_str()));
+    Ok(vars)
 }
 
 /// Run `command` as the probe: with `base_env` scrubbed and the marker set,
@@ -191,11 +242,18 @@ fn parse_env_block(bytes: &[u8], mark: &str) -> Option<BTreeMap<String, String>>
 /// environment may hold API keys, and this way they are never written to disk.
 #[derive(Serialize, Deserialize)]
 struct Cached {
+    /// [`CACHE_VERSION`] when it was written.
+    version: u32,
     shell: PathBuf,
     /// Modification times of the shell's startup files when the probe ran.
     rc_stamp: Vec<(PathBuf, u64)>,
     vars: BTreeMap<String, String>,
 }
+
+/// Raised whenever what the cache holds changes meaning, so a file written
+/// by an older build is probed again rather than trusted. Version 2: the
+/// probe starts from the session, not from the launch.
+const CACHE_VERSION: u32 = 2;
 
 fn cache_path() -> Option<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
@@ -215,7 +273,7 @@ fn rc_stamp(home: &Path) -> Vec<(PathBuf, u64)> {
 
 fn read_cache(path: &Path, shell: &Path, stamp: &[(PathBuf, u64)]) -> Option<BTreeMap<String, String>> {
     let cached: Cached = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (cached.shell == shell && cached.rc_stamp == stamp).then_some(cached.vars)
+    (cached.version == CACHE_VERSION && cached.shell == shell && cached.rc_stamp == stamp).then_some(cached.vars)
 }
 
 fn write_cache(path: &Path, cached: &Cached) {
@@ -244,6 +302,42 @@ pub enum ShellEnvSource {
     Inherited(ProbeError),
 }
 
+/// The search path to run with, given our own and the login shell's.
+///
+/// Started from a terminal, ours already holds everything the shell's has,
+/// possibly with more in front (a virtualenv, say): it is left alone.
+/// Started from the desktop, ours is the bare system path: the shell's
+/// order wins, and whatever only we had goes after it.
+pub fn merged_path(own: &str, shell: &str) -> String {
+    let entries = |path: &str| -> Vec<String> {
+        path.split(':').filter(|entry| !entry.is_empty()).map(str::to_string).collect()
+    };
+    let (ours, theirs) = (entries(own), entries(shell));
+    if theirs.iter().all(|entry| ours.contains(entry)) {
+        return own.to_string();
+    }
+    let extra = ours.into_iter().filter(|entry| !theirs.contains(entry));
+    theirs.iter().cloned().chain(extra).collect::<Vec<_>>().join(":")
+}
+
+/// What to set in a process whose environment is `own`, given what the
+/// login shell reports: the variables it lacks, and the merged PATH. A
+/// variable the launch was given is never overridden.
+pub fn adopted(own: &BTreeMap<String, String>, shell: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    shell
+        .iter()
+        .filter(|(key, _)| !NEVER_FROM_SHELL.contains(&key.as_str()))
+        .filter_map(|(key, value)| match own.get(key) {
+            Some(ours) if key == "PATH" => {
+                let merged = merged_path(ours, value);
+                (&merged != ours).then_some((key.clone(), merged))
+            }
+            Some(_) => None,
+            None => Some((key.clone(), value.clone())),
+        })
+        .collect()
+}
+
 /// Give this process the login shell's environment (PATH above all), so the
 /// agents and tools it starts are found the way they are in a terminal.
 ///
@@ -263,24 +357,20 @@ pub unsafe fn adopt_shell_env() -> ShellEnvSource {
             match probe_shell_env(&shell, PROBE_DEADLINE) {
                 Ok(vars) => {
                     if let Some(path) = &cache {
-                        write_cache(path, &Cached { shell: shell.clone(), rc_stamp: stamp, vars: vars.clone() });
+                        let cached = Cached { version: CACHE_VERSION, shell: shell.clone(), rc_stamp: stamp, vars };
+                        write_cache(path, &cached);
+                        (cached.vars, ShellEnvSource::Probe(started.elapsed()))
+                    } else {
+                        (vars, ShellEnvSource::Probe(started.elapsed()))
                     }
-                    (vars, ShellEnvSource::Probe(started.elapsed()))
                 }
                 Err(error) => return ShellEnvSource::Inherited(error),
             }
         }
     };
-    for (key, value) in &vars {
-        // A fresh probe started from this very environment, so whatever it
-        // reports is this launch's truth. A cached one came from an earlier
-        // launch: it fills in what is missing and supplies PATH, but does not
-        // override a variable this launch was explicitly given.
-        let cached_and_already_set =
-            source == ShellEnvSource::Cache && key != "PATH" && std::env::var_os(key).is_some();
-        if !cached_and_already_set {
-            std::env::set_var(key, value);
-        }
+    let own: BTreeMap<String, String> = std::env::vars().collect();
+    for (key, value) in adopted(&own, &vars) {
+        std::env::set_var(key, value);
     }
     source
 }
@@ -294,7 +384,7 @@ pub fn refresh_shell_env_cache() {
         let shell = PathBuf::from(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
         let stamp = dirs::home_dir().map(|home| rc_stamp(&home)).unwrap_or_default();
         if let Ok(vars) = probe_shell_env(&shell, PROBE_DEADLINE) {
-            write_cache(&path, &Cached { shell, rc_stamp: stamp, vars });
+            write_cache(&path, &Cached { version: CACHE_VERSION, shell, rc_stamp: stamp, vars });
         }
     });
 }
@@ -393,9 +483,10 @@ mod tests {
         let path = dir.path().join("codeg-native").join("shell-env.json");
         let stamp = vec![(PathBuf::from("/home/u/.zshrc"), 100)];
         let vars: BTreeMap<String, String> = [("PATH".to_string(), "/a".to_string())].into();
-        write_cache(&path, &Cached { shell: "/usr/bin/zsh".into(), rc_stamp: stamp.clone(), vars: vars.clone() });
+        let cached = |version| Cached { version, shell: "/usr/bin/zsh".into(), rc_stamp: stamp.clone(), vars: vars.clone() };
+        write_cache(&path, &cached(CACHE_VERSION));
 
-        assert_eq!(read_cache(&path, Path::new("/usr/bin/zsh"), &stamp), Some(vars));
+        assert_eq!(read_cache(&path, Path::new("/usr/bin/zsh"), &stamp), Some(vars.clone()));
         assert_eq!(read_cache(&path, Path::new("/usr/bin/bash"), &stamp), None);
         let edited = vec![(PathBuf::from("/home/u/.zshrc"), 101)];
         assert_eq!(read_cache(&path, Path::new("/usr/bin/zsh"), &edited), None);
@@ -403,5 +494,70 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the cache may hold API keys");
+
+        // What an older build wrote is not trusted, with or without a version.
+        write_cache(&path, &cached(CACHE_VERSION - 1));
+        assert_eq!(read_cache(&path, Path::new("/usr/bin/zsh"), &stamp), None);
+        std::fs::write(&path, r#"{"shell":"/usr/bin/zsh","rc_stamp":[["/home/u/.zshrc",100]],"vars":{"PATH":"/a"}}"#).unwrap();
+        assert_eq!(read_cache(&path, Path::new("/usr/bin/zsh"), &stamp), None);
+    }
+
+    /// The bug this guards against: a launch on a scratch data directory
+    /// with a debug switch set left both in the cache, and the next launch,
+    /// on another directory, ran with them.
+    #[test]
+    fn the_probe_is_given_the_session_and_nothing_of_the_launch() {
+        let launch = env(&[
+            ("HOME", "/home/u"),
+            ("LANG", "zh_CN.UTF-8"),
+            ("LC_TIME", "en_GB.UTF-8"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("PATH", "/tmp/venv/bin:/usr/bin"),
+            ("CODEG_HOME", "/data/scratch"),
+            ("CODEG_DATA_DIR", "/data/scratch"),
+            ("CODEG_NATIVE_DEV", "1"),
+            ("WAYLAND_DEBUG", "1"),
+            ("CARGO_HOME", "/data/cargo"),
+            ("SOME_API_KEY", "given to this launch only"),
+        ]);
+        let base = session_base(launch);
+        let names: Vec<&str> = base.iter().filter_map(|(key, _)| key.to_str()).collect();
+        assert_eq!(names, ["HOME", "LANG", "LC_TIME", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "PATH"]);
+        assert_eq!(get(&base, "PATH"), Some(SYSTEM_PATH));
+    }
+
+    #[test]
+    fn what_the_launch_was_given_wins_and_the_shell_fills_in_the_rest() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+        };
+        let own = map(&[("PATH", "/usr/bin:/bin"), ("EDITOR", "vi"), ("CODEG_DATA_DIR", "/data/scratch")]);
+        let shell = map(&[
+            ("PATH", "/home/u/.local/bin:/usr/bin:/bin"),
+            ("EDITOR", "nvim"),
+            ("MISE_SHELL", "zsh"),
+            // Exported in a startup file for the other build.
+            ("CODEG_HOME", "/home/u/.codeg"),
+            ("CODEG_DATA_DIR", "/home/u/.local/share/app.codeg"),
+        ]);
+        assert_eq!(
+            adopted(&own, &shell),
+            [
+                ("MISE_SHELL".to_string(), "zsh".to_string()),
+                ("PATH".to_string(), "/home/u/.local/bin:/usr/bin:/bin".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_search_path_keeps_a_terminal_launch_as_it_is_and_completes_a_desktop_one() {
+        let shell = "/home/u/.local/share/mise/shims:/home/u/.cargo/bin:/usr/bin:/bin";
+        // From the desktop: the shell's order, then what only we had.
+        assert_eq!(merged_path("/usr/bin:/bin:/opt/vendor/bin", shell), format!("{shell}:/opt/vendor/bin"));
+        // From a terminal with a virtualenv in front: untouched.
+        let terminal = format!("/tmp/venv/bin:{shell}");
+        assert_eq!(merged_path(&terminal, shell), terminal);
+        assert_eq!(merged_path("", shell), shell);
     }
 }
