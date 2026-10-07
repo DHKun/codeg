@@ -8,7 +8,13 @@
 //!
 //! Each addition is listed in `docs/native/CORE_PATCHES.md`.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use sea_orm::DatabaseConnection;
+
+use crate::acp::error::AcpError;
+use crate::db::AppDatabase;
 
 use crate::chat_channel::manager::ChatChannelManager;
 use crate::commands::conversations::{self, ListAllConversationsOptions};
@@ -63,4 +69,33 @@ pub async fn load_system_language_settings(
     conn: &DatabaseConnection,
 ) -> Result<SystemLanguageSettings, crate::app_error::AppCommandError> {
     system_settings::load_system_language_settings(conn).await
+}
+
+/// `commands::acp::verify_agent_installed`: the guard a session runs before
+/// connecting. A session must never trigger a download or an install.
+pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpError> {
+    crate::commands::acp::verify_agent_installed(agent_type).await
+}
+
+/// `commands::acp::build_session_runtime_env`: the environment an agent
+/// process is started with (provider keys, proxy, git credential helper).
+pub async fn build_session_runtime_env(
+    db: &AppDatabase,
+    agent_type: AgentType,
+    session_id: Option<&str>,
+    data_dir: &Path,
+) -> Result<BTreeMap<String, String>, AcpError> {
+    crate::commands::acp::build_session_runtime_env(db, agent_type, session_id, data_dir).await
+}
+
+/// `commands::acp::acp_prepare_npx_agent_core` at the registry's pinned
+/// version: install an npm-distributed agent adapter. Progress is reported on
+/// `app://agent-install` under `task_id`.
+pub async fn install_npx_agent(
+    agent_type: AgentType,
+    task_id: String,
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+) -> Result<String, AcpError> {
+    crate::commands::acp::acp_prepare_npx_agent_core(agent_type, None, None, false, task_id, db, emitter).await
 }

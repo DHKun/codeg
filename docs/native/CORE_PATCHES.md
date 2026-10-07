@@ -25,6 +25,9 @@
 | `list_all_conversations` 和 `ConversationFilter` | `commands::conversations::list_all_conversations_core` 和它的参数结构 | 侧栏会话列表 |
 | `load_system_language_settings` | `commands::system_settings::load_system_language_settings` | 设置里的语言 |
 | `SYSTEM_LANGUAGE_SETTINGS_KEY`、`LANGUAGE_SETTINGS_UPDATED_EVENT` | `commands::system_settings` 里同名的两个常量 | 写入语言设置并广播 |
+| `verify_agent_installed` | `commands::acp::verify_agent_installed` | 连接前确认 agent 的适配器已安装。没装就提示安装，会话本身从不下载东西 |
+| `build_session_runtime_env` | `commands::acp::build_session_runtime_env` | 启动 agent 进程时带的环境（服务商密钥、代理、git 凭据助手） |
+| `install_npx_agent` | `commands::acp::acp_prepare_npx_agent_core`，固定按注册表钉的版本、不强制重装 | 对话里「未安装」提示上的安装按钮 |
 
 ## 没有改核心、而是在原生端绕过去的地方
 
@@ -35,3 +38,14 @@
 | `native/src/core.rs` 的 `APPEARANCE_MODE_KEY` | `commands/windows.rs` 的 `APPEARANCE_MODE_DB_KEY` | 那个文件只在 Tauri 构建里存在。键名 `appearance_mode` 和取值 `system` / `light` / `dark` 是照抄的 |
 | `native/src/core.rs` 的 `set_language_settings` | `commands/system_settings.rs` 的 `update_system_language_settings` | 上游那个函数带 Tauri 参数。原生端写同一个键、发同一个事件 |
 | `native/src/core.rs` 的 `Core::boot` | `src/bin/codeg_server.rs` 的 `async_main` | 启动顺序照抄到建路由之前。上游往启动流程里加东西时，这里要跟着看要不要加 |
+| `native/src/core.rs` 的 `Core::connect` | `commands/acp.rs` 的 `acp_connect`（Tauri 命令） | 上游那个函数带窗口参数，并顺带处理首选模式、权限模式覆盖等。原生端现在只做「算环境 → 确认已安装 → `spawn_agent`」这三步，首选模式和配置项还没接 |
+| `native/src/live.rs` | `src/contexts/` 下前端的实时消息归并逻辑 | 把 `AcpEvent` 归并成界面上的条目。现在只处理文字、思考、工具调用、权限、状态、错误这几类事件，其余 30 多种事件忽略。上游新增事件类型不会让它编译失败，要靠对照 `PARITY.md` 发现 |
+
+## 观察到的核心行为（没有改）
+
+写原生端时碰到、会影响界面但不属于本任务该改的地方。记在这里是为了以后看到同样的现象不用再查一遍。
+
+| 现象 | 原因 | 原生端怎么处理 |
+|---|---|---|
+| `TurnComplete` 之后还会收到属于这一轮的文字或工具更新 | 核心的回合循环在「agent 的应答」和「排队的通知」之间随机取一个（`acp/connection.rs` 的测试注释里写明了）。agent 把最后几条通知和应答连着发出时，应答可能先被处理 | `live.rs` 在回合结束后不关闭正在接收的那段文字，迟到的内容接在原来那句后面。测试里等的是「用户最终看到的内容」，不是「回合结束」这一刻 |
+| 自定义 agent 的历史记录可能缺每轮最后一小段 | 同上。自定义 agent 的历史是核心自己记的，迟到的那几条有时没记进去。内置 agent（Claude Code 等）的历史读的是 agent 自己的会话文件，不受影响 | 不处理。实时界面上内容是全的，只有关掉重开后从历史里读才会缺 |
