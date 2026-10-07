@@ -268,6 +268,17 @@ pub fn diff_pair() -> (String, String) {
     (old, new)
 }
 
+/// [`diff_pair`] as unified diff text, for toolkits that only have a text
+/// view to show it in.
+pub fn unified_diff() -> String {
+    let (old, new) = diff_pair();
+    similar::TextDiff::from_lines(&old, &new)
+        .unified_diff()
+        .context_radius(3)
+        .header("a/src/handlers.rs", "b/src/handlers.rs")
+        .to_string()
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     pub id: u32,
@@ -325,5 +336,8 @@ mod tests {
         assert_eq!(nodes.len(), 500);
         assert!(edges.len() > 500);
         assert!(code_file(5_000).lines().count() >= 5_000);
+        let diff = unified_diff();
+        assert!(diff.starts_with("--- a/src/handlers.rs"));
+        assert!(diff.lines().any(|line| line.starts_with('+') && line.contains("新增的一行")));
     }
 }

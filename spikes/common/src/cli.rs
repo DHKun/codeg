@@ -4,7 +4,9 @@
 //! spike-<toolkit> [--screen chat|markdown|term|code|canvas|overlay]
 //!                 [--bench startup|idle|scroll|stream|scrollstream|canvas|frames]
 //!                 [--report FILE] [--exit-after SECONDS] [--messages N]
+//!                 [--settle SECONDS]
 //!                 [--term-cmd "COMMAND"] [--term-keys "KEYS"]
+//!                 [--overlay through|solid] [--paste]
 //! ```
 
 use std::path::PathBuf;
@@ -66,11 +68,18 @@ pub struct Args {
     pub report: Option<PathBuf>,
     pub exit_after: Option<f32>,
     pub messages: usize,
+    /// Seconds to wait after the first frame before a benchmark measures.
+    pub settle: f32,
     /// Program to run in the terminal screen instead of `$SHELL`.
     pub term_cmd: Option<String>,
     /// Bytes to type into the terminal one second after it starts. `\r`,
     /// `\e` and `\t` escapes are understood.
     pub term_keys: Option<String>,
+    /// Open the overlay window at startup; `Some(true)` is click-through.
+    pub overlay: Option<bool>,
+    /// Read the clipboard shortly after startup and log what images it
+    /// holds, as a paste into the composer would.
+    pub paste: bool,
 }
 
 impl Default for Args {
@@ -81,8 +90,11 @@ impl Default for Args {
             report: None,
             exit_after: None,
             messages: 5000,
+            settle: crate::script::SETTLE_SECONDS,
             term_cmd: None,
             term_keys: None,
+            overlay: None,
+            paste: false,
         }
     }
 }
@@ -127,14 +139,17 @@ pub fn parse_from(args: impl IntoIterator<Item = String>) -> Args {
             "--report" => out.report = Some(PathBuf::from(value())),
             "--exit-after" => out.exit_after = value().parse().ok(),
             "--messages" => out.messages = value().parse().unwrap_or(out.messages),
+            "--settle" => out.settle = value().parse().unwrap_or(out.settle),
             "--term-cmd" => out.term_cmd = Some(value()),
             "--term-keys" => out.term_keys = Some(unescape(&value())),
+            "--overlay" => out.overlay = Some(value() != "solid"),
+            "--paste" => out.paste = true,
             "-h" | "--help" => {
                 println!(
                     "usage: [--screen chat|markdown|term|code|canvas|overlay] \
                      [--bench startup|idle|scroll|stream|scrollstream|canvas|frames] \
-                     [--report FILE] [--exit-after SECONDS] [--messages N] \
-                     [--term-cmd COMMAND] [--term-keys KEYS]"
+                     [--report FILE] [--exit-after SECONDS] [--messages N] [--settle SECONDS] \
+                     [--term-cmd COMMAND] [--term-keys KEYS] [--overlay through|solid] [--paste]"
                 );
                 std::process::exit(0);
             }

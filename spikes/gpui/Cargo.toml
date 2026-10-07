@@ -1,0 +1,31 @@
+[package]
+name = "spike-gpui"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Toolkit prototype: gpui with gpui-component"
+
+[dependencies]
+spike-common = { path = "../common" }
+# crates.io's `gpui` stopped at 0.2.2 (2025-10). `gpui-kit` pins and re-exports
+# `gpui-pre` (a snapshot of Zed's gpui published alongside it), `gpui-base` and
+# `gpui-component`, so this one exact version fixes the whole stack.
+gpui-kit = { version = "=0.7.1", features = [
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+    "tree-sitter-python",
+    "tree-sitter-bash",
+    "tree-sitter-markdown",
+    "tree-sitter-diff",
+] }
+
+# Already in the tree through gpui; named here for the channels that carry
+# stream chunks and PTY wake-ups onto the UI thread.
+smol = "2"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
