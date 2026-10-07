@@ -8,6 +8,7 @@ Checks:
   wayland    starts without DISPLAY; is not an X11 client; protocols it binds
   startup    process start to first frame, five runs
   idle       frames committed and CPU used while sitting still for a minute
+  idle-unfocused  the same with nothing focused, so no caret blinks
   scroll     scripted scroll through 5000 messages, on each display
   stream     streamed reply while following the bottom
   scrollstream  scripted scroll while a reply streams in
@@ -220,12 +221,17 @@ def check_startup(spike: Spike) -> dict:
     }
 
 
-def check_idle(spike: Spike) -> dict:
+def check_idle(spike: Spike, focused: bool = True) -> dict:
+    """Sixty seconds of nothing. With the composer focused its caret blinks,
+    which is the honest resting state of a chat window; without focus there
+    should be no reason to draw at all."""
     env = dict(os.environ)
     env["WAYLAND_DEBUG"] = "1"
-    report = RAW / f"{spike.name}-idle.json"
+    tag = "idle" if focused else "idle-unfocused"
+    report = RAW / f"{spike.name}-{tag}.json"
     report.unlink(missing_ok=True)
-    run = spike.launch(["--bench", "idle", "--report", str(report)], "idle", env)
+    extra = [] if focused else ["--no-focus"]
+    run = spike.launch(["--bench", "idle", "--report", str(report), *extra], tag, env)
     run.wait(120)
     text = run.text()
     span = text.split("[spike] idle-span-begin", 1)[-1].split("[spike] idle-span-end", 1)[0]
@@ -425,6 +431,7 @@ CHECKS = {
     "wayland": check_wayland,
     "startup": check_startup,
     "idle": check_idle,
+    "idle-unfocused": lambda s: check_idle(s, focused=False),
     "scroll": lambda s: check_motion(s, "scroll"),
     "stream": lambda s: check_motion(s, "stream"),
     "scrollstream": lambda s: check_motion(s, "scrollstream"),

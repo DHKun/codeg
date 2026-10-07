@@ -6,7 +6,7 @@
 //!                 [--report FILE] [--exit-after SECONDS] [--messages N]
 //!                 [--settle SECONDS]
 //!                 [--term-cmd "COMMAND"] [--term-keys "KEYS"]
-//!                 [--overlay through|solid] [--paste]
+//!                 [--overlay through|solid] [--paste] [--no-focus]
 //! ```
 
 use std::path::PathBuf;
@@ -80,6 +80,9 @@ pub struct Args {
     /// Read the clipboard shortly after startup and log what images it
     /// holds, as a paste into the composer would.
     pub paste: bool,
+    /// Leave the composer unfocused, so no caret blinks: the idle benchmark
+    /// then measures a window with nothing at all going on.
+    pub no_focus: bool,
 }
 
 impl Default for Args {
@@ -95,6 +98,7 @@ impl Default for Args {
             term_keys: None,
             overlay: None,
             paste: false,
+            no_focus: false,
         }
     }
 }
@@ -144,12 +148,13 @@ pub fn parse_from(args: impl IntoIterator<Item = String>) -> Args {
             "--term-keys" => out.term_keys = Some(unescape(&value())),
             "--overlay" => out.overlay = Some(value() != "solid"),
             "--paste" => out.paste = true,
+            "--no-focus" => out.no_focus = true,
             "-h" | "--help" => {
                 println!(
                     "usage: [--screen chat|markdown|term|code|canvas|overlay] \
                      [--bench startup|idle|scroll|stream|scrollstream|canvas|frames] \
                      [--report FILE] [--exit-after SECONDS] [--messages N] [--settle SECONDS] \
-                     [--term-cmd COMMAND] [--term-keys KEYS] [--overlay through|solid] [--paste]"
+                     [--term-cmd COMMAND] [--term-keys KEYS] [--overlay through|solid] [--paste] [--no-focus]"
                 );
                 std::process::exit(0);
             }

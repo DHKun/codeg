@@ -1,0 +1,38 @@
+[package]
+name = "spike-iced"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Toolkit prototype: iced"
+
+[dependencies]
+spike-common = { path = "../common" }
+# Wayland only: the x11 feature is left off on purpose.
+iced = { version = "=0.14.0", default-features = false, features = [
+    "wgpu",
+    "wayland",
+    "tokio",
+    "markdown",
+    "highlighter",
+    "canvas",
+    "image",
+    "lazy",
+    "advanced",
+    # Without this, text is shaped glyph by glyph and CJK falls back badly.
+    "advanced-shaping",
+    "linux-theme-detection",
+    # The adapter and backend names for the report.
+    "sysinfo",
+] }
+iced_term = "=0.8.0"
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+iced_test = "=0.14.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true

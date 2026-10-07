@@ -1,0 +1,30 @@
+[package]
+name = "spike-egui"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Toolkit prototype: egui"
+
+[dependencies]
+spike-common = { path = "../common" }
+# Wayland only, wgpu renderer: the x11 and glow features are left off on purpose.
+eframe = { version = "=0.36.2", default-features = false, features = [
+    "wgpu",
+    "wayland",
+    "default_fonts",
+] }
+egui_extras = { version = "=0.36.2", features = ["syntect", "image"] }
+egui_commonmark = { version = "=0.25.0", features = ["better_syntax_highlighting"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# egui's own clipboard is text only; this is what reads a pasted image.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
+serde_json = "1"
+
+[dev-dependencies]
+egui_kittest = "=0.36.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true

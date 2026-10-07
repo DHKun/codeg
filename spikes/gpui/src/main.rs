@@ -73,7 +73,7 @@ impl Shell {
         };
         shell.show(shell.screen, window, cx);
         shell.schedule(window, cx);
-        if shell.screen == Screen::Chat {
+        if shell.screen == Screen::Chat && !shell.args.no_focus {
             shell.chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
         }
         if let Some(click_through) = shell.args.overlay {

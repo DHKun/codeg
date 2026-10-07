@@ -238,15 +238,55 @@ impl Render for ChatView {
                         })))
                     })
                     .children(self.paste_note.clone().map(|note| div().text_xs().child(note)))
-                    .child(composer)
+                    .child(div().id("composer").test_support().child(composer))
                     .child(
                         h_flex().justify_end().child(
-                            Button::new("send")
-                                .primary()
-                                .label("发送")
-                                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                            div().id("send-button").test_support().child(
+                                Button::new("send")
+                                    .primary()
+                                    .label("发送")
+                                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                            ),
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Named imports only: a glob of `gpui_kit` would bring in its `test`
+    // macro and shadow the built-in `#[test]` the attribute expands to.
+    use super::ChatView;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{px, size, AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions};
+
+    /// No display needed: the window is headless and the clicks and text go
+    /// through the same hit testing and input handling as real ones.
+    #[gpui_kit::test]
+    fn typing_and_sending_adds_a_message(cx: &mut TestAppContext) {
+        let (window, chat) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let bounds = Bounds { origin: Point::default(), size: size(px(900.), px(700.)) };
+            gpui_kit::open_window(
+                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+                cx,
+                |window, cx| cx.new(|cx| ChatView::new(20, window, cx)),
+            )
+            .expect("open the test window")
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer", cx);
+            window.input("你好 hello", cx);
+            window.click("send-button", cx);
+        })
+        .expect("drive the window");
+        chat.update(cx, |chat, _| {
+            // The user's message and the assistant row the reply streams into.
+            assert_eq!(chat.rows.len(), 22);
+            assert_eq!(chat.rows[20].markdown.as_ref(), "你好 hello");
+            assert!(chat.rows[21].live.is_some());
+        });
     }
 }

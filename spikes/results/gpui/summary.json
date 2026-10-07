@@ -1,0 +1,362 @@
+{
+  "wayland": {
+    "starts_without_DISPLAY": true,
+    "is_x11_client": false,
+    "protocols": {
+      "wp_fractional_scale_manager_v1": true,
+      "wp_viewporter": true,
+      "zwp_text_input_manager_v3": true,
+      "zwlr_layer_shell_v1": true,
+      "zxdg_decoration_manager_v1": true,
+      "wp_cursor_shape_manager_v1": true,
+      "xdg_activation_v1": true,
+      "wl_data_device_manager": true,
+      "zwp_primary_selection_device_manager_v1": true,
+      "xdg_wm_base": true
+    },
+    "all_bound": [
+      "wl_compositor",
+      "wl_data_device_manager",
+      "wl_fixes",
+      "wl_output",
+      "wl_seat",
+      "wl_shm",
+      "wp_color_manager_v1",
+      "wp_cursor_shape_manager_v1",
+      "wp_fifo_manager_v1",
+      "wp_fractional_scale_manager_v1",
+      "wp_linux_drm_syncobj_manager_v1",
+      "wp_presentation",
+      "wp_tearing_control_manager_v1",
+      "wp_viewporter",
+      "xdg_activation_v1",
+      "xdg_system_bell_v1",
+      "xdg_wm_base",
+      "xdg_wm_dialog_v1",
+      "zwlr_layer_shell_v1",
+      "zwp_linux_dmabuf_v1",
+      "zwp_pointer_gestures_v1",
+      "zwp_primary_selection_device_manager_v1",
+      "zwp_text_input_manager_v3",
+      "zxdg_decoration_manager_v1"
+    ]
+  },
+  "shots": {
+    "chat": "screen-chat.png",
+    "markdown": "screen-markdown.png",
+    "code": "screen-code.png",
+    "canvas": "screen-canvas.png"
+  },
+  "startup": {
+    "first_frame_ms": [
+      300.0,
+      260.0,
+      250.0,
+      250.0,
+      260.0
+    ],
+    "content_ready_ms": [
+      310.0,
+      270.0,
+      250.0,
+      250.0,
+      270.0
+    ],
+    "first_frame_ms_median": 260.0,
+    "pss_mb": 110.42,
+    "rss_mb": 197.8,
+    "threads": 33,
+    "scale_factor": 1.25,
+    "renderer": "NVIDIA GeForce RTX 4060 Laptop GPU / NVIDIA 595.80"
+  },
+  "idle": {
+    "seconds": 60,
+    "surface_commits": 120,
+    "frame_callbacks_requested": 120,
+    "cpu_ms": 740,
+    "cpu_percent": 1.233,
+    "pss_mb": 110.95
+  },
+  "scroll": {
+    "DP-1@170Hz": {
+      "frames": {
+        "frames": 1661,
+        "seconds": 10.0,
+        "fps": 165.95,
+        "p50_ms": 5.89,
+        "p95_ms": 6.23,
+        "p99_ms": 13.34,
+        "max_ms": 17.25,
+        "missed_170hz_percent": 2.29,
+        "over_16ms": 2
+      },
+      "summary": "165.95 fps, p50 5.89 / p95 6.23 / p99 13.34 / max 17.25 ms, missed@170Hz 2.29%, >16.7ms 2",
+      "pss_mb": 110.85,
+      "scale_factor": 1.25
+    },
+    "eDP-1@165Hz": {
+      "frames": {
+        "frames": 1614,
+        "seconds": 10.0,
+        "fps": 161.24,
+        "p50_ms": 6.07,
+        "p95_ms": 6.66,
+        "p99_ms": 13.17,
+        "max_ms": 32.37,
+        "missed_170hz_percent": 2.11,
+        "over_16ms": 1
+      },
+      "summary": "161.24 fps, p50 6.07 / p95 6.66 / p99 13.17 / max 32.37 ms, missed@170Hz 2.11%, >16.7ms 1",
+      "pss_mb": 111.04,
+      "scale_factor": 1.25
+    }
+  },
+  "stream": {
+    "DP-1@170Hz": {
+      "frames": {
+        "frames": 1674,
+        "seconds": 10.0,
+        "fps": 167.25,
+        "p50_ms": 5.89,
+        "p95_ms": 6.38,
+        "p99_ms": 12.26,
+        "max_ms": 18.25,
+        "missed_170hz_percent": 1.73,
+        "over_16ms": 1
+      },
+      "summary": "167.25 fps, p50 5.89 / p95 6.38 / p99 12.26 / max 18.25 ms, missed@170Hz 1.73%, >16.7ms 1",
+      "pss_mb": 136.22,
+      "scale_factor": 1.25
+    },
+    "eDP-1@165Hz": {
+      "frames": {
+        "frames": 1624,
+        "seconds": 10.01,
+        "fps": 162.19,
+        "p50_ms": 6.07,
+        "p95_ms": 6.5,
+        "p99_ms": 13.55,
+        "max_ms": 18.46,
+        "missed_170hz_percent": 1.73,
+        "over_16ms": 1
+      },
+      "summary": "162.19 fps, p50 6.07 / p95 6.5 / p99 13.55 / max 18.46 ms, missed@170Hz 1.73%, >16.7ms 1",
+      "pss_mb": 135.85,
+      "scale_factor": 1.25
+    }
+  },
+  "scrollstream": {
+    "DP-1@170Hz": {
+      "frames": {
+        "frames": 1672,
+        "seconds": 10.0,
+        "fps": 167.03,
+        "p50_ms": 5.89,
+        "p95_ms": 6.26,
+        "p99_ms": 12.16,
+        "max_ms": 22.24,
+        "missed_170hz_percent": 1.74,
+        "over_16ms": 3
+      },
+      "summary": "167.03 fps, p50 5.89 / p95 6.26 / p99 12.16 / max 22.24 ms, missed@170Hz 1.74%, >16.7ms 3",
+      "pss_mb": 136.16,
+      "scale_factor": 1.25
+    },
+    "eDP-1@165Hz": {
+      "frames": {
+        "frames": 1621,
+        "seconds": 10.0,
+        "fps": 161.94,
+        "p50_ms": 6.07,
+        "p95_ms": 6.51,
+        "p99_ms": 13.74,
+        "max_ms": 25.28,
+        "missed_170hz_percent": 1.85,
+        "over_16ms": 2
+      },
+      "summary": "161.94 fps, p50 6.07 / p95 6.51 / p99 13.74 / max 25.28 ms, missed@170Hz 1.85%, >16.7ms 2",
+      "pss_mb": 135.92,
+      "scale_factor": 1.25
+    }
+  },
+  "canvas": {
+    "DP-1@170Hz": {
+      "frames": {
+        "frames": 1528,
+        "seconds": 10.01,
+        "fps": 152.62,
+        "p50_ms": 5.97,
+        "p95_ms": 11.0,
+        "p99_ms": 12.4,
+        "max_ms": 20.7,
+        "missed_170hz_percent": 9.3,
+        "over_16ms": 1
+      },
+      "summary": "152.62 fps, p50 5.97 / p95 11.0 / p99 12.4 / max 20.7 ms, missed@170Hz 9.3%, >16.7ms 1",
+      "pss_mb": 129.21,
+      "scale_factor": 1.25
+    },
+    "eDP-1@165Hz": {
+      "frames": {
+        "frames": 1549,
+        "seconds": 10.0,
+        "fps": 154.77,
+        "p50_ms": 6.12,
+        "p95_ms": 8.41,
+        "p99_ms": 10.09,
+        "max_ms": 15.87,
+        "missed_170hz_percent": 3.49,
+        "over_16ms": 0
+      },
+      "summary": "154.77 fps, p50 6.12 / p95 8.41 / p99 10.09 / max 15.87 ms, missed@170Hz 3.49%, >16.7ms 0",
+      "pss_mb": 128.83,
+      "scale_factor": 1.25
+    }
+  },
+  "geometry": {
+    "1-initial": {
+      "window": {
+        "x": 380,
+        "y": 176,
+        "w": 1288,
+        "h": 840
+      },
+      "app": {
+        "viewport": "1280x800",
+        "scale": "1.25",
+        "maximized": "false"
+      }
+    },
+    "2-maximized": {
+      "window": {
+        "x": 0,
+        "y": 40,
+        "w": 2048,
+        "h": 1112
+      },
+      "app": {
+        "viewport": "2048x1078",
+        "scale": "1.25",
+        "maximized": "true"
+      }
+    },
+    "3-restored": {
+      "window": {
+        "x": 380,
+        "y": 176,
+        "w": 1288,
+        "h": 840
+      },
+      "app": {
+        "viewport": "1280x800",
+        "scale": "1.25",
+        "maximized": "false"
+      }
+    },
+    "4-on-eDP-1": {
+      "window": {
+        "x": 2128,
+        "y": 80,
+        "w": 1288,
+        "h": 840
+      },
+      "app": {
+        "viewport": "1280x800",
+        "scale": "1.25",
+        "maximized": "false"
+      }
+    },
+    "5-maximized-on-eDP-1": {
+      "window": {
+        "x": 2048,
+        "y": 0,
+        "w": 2048,
+        "h": 1280
+      },
+      "app": {
+        "viewport": "2048x1246",
+        "scale": "1.25",
+        "maximized": "true"
+      }
+    },
+    "6-tiled-left": {
+      "window": {
+        "x": 0,
+        "y": 0,
+        "w": 2048,
+        "h": 1280
+      },
+      "app": {
+        "viewport": "2040x1241",
+        "scale": "1.25",
+        "maximized": "false"
+      }
+    }
+  },
+  "resize": {
+    "summary": "158.56 fps, p50 5.88 / p95 11.17 / p99 21.66 / max 36.73 ms, missed@170Hz 5.83%, >16.7ms 33",
+    "frames": {
+      "frames": 1270,
+      "seconds": 8.0,
+      "fps": 158.56,
+      "p50_ms": 5.88,
+      "p95_ms": 11.17,
+      "p99_ms": 21.66,
+      "max_ms": 36.73,
+      "missed_170hz_percent": 5.83,
+      "over_16ms": 33
+    },
+    "log_errors": []
+  },
+  "ime": {
+    "binds_text_input_v3": true,
+    "enable_calls": 1,
+    "cursor_rectangles": 1,
+    "last_cursor_rectangle": "150, 660, 0, 20",
+    "content_type_set": true,
+    "enter_events": 1
+  },
+  "paste": {
+    "log": "[spike] pasted-image count=1 bytes=1421",
+    "png_bytes": 1421
+  },
+  "term": {
+    "htop": "term-htop.png",
+    "vim": "term-vim.png",
+    "wide": "term-wide.png"
+  },
+  "overlay": {
+    "through": {
+      "layer_surface_created": true,
+      "set_input_region_calls": 1,
+      "app_log": [
+        "[spike] overlay-opened layer-shell=true click_through=true"
+      ]
+    },
+    "solid": {
+      "layer_surface_created": true,
+      "set_input_region_calls": 0,
+      "app_log": [
+        "[spike] overlay-opened layer-shell=true click_through=false"
+      ]
+    }
+  },
+  "size": {
+    "binary_mb": 45.4,
+    "shared_libraries": 8,
+    "links_gtk_or_webkit": [],
+    "links_x11": [
+      "libxcb.so.1",
+      "libXau.so.6",
+      "libxcb-xkb.so.1"
+    ]
+  },
+  "idle-unfocused": {
+    "seconds": 60,
+    "surface_commits": 0,
+    "frame_callbacks_requested": 0,
+    "cpu_ms": 100,
+    "cpu_percent": 0.167,
+    "pss_mb": 112.72
+  }
+}
