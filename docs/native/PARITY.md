@@ -164,7 +164,7 @@
 | 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 未开始 |
 | 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 进行中。右侧面板有「变更」「文件」「提交」三项，共用位置；会话详情没做 |
 | 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
-| 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 未开始 |
+| 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 进行中。`Ctrl+P` 弹出：快捷操作、会话（按标题）、在某文件夹新建会话、当前文件夹的文件；回车执行。按 agent 筛选、搜会话内容没做 |
 | 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。自定义键位没做 |
 | 3.10 | 标题栏与窗口控制 | `layout/app-title-bar`、`folder-title-bar`、`window-controls` | — | — | 用系统标题栏还是自绘，阶段 2 定 | 未开始 |
 | 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 未开始 |

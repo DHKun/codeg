@@ -1042,6 +1042,13 @@ def check_files() -> dict:
     result["not_text"] = pick("blob.bin", "[native] file shown kind=binary")
     time.sleep(0.5)
     run.screenshot("5-files-refused.png", shots)
+
+    # The palette, with part of a file's name typed into it.
+    run.link("codeg://dev/palette?query=main")
+    time.sleep(1.2)
+    run.screenshot("5-palette.png", shots)
+    run.link("codeg://dev/palette")
+    time.sleep(0.3)
     result["children"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
     result["memory_mb"] = run.memory_mb()
     run.stop()

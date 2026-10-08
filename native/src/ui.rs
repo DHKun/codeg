@@ -19,6 +19,7 @@ use codeg_lib::models::{AgentType, DbConversationSummary};
 use codeg_lib::native_api;
 use codeg_lib::web::event_bridge::WebEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -98,6 +99,29 @@ enum Page {
 struct Front(WeakEntity<Shell>, AnyWindowHandle);
 
 impl Global for Front {}
+
+/// How many of a folder's files the palette offers.
+const PALETTE_FILES: usize = 5000;
+
+/// What choosing a line of the palette does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Go {
+    /// What its key does: the action goes out as the line is chosen.
+    Key,
+    Side(Side),
+    Import,
+    Conversation(i32),
+    /// A new conversation in this folder.
+    NewIn(i32),
+    /// Show this file of the front folder.
+    File(String),
+}
+
+pub struct PaletteLine {
+    pub label: SharedString,
+    pub key: Option<Box<dyn Action>>,
+    pub go: Go,
+}
 
 /// A tab being dragged along the tab bar: which one, and what follows the
 /// pointer while it is.
@@ -214,6 +238,10 @@ pub struct Shell {
     deleting: Option<i32>,
     /// The folder whose row is a box to type its alias into.
     aliasing: Option<(i32, Entity<InputState>)>,
+    /// The box to search actions, conversations and files in, while it is up.
+    palette: Option<Entity<CommandState>>,
+    /// The front folder's files, for it: read when it comes up.
+    palette_files: Rc<Vec<String>>,
     /// The panels that can stand beside the conversation, made when first
     /// asked for, and which of them is shown: what changed in its folder,
     /// or the files of its folder.
@@ -352,6 +380,8 @@ impl Shell {
             renaming_since: Instant::now(),
             deleting: None,
             aliasing: None,
+            palette: None,
+            palette_files: Rc::new(Vec::new()),
             changes: None,
             files: None,
             log: None,
@@ -772,6 +802,7 @@ impl Shell {
         on::<keys::ZoomOut>(cx, |this, _, cx| this.zoom(Some(-1.), cx));
         on::<keys::ZoomReset>(cx, |this, _, cx| this.zoom(None, cx));
         on::<keys::ReopenTab>(cx, |this, _, cx| this.reopen_tab(cx));
+        on::<keys::OpenPalette>(cx, |this, window, cx| this.toggle_palette(window, cx));
         on::<keys::PreviousPrompt>(cx, |this, _, cx| this.with_conversation(cx, |view, cx| {
             view.jump(-1, cx);
         }));
@@ -938,6 +969,199 @@ impl Shell {
         // Dropped here: the view closes its session as it goes.
         self.tabs.close(index);
         self.tabs_changed(cx);
+    }
+
+    // ---- the palette --------------------------------------------------------
+
+    /// Bring up the box that searches actions, conversations and the front
+    /// folder's files; or put it away.
+    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            self.focus_front = true;
+            cx.notify();
+            return;
+        }
+        if !self.started {
+            return;
+        }
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        state.update(cx, |state, cx| state.focus(window, cx));
+        self.palette = Some(state);
+        // The files of the folder in front, read as it comes up.
+        self.palette_files = Rc::new(Vec::new());
+        if let (Some(core), Some(root)) = (self.core.clone(), self.front_directory()) {
+            let read = core.spawn({
+                let core = core.clone();
+                async move { core.workspace_files(root).await.unwrap_or_default() }
+            });
+            cx.spawn(async move |this, cx| {
+                let files: Vec<String> = read.await.unwrap_or_default().into_iter().filter(|path| !path.ends_with('/')).take(PALETTE_FILES).collect();
+                let _ = this.update(cx, |this, cx| {
+                    if this.palette.is_some() {
+                        this.palette_files = Rc::new(files);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn palette_is_up(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    /// What the palette offers, section by section: its heading, and for
+    /// each line what it says, the key that does the same (if one does),
+    /// and what choosing it does.
+    pub fn palette_sections(&self) -> Vec<(SharedString, Vec<PaletteLine>)> {
+        let line = |label: SharedString, key: Option<Box<dyn Action>>, go: Go| PaletteLine { label, key, go };
+        let key = |name: &str, action: Box<dyn Action>| line(self.t(name), Some(action), Go::Key);
+        let mut actions = vec![
+            key("Folder.sidebar.newConversation", Box::new(keys::NewConversation)),
+            key("Folder.sidebar.openFolder", Box::new(keys::OpenFolder)),
+            key("SettingsShell.title", Box::new(keys::OpenSettings)),
+            key("Folder.chat.terminal.title", Box::new(keys::ToggleTerminal)),
+            key("ShortcutSettings.actions.reopen_last_closed_tab.title", Box::new(keys::ReopenTab)),
+        ];
+        actions.extend([
+            line(self.t("Folder.auxPanel.tabs.changes"), None, Go::Side(Side::Changes)),
+            line(self.t("Folder.auxPanel.tabs.files"), None, Go::Side(Side::Files)),
+            line(self.t("Folder.auxPanel.tabs.commits"), None, Go::Side(Side::Log)),
+            line(self.t("Folder.conversationCard.importLocalSessions"), None, Go::Import),
+        ]);
+        let folders = self
+            .sidebar
+            .folders
+            .iter()
+            .filter(|folder| folder.kind != FolderKind::Chat && !self.sidebar.closed.contains(&folder.id))
+            .map(|folder| {
+                let name = folder.alias.clone().unwrap_or_else(|| folder.name.clone());
+                line(format!("{} · {name}", self.t("Folder.conversationCard.newConversation")).into(), None, Go::NewIn(folder.id))
+            })
+            .collect();
+        let mut conversations: Vec<&DbConversationSummary> = self
+            .sidebar
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.parent_id.is_none() && !self.sidebar.closed.contains(&conversation.folder_id))
+            .collect();
+        conversations.sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_at));
+        let conversations = conversations.into_iter().map(|conversation| line(self.title_of(conversation), None, Go::Conversation(conversation.id))).collect();
+        let files = self.palette_files.iter().map(|path| line(path.clone().into(), None, Go::File(path.clone()))).collect();
+        vec![
+            (self.t("Folder.statusBar.quickActions.title"), actions),
+            (self.t("Folder.search.tabConversations"), conversations),
+            (self.t("Folder.sidebar.newConversation"), folders),
+            (self.t("Folder.search.tabFiles"), files),
+        ]
+    }
+
+    /// Do what the palette's line at this place does, and put the palette away.
+    pub fn palette_choose(&mut self, section: usize, row: usize, cx: &mut Context<Self>) {
+        let go = self.palette_sections().into_iter().nth(section).and_then(|(_, lines)| lines.into_iter().nth(row)).map(|line| line.go);
+        self.palette = None;
+        self.focus_front = true;
+        match go {
+            // The key's own action was sent as the line was chosen.
+            Some(Go::Key) | None => {}
+            Some(Go::Side(side)) => {
+                self.page = Page::Conversations;
+                if self.side != Some(side) {
+                    match side {
+                        Side::Changes => self.toggle_changes(cx),
+                        Side::Files => self.toggle_files(cx),
+                        Side::Log => self.toggle_log(cx),
+                    }
+                }
+            }
+            Some(Go::Import) => self.import(cx),
+            Some(Go::Conversation(id)) => self.open_conversation(id, cx),
+            Some(Go::NewIn(folder)) => self.new_conversation(folder, None, cx),
+            Some(Go::File(path)) => {
+                self.page = Page::Conversations;
+                if self.side != Some(Side::Files) {
+                    self.toggle_files(cx);
+                }
+                // Once the panel is there and looking at the folder.
+                let window = self.window;
+                cx.spawn(async move |this, cx| {
+                    let _ = window.update(cx, |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(panel) = this.files_panel() {
+                                panel.update(cx, |panel, cx| panel.open(&path, cx));
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.palette.clone()?;
+        let shell = cx.entity().downgrade();
+        let (chosen, cancelled) = (shell.clone(), shell.clone());
+        let mut palette = Command::new(&state)
+            .placeholder(self.t("Folder.search.dialogTitle"))
+            .max_h(px(420.))
+            .empty({
+                let nothing = self.t("Folder.search.noResults");
+                move |_, _, cx| div().p_4().text_sm().text_color(cx.theme().muted_foreground).child(nothing.clone())
+            })
+            .on_confirm(move |at, _, cx| {
+                let _ = chosen.update(cx, |this, cx| this.palette_choose(at.section, at.row, cx));
+            })
+            .on_cancel(move |_, cx| {
+                let _ = cancelled.update(cx, |this, cx| {
+                    this.palette = None;
+                    this.focus_front = true;
+                    cx.notify();
+                });
+            });
+        for (heading, lines) in self.palette_sections() {
+            let items = lines.into_iter().map(|line| {
+                let item = CommandItem::new().label(line.label);
+                match line.key {
+                    Some(action) => item.action(action),
+                    None => item,
+                }
+            });
+            palette = palette.group(CommandGroup::new().label(heading).items(items));
+        }
+        Some(
+            div()
+                .id("palette-ground")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt_16()
+                .bg(cx.theme().background.opacity(0.4))
+                // A press beside it puts it away.
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.palette = None;
+                    this.focus_front = true;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("palette")
+                        .w(px(620.))
+                        .max_w_full()
+                        .rounded_lg()
+                        .bg(cx.theme().popover)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(palette),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Close every tab but this one, or with `None` every tab. One in
@@ -1735,6 +1959,7 @@ impl Shell {
             DevCommand::DragAcross(_) => "drag-across",
             DevCommand::Quote => "quote",
             DevCommand::TerminalSelect { .. } => "terminal-select",
+            DevCommand::Palette(_) => "palette",
             DevCommand::Log => "log",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -1817,6 +2042,20 @@ impl Shell {
                 cx.spawn(async move |_, cx| {
                     let Some(view) = view else { return };
                     let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.quote_selection(window, cx)));
+                })
+                .detach();
+            }
+            DevCommand::Palette(query) => {
+                let window = self.window;
+                cx.spawn(async move |this, cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.toggle_palette(window, cx);
+                            if let (Some(state), Some(query)) = (this.palette.clone(), query) {
+                                state.update(cx, |state, cx| state.set_query(query, window, cx));
+                            }
+                        });
+                    });
                 })
                 .detach();
             }
@@ -2731,12 +2970,14 @@ impl Render for Shell {
         };
         v_flex()
             .size_full()
+            .relative()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus)
             .children(self.render_closing(cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_status_bar(cx))
+            .children(self.render_palette(cx))
     }
 }
 
@@ -4062,6 +4303,97 @@ mod tests {
         until(cx, &shell, "the mark", |shell| status_of(shell, ids[1]).as_deref() == Some("completed"));
         shell.update(cx, |shell, cx| shell.set_conversation_done(ids[1], false, cx));
         until(cx, &shell, "the mark to go", |shell| status_of(shell, ids[1]).as_deref() == Some("pending_review"));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// The palette, through the keyboard: it comes up on its key, what is
+    /// typed narrows what it offers, Enter does the line that is left, and
+    /// Escape puts it away.
+    #[gpui_kit::test]
+    fn the_palette_finds_a_conversation_a_file_and_an_action(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::write(work.join("src/palette_target.rs"), "fn found() {}\n").unwrap();
+        std::fs::write(work.join("README.md"), "# 说明\n").unwrap();
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, work.to_str().unwrap()).await.unwrap().id;
+            let mut ids = Vec::new();
+            for title in ["重构登录", "修复支付"] {
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 2);
+        // What is typed narrows the list when it is next drawn: the keys
+        // come a frame later, as they do from a hand.
+        let press = |cx: &mut TestAppContext, keys: &[&str], typed: &str| {
+            if !typed.is_empty() {
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.input(typed, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                for key in keys {
+                    window.press(key, cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        // Up on its key; what it offers says which keys do the same.
+        assert!(!shell.update(cx, |shell, _| shell.palette_is_up()));
+        press(cx, &["ctrl-p"], "");
+        until(cx, &shell, "the palette", |shell| shell.palette_is_up());
+        let sections = shell.update(cx, |shell, _| shell.palette_sections());
+        let said = |section: usize| sections[section].1.iter().map(|line| line.label.to_string()).collect::<Vec<_>>();
+        assert!(said(0).starts_with(&["新建会话".to_string(), "打开文件夹".to_string(), "设置".to_string()]), "{:?}", said(0));
+        assert!(sections[0].1[0].key.is_some() && sections[0].1[0].go == super::Go::Key);
+        assert_eq!(sections[1].1.iter().map(|line| line.go.clone()).collect::<Vec<_>>().len(), 2);
+        assert_eq!(said(2), ["新建会话 · work"]);
+
+        // Typed, a conversation's title leaves that conversation; Enter opens it.
+        press(cx, &["enter"], "支付");
+        until(cx, &shell, "the conversation's tab", |shell| shell.selected() == Some(ids[1]));
+        assert!(!shell.update(cx, |shell, _| shell.palette_is_up()), "choosing puts it away");
+
+        // A file of the folder in front, by part of its name: the files panel shows it.
+        press(cx, &["ctrl-p"], "");
+        until(cx, &shell, "the folder's files", |shell| shell.palette_is_up() && shell.palette_files.len() == 2);
+        press(cx, &["enter"], "palette_tar");
+        until(cx, &shell, "the files panel", |shell| shell.side_panel() == Some(Side::Files) && shell.files.is_some());
+        let panel = shell.update(cx, |shell, _| shell.files_panel()).expect("the panel");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while panel.update(cx, |panel, _| panel.selected().map(str::to_string)).as_deref() != Some("src/palette_target.rs") {
+            assert!(Instant::now() < deadline, "the file was never shown");
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // An action by its name: the settings page; and Escape puts the palette away unused.
+        press(cx, &["ctrl-shift-p"], "");
+        until(cx, &shell, "the palette again", |shell| shell.palette_is_up());
+        press(cx, &["enter"], "设置");
+        until(cx, &shell, "the settings page", |shell| shell.page == Page::Settings && !shell.palette_is_up());
+        press(cx, &["ctrl-p"], "");
+        until(cx, &shell, "the palette once more", |shell| shell.palette_is_up());
+        press(cx, &["escape"], "");
+        until(cx, &shell, "it to go", |shell| !shell.palette_is_up());
+        assert!(shell.update(cx, |shell, _| shell.page == Page::Settings), "nothing was done");
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

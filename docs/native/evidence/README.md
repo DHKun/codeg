@@ -52,6 +52,7 @@
 | `5f-image.png` | 图片随「看图」发出去，显示在用户消息里；假 agent 回答它收到了一张 PNG |
 | `6-reopened.png` | 关掉窗口重新启动，从历史里打开同一个会话。没有启动 agent 进程 |
 | `5g-background.png`、`5h-background-stopped.png` | 后台任务条（离屏窗口里截的，在 `offscreen/phase3/`）：标题栏下面两行，一个 shell（`sleep 400`）和一个 workflow（带进度和 token 数），各有「停止」；第二张是停掉 shell 之后只剩 workflow |
+| `5-palette.png` | 命令面板（离屏窗口里截的，在 `offscreen/phase4/`）：搜索框里打了 `main`，下面「文件」一组里剩 `src/main.rs` |
 | `1b-terminal-selected.png` | 终端里选中了一行（离屏窗口里截的，在 `offscreen/phase4/`）：`ls` 输出的第二行底色变蓝 |
 | `5k-picture.png` | 工具调用带回来的图片（离屏窗口里截的，在 `offscreen/phase3/`）：「Image generation」卡片下面是一张带格子的渐变图。`6-reopened.png` 是重新打开后从历史里读出来的同一张 |
 | `5i-selected.png`、`5j-quoted.png` | 选中与引用（离屏窗口里截的，在 `offscreen/phase3/`）：一条回复被选中（蓝底），输入框上方一行是选中的内容和「引用」「复制文本」；第二张是点了引用之后，输入框里是 `> 四个工具都跑完了。` |

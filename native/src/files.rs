@@ -361,6 +361,12 @@ impl FilesView {
         }
     }
 
+    /// Show a file of the folder by its path, wherever the tree is open to.
+    pub fn open(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.show(path.to_string(), cx);
+        cx.notify();
+    }
+
     /// Click a line: a directory opens or closes, a file is shown.
     pub fn pick(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(row) = self.rows.iter().find(|row| row.path == path).cloned() else { return };
