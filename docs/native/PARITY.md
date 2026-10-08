@@ -211,7 +211,7 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 原生能力 | 状态 |
 |---|---|---|---|---|---|
-| 6.1 | agent 管理：检测、安装、卸载、更新、排序、诊断 | `settings/acp-agent-settings`、`agent-diagnostics-dialog` | `acp_list_agents`、`acp_download_agent_binary`、`acp_install_uv_tool`、`acp_prepare_npx_agent`、`acp_uninstall_agent`、`acp_env_diagnostics`、`acp_reorder_agents` | — | 未开始 |
+| 6.1 | agent 管理：检测、安装、卸载、更新、排序、诊断 | `settings/acp-agent-settings`、`agent-diagnostics-dialog` | `acp_list_agents`、`acp_download_agent_binary`、`acp_install_uv_tool`、`acp_prepare_npx_agent`、`acp_uninstall_agent`、`acp_env_diagnostics`、`acp_reorder_agents` | — | 进行中。设置页里列出全部 agent（装没装、版本、分发方式）、安装、升级到注册表钉的版本、卸载（先确认）、启用开关；新建会话时只给启用的、按用户的顺序。排序、诊断、装指定版本、查最新发布没做 |
 | 6.2 | 各 agent 的专属配置面板（Codex、OpenCode、Pi、Kimi、Cursor、DeepSeek、Qoder、CodeBuddy、Antigravity、Hermes） | `settings/*-config-panel`、`codex-model-list-editor`、`opencode-*` | `acp_update_agent_config`、`acp_update_*_config`、`opencode_*`、`codex_*_device_code`、`acp_antigravity_login_*` | 表单 | 未开始 |
 | 6.3 | 自定义 ACP agent 与注册表 | `settings/add-custom-agent-dialog` | `acp_list_custom_agents`、`acp_save_custom_agent`、`acp_fetch_registry_catalog`、`acp_add_registry_agent` | — | 未开始 |
 | 6.4 | 模型供应商 | `settings/model-provider-settings` | `list_model_providers` 等 4 个 | — | 未开始 |

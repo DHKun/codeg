@@ -27,7 +27,11 @@
 | `SYSTEM_LANGUAGE_SETTINGS_KEY`、`LANGUAGE_SETTINGS_UPDATED_EVENT` | `commands::system_settings` 里同名的两个常量 | 写入语言设置并广播 |
 | `verify_agent_installed` | `commands::acp::verify_agent_installed` | 连接前确认 agent 的适配器已安装。没装就提示安装，会话本身从不下载东西 |
 | `build_session_runtime_env` | `commands::acp::build_session_runtime_env` | 启动 agent 进程时带的环境（服务商密钥、代理、git 凭据助手） |
-| `install_npx_agent` | `commands::acp::acp_prepare_npx_agent_core`，固定按注册表钉的版本、不强制重装 | 对话里「未安装」提示上的安装按钮 |
+| `install_agent` | 按分发方式分三路，照抄旧版设置页的做法：npm 包走 `acp_prepare_npx_agent_core`；下载的二进制走 `acp_download_agent_binary_core`（升级时先 `acp_clear_binary_cache`），再 `acp_detect_agent_local_version_core`；经 `uvx` 运行的装的是 `uv` 工具本身（`acp_install_uv_tool_core`）。都按注册表钉的版本。取代了原来只管 npm 的 `install_npx_agent` | 设置页的安装与升级；对话里「未安装」提示上的安装按钮 |
+| `uninstall_agent` | `commands::acp::acp_uninstall_agent_core` | 设置页的卸载 |
+| `list_agents` | `commands::acp::acp_list_agents_core` | 设置页的 agent 列表（装没装、版本、是否启用、顺序） |
+| `set_agent_enabled` | **不是照抄**。旧版开关一个 agent 走的是 `acp_update_agent_preferences_core`，它要拿到这个 agent 的全部偏好（环境变量、各种配置），并顺带用它们重写 agent 自己的配置文件。原生端还没有这些的编辑界面，手里没有可靠的全量，所以只改数据库里那一列：用同一个服务（`agent_setting_service::update`），其余两列原样写回，然后发同一个事件（`emit_acp_agents_updated`，`pub(crate)`） | 设置页的启用开关 |
+| `AGENT_INSTALL_EVENT`、`AGENTS_UPDATED_EVENT` | `commands::acp` 里两个私有常量的值（`app://agent-install`、`app://acp-agents-updated`） | 订阅安装进度和「agent 有变化」 |
 | `rename_conversation` | 三步，照抄网页端处理函数 `update_conversation_title`：`update_conversation_title_core`、`emit_conversation_upsert`（`pub(crate)`）、`sync_conversation_title_to_channels_core` | 侧栏里重命名会话 |
 | `pin_conversation` | 两步，照抄网页端处理函数 `update_conversation_pinned`：`update_conversation_pinned_core`、`emit_conversation_upsert` | 侧栏里置顶和取消置顶 |
 | `git_commit` | `commands::folders::git_commit_core`（`pub(crate)`） | 「变更」面板里的提交 |
