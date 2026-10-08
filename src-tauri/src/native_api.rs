@@ -165,14 +165,98 @@ pub async fn build_session_runtime_env(
     crate::commands::acp::build_session_runtime_env(db, agent_type, session_id, data_dir).await
 }
 
-/// `commands::acp::acp_prepare_npx_agent_core` at the registry's pinned
-/// version: install an npm-distributed agent adapter. Progress is reported on
-/// `app://agent-install` under `task_id`.
-pub async fn install_npx_agent(
+/// The channel install and uninstall progress is reported on, as
+/// `{task_id, kind: started | log | completed | failed, payload}`.
+pub const AGENT_INSTALL_EVENT: &str = "app://agent-install";
+
+/// The channel that says the agents' settings or installed state changed.
+pub const AGENTS_UPDATED_EVENT: &str = "app://acp-agents-updated";
+
+/// `commands::acp::acp_list_agents_core`: every agent with what is installed
+/// of it and how it is set up. The entries carry the agent's environment,
+/// which can hold API keys.
+pub async fn list_agents(db: &AppDatabase) -> Result<Vec<crate::acp::types::AcpAgentInfo>, AcpError> {
+    crate::commands::acp::acp_list_agents_core(db).await
+}
+
+/// Install an agent at the version the registry pins, the way the settings
+/// page does for each kind of distribution: the npm package
+/// (`acp_prepare_npx_agent_core`), the downloaded binary
+/// (`acp_download_agent_binary_core`), or, for an agent run through `uvx`,
+/// the `uv` tool itself (`acp_install_uv_tool_core`). With `replace`, what is
+/// there is removed first (an upgrade). Returns the version found afterwards.
+/// Progress is reported on [`AGENT_INSTALL_EVENT`] under `task_id`.
+pub async fn install_agent(
+    agent_type: AgentType,
+    replace: bool,
+    task_id: String,
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+) -> Result<Option<String>, AcpError> {
+    use crate::acp::registry::{self, AgentDistribution};
+    use crate::commands::acp;
+    match registry::get_agent_meta(agent_type).distribution {
+        AgentDistribution::Npx { .. } => {
+            acp::acp_prepare_npx_agent_core(agent_type, None, None, replace, task_id, db, emitter).await.map(Some)
+        }
+        AgentDistribution::Binary { .. } => {
+            if replace {
+                acp::acp_clear_binary_cache(agent_type).await?;
+            }
+            acp::acp_download_agent_binary_core(agent_type, None, task_id, emitter).await?;
+            acp::acp_detect_agent_local_version_core(agent_type, &db.conn, emitter).await
+        }
+        AgentDistribution::Uvx { .. } => {
+            acp::acp_install_uv_tool_core(task_id, emitter).await?;
+            acp::acp_detect_agent_local_version_core(agent_type, &db.conn, emitter).await
+        }
+    }
+}
+
+/// `commands::acp::acp_uninstall_agent_core`: remove what was installed of an
+/// agent (the global npm package, the downloaded binary, or the prepared
+/// `uvx` environment).
+pub async fn uninstall_agent(
     agent_type: AgentType,
     task_id: String,
     db: &AppDatabase,
     emitter: &EventEmitter,
-) -> Result<String, AcpError> {
-    crate::commands::acp::acp_prepare_npx_agent_core(agent_type, None, None, false, task_id, db, emitter).await
+) -> Result<(), AcpError> {
+    crate::commands::acp::acp_uninstall_agent_core(agent_type, task_id, db, emitter).await
+}
+
+/// Turn an agent on or off, leaving the rest of its settings as they are.
+///
+/// The settings page does this through `acp_update_agent_preferences_core`,
+/// which takes the whole of an agent's preferences and also rewrites the
+/// agent's own config files from them. The native shell has no editor for
+/// those yet, so it writes the one column, through the same service, and
+/// announces it the same way.
+pub async fn set_agent_enabled(
+    agent_type: AgentType,
+    enabled: bool,
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+) -> Result<(), AcpError> {
+    use crate::acp::registry;
+    use crate::db::service::agent_setting_service::{self, AgentDefaultInput, AgentSettingsUpdate};
+    let protocol = |error: crate::db::error::DbError| AcpError::protocol(error.to_string());
+    let default = AgentDefaultInput {
+        agent_type,
+        registry_id: registry::registry_id_for(agent_type).to_string(),
+        default_sort_order: i32::MAX / 2,
+    };
+    agent_setting_service::ensure_defaults(&db.conn, &[default]).await.map_err(protocol)?;
+    let current = agent_setting_service::get_by_agent_type(&db.conn, agent_type)
+        .await
+        .map_err(protocol)?
+        .ok_or_else(|| AcpError::protocol("agent setting not found"))?;
+    let patch = AgentSettingsUpdate {
+        enabled,
+        env_json: current.env_json,
+        model_provider_id: current.model_provider_id,
+    };
+    agent_setting_service::update(&db.conn, agent_type, patch).await.map_err(protocol)?;
+    crate::commands::acp::emit_acp_agents_updated(emitter, "preferences_updated", Some(agent_type));
+    Ok(())
 }
