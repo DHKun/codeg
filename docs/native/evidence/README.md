@@ -4,6 +4,20 @@
 
 这些图都由 `docs/native/tools/smoke.py` 生成，重跑会覆盖。
 
+`phase3/` 和 `phase4/` 是在真显示器上截的（深色主题）。`offscreen/` 下同名的目录是 `smoke.py --offscreen` 在离屏合成器里截的（浅色主题，窗口 1600×1000 逻辑像素里居中的那一块），两边互不覆盖。
+
+## offscreen/
+
+2026-10-08 离屏跑 `guard instance session terminal changes files` 留下的。`phase3/` 和 `phase4/` 里 1 到 4 号图的内容和下面各节同名的图一样，只是主题是浅色，状态栏多了「文件」开关。只在这里有的：
+
+| 图 | 内容 |
+|---|---|
+| `phase4/5-files-tree.png` | 会话右边的「文件」面板：目录在前，`src` 和它下面中文名的目录各点开一层，`.git` 不列 |
+| `phase4/5-files-code.png` | 点了 `src/main.rs`：下半是只读的代码编辑器，Rust 着色、行号、缩进线；标题换成文件路径 |
+| `phase4/5-files-picture.png` | 点了一张图片：直接显示 |
+| `phase4/5-files-plain.png` | 点了 40000 行的日志：超出编辑器的量，退回带行号的纯文本列表 |
+| `phase4/5-files-refused.png` | 点了二进制文件：一句「二进制文件 — 不显示内容」 |
+
 ## phase3/
 
 阶段 3：一次完整的对话。数字见 `PROGRESS.md`。

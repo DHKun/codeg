@@ -189,10 +189,10 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 5.1 | 文件树：浏览、新建、重命名、移动、删除、复制路径 | `layout/aux-panel-file-tree-tab`、`file-tree-copy-menu` | `get_file_tree`、`create_file_tree_entry`、`rename_file_tree_entry`、`move_file_tree_entry`、`delete_file_tree_entry`、`copy_files_to_clipboard` | `folder://workspace-state-event` | 树控件，剪贴板放文件 | 未开始 |
+| 5.1 | 文件树：浏览、新建、重命名、移动、删除、复制路径 | `layout/aux-panel-file-tree-tab`、`file-tree-copy-menu` | `get_file_tree`、`create_file_tree_entry`、`rename_file_tree_entry`、`move_file_tree_entry`、`delete_file_tree_entry`、`copy_files_to_clipboard` | `folder://workspace-state-event` | 树控件，剪贴板放文件 | 进行中。「文件」面板里浏览（逐层展开，跟随最前面的会话，回合结束自动刷新）、复制相对或绝对路径。新建、重命名、移动、删除、把文件本身放上剪贴板没做 |
 | 5.2 | 工作区状态流（文件变化实时刷新） | `lib/` | `start_workspace_state_stream`、`get_workspace_snapshot` | `folder://workspace-state-event` | — | 未开始 |
-| 5.3 | 代码查看与编辑、保存、外部修改冲突 | `files/file-document-view`、`file-workspace-panel`、`external-conflict-dialog` | `read_file_for_edit`、`read_file_preview`、`save_file_content`、`save_file_copy` | — | 代码编辑器 | 未开始 |
-| 5.4 | 图片、Markdown、HTML、office 文档预览 | `files/image-preview`、`markdown-document-preview`、`html-preview`、`office-preview` | `read_file_base64`、`officecli_render_html`、`start_office_watch` | — | 图片；HTML 和 office 要走浏览器辅助进程 | 未开始 |
+| 5.3 | 代码查看与编辑、保存、外部修改冲突 | `files/file-document-view`、`file-workspace-panel`、`external-conflict-dialog` | `read_file_for_edit`、`read_file_preview`、`save_file_content`、`save_file_copy` | — | 代码编辑器 | 进行中。只读查看：工具包的代码编辑器（着色、行号、选中复制、搜索），过长的文件退回纯文本列表。编辑、保存、外部修改冲突没做 |
+| 5.4 | 图片、Markdown、HTML、office 文档预览 | `files/image-preview`、`markdown-document-preview`、`html-preview`、`office-preview` | `read_file_base64`、`officecli_render_html`、`start_office_watch` | — | 图片；HTML 和 office 要走浏览器辅助进程 | 进行中。图片在文件面板里直接显示；Markdown 显示源码（未渲染）；HTML、office 没做 |
 | 5.5 | diff 查看：并排、统一、图片 | `diff/` | `git_diff`、`git_diff_with_branch`、`git_show_diff`、`git_show_file` | — | diff 视图 | 进行中。统一格式的 diff，红绿着色，虚拟列表；没有并排、图片对比、语法高亮、与分支对比 |
 | 5.6 | Git 改动列表、暂存、回滚文件 | `layout/aux-panel-git-changes-tab` | `git_status`、`git_add_files`、`git_rollback_file`、`git_is_tracked` | — | — | 进行中。改动文件列表和状态，自动跟随最前面的会话、回合结束自动刷新；勾选要提交的文件；回滚单个文件（先确认）。单独的暂存、删除未跟踪文件、按目录批量操作没做 |
 | 5.7 | 提交 | `layout/commit-dialog`、`app/commit` | `git_commit`、`git_current_user` | `folder://git-commit-succeeded` | — | 进行中。在「变更」面板里写说明、提交勾选的文件；没有单独的提交窗口、提交作者显示、修改上次提交 |
