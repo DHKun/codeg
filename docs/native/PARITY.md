@@ -200,7 +200,7 @@
 | 5.9 | 分支：切换、新建、删除、工作树 | `layout/branch-dropdown`、`branch-selector-list`、`shared/branch-picker` | `git_list_branches`、`git_checkout`、`git_new_branch`、`git_delete_branch`、`git_worktree_add`、`git_remove_worktree` | `folder://git-branch-changed` | — | 进行中。「变更」面板里显示当前分支，下拉切换本地分支，新建分支。删除、远程分支、工作树没做 |
 | 5.10 | 合并、变基、冲突解决（三栏） | `merge/`、`app/merge`、`layout/conflict-dialog` | `git_merge`、`git_rebase`、`git_list_conflicts`、`git_conflict_file_versions`、`git_resolve_conflict`、`git_abort_operation`、`git_continue_operation` | `folder://merge-*` | 三栏合并编辑器 | 未开始 |
 | 5.11 | stash | `layout/stash-dialog`、`unstash-dialog`、`app/stash` | `git_stash_*` 7 个 | — | — | 未开始 |
-| 5.12 | Git 日志：时间线、按分支和作者筛选、提交详情、reset | `layout/git-log-timeline`、`aux-panel-git-log-tab` | `git_log`、`git_commit_files`、`git_commit_branches`、`git_search_authors`、`git_reset` | — | 虚拟列表 | 未开始 |
+| 5.12 | Git 日志：时间线、按分支和作者筛选、提交详情、reset | `layout/git-log-timeline`、`aux-panel-git-log-tab` | `git_log`、`git_commit_files`、`git_commit_branches`、`git_search_authors`、`git_reset` | — | 虚拟列表 | 进行中。「提交」面板：当前分支最近 200 个提交，点开看改了哪些文件和每个文件的改动，未推送的有标记，右键复制哈希和说明。筛选、别的分支、提交所属分支、reset 没做 |
 | 5.13 | 远程管理 | `layout/remote-manage-dialog` | `git_list_remotes`、`git_add_remote`、`git_remove_remote`、`git_set_remote_url`、`git_fetch_remote` | — | — | 未开始 |
 | 5.14 | Git 凭据询问 | `GitCredentialDialog` 文案 | `git_credential.rs` | — | — | 未开始 |
 | 5.15 | 文件保存到任意位置 | — | `save_text_file`、`save_binary_file` | — | S5 | 未开始 |

@@ -40,6 +40,26 @@ pub struct DiffRow {
     pub text: SharedString,
 }
 
+/// One line of a diff as drawn: coloured by what it is, never wrapped.
+pub fn diff_row(row: &DiffRow, line_height: Pixels, theme: &gpui_kit::component::Theme) -> AnyElement {
+    let (colour, tint) = match row.kind {
+        LineKind::Meta => (theme.muted_foreground, None),
+        LineKind::Hunk => (theme.primary, None),
+        LineKind::Context => (theme.foreground, None),
+        LineKind::Added => (theme.success, Some(theme.success.opacity(0.12))),
+        LineKind::Removed => (theme.danger, Some(theme.danger.opacity(0.12))),
+    };
+    div()
+        .h(line_height)
+        .w_full()
+        .px_3()
+        .whitespace_nowrap()
+        .when_some(tint, |row, tint| row.bg(tint))
+        .text_color(colour)
+        .child(row.text.clone())
+        .into_any_element()
+}
+
 /// A unified diff, as `git diff` prints it, line by line.
 pub fn parse_diff(text: &str) -> Vec<DiffRow> {
     let mut in_hunk = false;
@@ -746,29 +766,7 @@ impl ChangesView {
     fn render_diff(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let line_height = crate::fonts::code_line_height(cx);
         let theme = cx.theme();
-        range
-            .filter_map(|index| {
-                let row = self.diff.get(index)?;
-                let (colour, tint) = match row.kind {
-                    LineKind::Meta => (theme.muted_foreground, None),
-                    LineKind::Hunk => (theme.primary, None),
-                    LineKind::Context => (theme.foreground, None),
-                    LineKind::Added => (theme.success, Some(theme.success.opacity(0.12))),
-                    LineKind::Removed => (theme.danger, Some(theme.danger.opacity(0.12))),
-                };
-                Some(
-                    div()
-                        .h(line_height)
-                        .w_full()
-                        .px_3()
-                        .whitespace_nowrap()
-                        .when_some(tint, |row, tint| row.bg(tint))
-                        .text_color(colour)
-                        .child(row.text.clone())
-                        .into_any_element(),
-                )
-            })
-            .collect()
+        range.filter_map(|index| Some(diff_row(self.diff.get(index)?, line_height, theme))).collect()
     }
 
     fn notice(&self, text: impl Into<SharedString>, cx: &mut Context<Self>) -> AnyElement {

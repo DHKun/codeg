@@ -29,6 +29,7 @@ use gpui_kit::*;
 use crate::agents::{AgentsView, Progress};
 use crate::changes::ChangesView;
 use crate::files::FilesView;
+use crate::gitlog::LogView;
 use crate::fonts::{self, FontsView};
 use crate::keys;
 use crate::shell_setting::ShellSettingView;
@@ -103,6 +104,7 @@ impl Global for Front {}
 pub enum Side {
     Changes,
     Files,
+    Log,
 }
 
 /// One line of the sidebar.
@@ -193,6 +195,7 @@ pub struct Shell {
     /// or the files of its folder.
     changes: Option<Entity<ChangesView>>,
     files: Option<Entity<FilesView>>,
+    log: Option<Entity<LogView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
@@ -326,6 +329,7 @@ impl Shell {
             deleting: None,
             changes: None,
             files: None,
+            log: None,
             side: None,
             terminals: Vec::new(),
             front_terminal: 0,
@@ -640,6 +644,7 @@ impl Shell {
         match self.side.unwrap_or(self.last_side) {
             Side::Changes => self.toggle_changes(cx),
             Side::Files => self.toggle_files(cx),
+            Side::Log => self.toggle_log(cx),
         }
     }
 
@@ -1274,6 +1279,24 @@ impl Shell {
         self.files.clone().filter(|_| self.side == Some(Side::Files))
     }
 
+    /// Show or hide the commits of the branch the front conversation's
+    /// folder has checked out. It takes the place of the other panels.
+    pub fn toggle_log(&mut self, cx: &mut Context<Self>) {
+        self.side = (self.side != Some(Side::Log)).then_some(Side::Log);
+        self.last_side = Side::Log;
+        if self.side.is_some() && self.log.is_none() {
+            let Some(core) = self.core.clone() else { return };
+            let catalog = self.catalog.clone();
+            self.log = Some(cx.new(|_| LogView::new(core, catalog)));
+        }
+        self.sync_side(true, cx);
+        cx.notify();
+    }
+
+    pub fn log_panel(&self) -> Option<Entity<LogView>> {
+        self.log.clone().filter(|_| self.side == Some(Side::Log))
+    }
+
     /// Point the panel that is shown at the folder in front, and have it
     /// look again when `refresh` says something may have changed there. The
     /// one that is not shown is left as it is until it is shown.
@@ -1293,6 +1316,16 @@ impl Shell {
             }
             Some(Side::Files) => {
                 let Some(panel) = self.files.clone() else { return };
+                panel.update(cx, |panel, cx| {
+                    let same = panel.root() == directory.as_deref();
+                    panel.set_root(directory, cx);
+                    if same && refresh {
+                        panel.refresh(cx);
+                    }
+                });
+            }
+            Some(Side::Log) => {
+                let Some(panel) = self.log.clone() else { return };
                 panel.update(cx, |panel, cx| {
                     let same = panel.root() == directory.as_deref();
                     panel.set_root(directory, cx);
@@ -1554,6 +1587,8 @@ impl Shell {
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
             DevCommand::Files => "files",
+            DevCommand::Log => "log",
+            DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
             DevCommand::OpenFolder(_) => "open-folder",
             DevCommand::Terminal(_) => "terminal",
@@ -1649,6 +1684,15 @@ impl Shell {
             }
             DevCommand::Changes => self.toggle_changes(cx),
             DevCommand::Files => self.toggle_files(cx),
+            DevCommand::Log => self.toggle_log(cx),
+            DevCommand::Commit { index, file } => {
+                if let Some(panel) = self.log_panel() {
+                    panel.update(cx, |panel, cx| match file.and_then(|file| panel.files().get(file).map(|file| file.path.clone())) {
+                        Some(path) => panel.pick(path, cx),
+                        None => panel.open(index, cx),
+                    });
+                }
+            }
             DevCommand::File(path) => {
                 if let Some(panel) = self.files_panel() {
                     panel.update(cx, |panel, cx| panel.pick(&path, cx));
@@ -1788,6 +1832,10 @@ impl Shell {
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
             }
             if let Some(panel) = &self.files {
+                let catalog = self.catalog.clone();
+                panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
+            }
+            if let Some(panel) = &self.log {
                 let catalog = self.catalog.clone();
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
             }
@@ -2349,6 +2397,16 @@ impl Shell {
                 ),
             )
             .child(
+                div().id("log-toggle").test_support().child(
+                    Button::new("log-toggle-button")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.side == Some(Side::Log))
+                        .label(self.t("Folder.auxPanel.tabs.commits"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_log(cx))),
+                ),
+            )
+            .child(
                 div().id("terminal-toggle").test_support().child(
                     Button::new("terminal-toggle-button")
                         .ghost()
@@ -2374,6 +2432,7 @@ impl Render for Shell {
         let side: Option<AnyView> = match self.side.filter(|_| self.page == Page::Conversations) {
             Some(Side::Changes) => self.changes.clone().map(Into::into),
             Some(Side::Files) => self.files.clone().map(Into::into),
+            Some(Side::Log) => self.log.clone().map(Into::into),
             None => None,
         };
         let page = match side {
@@ -3154,6 +3213,152 @@ mod tests {
         shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
         settle(cx, "the repository again", &|panel| panel.root() == repo.to_str() && panel.changes().len() == 1);
         assert!(panel.update(cx, |panel, _| panel.is_repository()));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// The commits panel against a real repository: the commits newest
+    /// first, the files one of them changed with their counts, what it
+    /// changed in the one clicked; and a folder that is no repository.
+    #[gpui_kit::test]
+    fn the_commits_panel_shows_the_commits_and_what_one_of_them_changed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+
+        let (repo, plain) = (dir.path().join("repo"), dir.path().join("plain"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=某人", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"你好\");\n}\n").unwrap();
+        std::fs::write(repo.join("说明.md"), "第一行\n第二行\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "改成中文问候\n\n顺手加了说明。"]);
+        std::fs::remove_file(repo.join("说明.md")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "third"]);
+
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let mut ids = Vec::new();
+            for (path, title) in [(&repo, "在仓库里"), (&plain, "不在仓库里")] {
+                let folder = folder_service::add_folder(conn, path.to_str().unwrap()).await.unwrap().id;
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 2);
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+
+        // The button in the status bar shows it, in the place of whichever panel was there.
+        shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("log-toggle", cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), Some(Side::Log));
+        let panel = shell.update(cx, |shell, _| shell.log_panel()).expect("the panel");
+        let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&crate::gitlog::LogView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !panel.update(cx, |panel, _| done(panel)) {
+                assert!(Instant::now() < deadline, "waiting for {what}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(cx, "the commits", &|panel| panel.commits().len() == 3);
+        let commits = panel.update(cx, |panel, _| panel.commits().to_vec());
+        assert_eq!(commits.iter().map(|commit| commit.subject()).collect::<Vec<_>>(), ["third", "改成中文问候", "first"]);
+        assert!(commits.iter().all(|commit| commit.author == "某人" && commit.pushed.is_none()), "no branch is tracked: {commits:?}");
+        assert!(commits[1].message.contains("顺手加了说明。"), "the whole message is kept");
+        assert!(panel.update(cx, |panel, _| panel.files().is_empty()), "nothing is open yet");
+
+        // Clicking a commit shows its files, and what it changed in the first of them.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit", 1usize), cx);
+        })
+        .unwrap();
+        settle(cx, "the files of the commit", &|panel| panel.files().len() == 2 && !panel.diff_rows().is_empty());
+        let (files, diff) = panel.update(cx, |panel, _| (panel.files().to_vec(), panel.diff_rows().to_vec()));
+        assert_eq!(
+            files.iter().map(|file| (file.status.as_str(), file.path.as_str(), file.added, file.removed)).collect::<Vec<_>>(),
+            [("M", "main.rs", 1, 1), ("A", "说明.md", 2, 0)]
+        );
+        use crate::changes::LineKind;
+        let texts = |kind: LineKind, rows: &[crate::changes::DiffRow]| {
+            rows.iter().filter(|row| row.kind == kind).map(|row| row.text.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(LineKind::Removed, &diff), ["-    println!(\"hi\");"]);
+        assert_eq!(texts(LineKind::Added, &diff), ["+    println!(\"你好\");"]);
+
+        // The other file of it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit-file", 1usize), cx);
+        })
+        .unwrap();
+        settle(cx, "the other file", &|panel| panel.diff_rows().iter().any(|row| row.text.as_ref() == "+第一行"));
+        assert!(texts(LineKind::Removed, &panel.update(cx, |panel, _| panel.diff_rows().to_vec())).is_empty());
+
+        // Another commit takes its place; clicking the open one puts it away.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit", 0usize), cx);
+        })
+        .unwrap();
+        settle(cx, "the last commit", &|panel| panel.files().len() == 1 && panel.diff_rows().iter().any(|row| row.text.as_ref() == "-第一行"));
+        assert_eq!(panel.update(cx, |panel, _| (panel.files()[0].status.clone(), panel.files()[0].removed)), ("D".to_string(), 2));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit", 0usize), cx);
+        })
+        .unwrap();
+        assert!(panel.update(cx, |panel, _| panel.files().is_empty() && panel.diff_rows().is_empty()));
+
+        // A commit made elsewhere is there after looking again.
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+        git(&["commit", "-q", "-am", "fourth"]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("log-refresh", cx);
+        })
+        .unwrap();
+        settle(cx, "the new commit", &|panel| panel.commits().len() == 4);
+        assert_eq!(panel.update(cx, |panel, _| panel.commits()[0].subject().to_string()), "fourth");
+
+        // The other conversation's folder is no repository: the panel follows and says so.
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        settle(cx, "the other folder", &|panel| panel.root() == plain.to_str() && !panel.is_loading());
+        assert!(!panel.update(cx, |panel, _| panel.is_repository()));
+        assert!(panel.update(cx, |panel, _| panel.commits().is_empty()));
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        settle(cx, "the repository again", &|panel| panel.root() == repo.to_str() && panel.commits().len() == 4);
+
+        // The key that brings back the last panel brings this one back.
+        shell.update(cx, |shell, cx| shell.toggle_side_panel(cx));
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), None);
+        shell.update(cx, |shell, cx| shell.toggle_side_panel(cx));
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), Some(Side::Log));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

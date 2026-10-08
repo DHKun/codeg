@@ -81,6 +81,11 @@ pub enum DevCommand {
     /// Click the line of this path in the files panel: a directory opens
     /// or closes, a file is shown.
     File(String),
+    /// Show or hide the commits of the front conversation's folder.
+    Log,
+    /// In that panel: click the commit at this place, or, with a file
+    /// named by its place, that file of the commit that is open.
+    Commit { index: usize, file: Option<usize> },
     /// Add the directory at this path to the folders.
     OpenFolder(std::path::PathBuf),
     /// Show the terminal panel (starting a shell if there is none), or hide
@@ -137,6 +142,11 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "changes" => Some(DevCommand::Changes),
         "files" => Some(DevCommand::Files),
         "file" => value("path").map(DevCommand::File),
+        "log" => Some(DevCommand::Log),
+        "commit" => Some(DevCommand::Commit {
+            index: value("index").and_then(|index| index.parse().ok()).unwrap_or(0),
+            file: value("file").and_then(|file| file.parse().ok()),
+        }),
         "open-folder" => value("path").map(|path| DevCommand::OpenFolder(path.into())),
         "terminal" => Some(DevCommand::Terminal(value("shell"))),
         "close-terminal" => value("index")?.parse().ok().map(DevCommand::CloseTerminal),
@@ -233,6 +243,9 @@ mod tests {
             Some(DevCommand::Font { slot: "terminal".into(), family: None, size: Some(16.) })
         );
         assert_eq!(dev_command("codeg://dev/files"), Some(DevCommand::Files));
+        assert_eq!(dev_command("codeg://dev/log"), Some(DevCommand::Log));
+        assert_eq!(dev_command("codeg://dev/commit?index=2"), Some(DevCommand::Commit { index: 2, file: None }));
+        assert_eq!(dev_command("codeg://dev/commit?file=1"), Some(DevCommand::Commit { index: 0, file: Some(1) }));
         assert_eq!(dev_command("codeg://dev/file?path=src%2F%E5%86%85%E9%83%A8"), Some(DevCommand::File("src/内部".into())));
         assert_eq!(dev_command("codeg://dev/file"), None);
         assert_eq!(dev_command("codeg://dev/terminal"), Some(DevCommand::Terminal(None)));

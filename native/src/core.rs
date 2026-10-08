@@ -815,6 +815,50 @@ impl Core {
         native_api::git_push(&state.data_dir, &state.emitter, folder_id, &root, &state.db).await.map_err(|error| error.to_string())
     }
 
+    /// The last commits of the branch checked out in the repository at
+    /// `root`, newest first.
+    pub async fn git_log(&self, root: String, limit: u32) -> Result<Vec<crate::gitlog::Commit>, GitError> {
+        codeg_lib::commands::folders::git_log(root, Some(limit), None, None, None, None, None, Some(false))
+            .await
+            .map(|log| {
+                log.entries
+                    .into_iter()
+                    .map(|entry| crate::gitlog::Commit {
+                        hash: entry.hash,
+                        full: entry.full_hash,
+                        author: entry.author,
+                        date: entry.date,
+                        message: entry.message,
+                        // Without a branch it tracks there is no saying.
+                        pushed: entry.pushed.filter(|_| log.has_upstream),
+                    })
+                    .collect()
+            })
+            .map_err(|error| match format!("{:?}", error.code).as_str() {
+                "NotAGitRepository" => GitError::NotARepository,
+                _ => GitError::Other(error.to_string()),
+            })
+    }
+
+    /// The files a commit changed, with how many lines it added to and
+    /// took from each.
+    pub async fn git_commit_files(&self, root: String, commit: String) -> Result<Vec<crate::gitlog::FileChange>, String> {
+        codeg_lib::commands::folders::git_commit_files(root, commit)
+            .await
+            .map(|files| {
+                files
+                    .into_iter()
+                    .map(|file| crate::gitlog::FileChange { status: file.status, path: file.path, added: file.additions, removed: file.deletions })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// What a commit changed in one file, as a unified diff.
+    pub async fn git_show(&self, root: String, commit: String, file: String) -> Result<String, String> {
+        codeg_lib::commands::folders::git_show_diff(root, commit, Some(file)).await.map_err(|error| error.to_string())
+    }
+
     /// Put one file back to what the last commit has. What was changed in
     /// it is lost.
     pub async fn git_rollback(&self, root: String, file: String) -> Result<(), String> {

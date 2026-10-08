@@ -902,6 +902,12 @@ def check_changes() -> dict:
     (repo / "README.md").write_text("# demo\n")
     git("add", ".")
     git("commit", "-q", "-m", "first")
+    (repo / "README.md").write_text("# 演示\n\n一个用来看提交记录的仓库。\n")
+    (repo / "lib.rs").write_text("pub fn done() {}\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "docs: 说明改成中文\n\n顺手加了 lib.rs，里面只有一个空函数。")
+    (repo / "lib.rs").write_text('pub fn done() {\n    println!("done");\n}\n')
+    git("commit", "-q", "-am", "feat: done says so")
     (repo / "main.rs").write_text('fn main() {\n    let name = "世界";\n    println!("你好，{name}");\n    done();\n}\n')
     (repo / "notes.txt").write_text("新加的文件\n第二行\n")
     subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(repo)], capture_output=True, text=True, timeout=60, check=False)
@@ -916,7 +922,14 @@ def check_changes() -> dict:
     run.link("codeg://dev/changes")
     time.sleep(1.5)
     run.screenshot("4-changes.png", shots)
-    result = {"children": len(sh(["pgrep", "-P", str(run.proc.pid)]).split()), "memory_mb": run.memory_mb()}
+    # The commits of the same folder take the panel's place; one of them is opened.
+    run.link("codeg://dev/log")
+    run.wait_for("[native] log commits=")
+    run.link("codeg://dev/commit?index=1")
+    time.sleep(1.2)
+    run.screenshot("4-log.png", shots)
+    result = {"commits": run.number(r"\[native\] log commits=(\d+)"),
+              "children": len(sh(["pgrep", "-P", str(run.proc.pid)]).split()), "memory_mb": run.memory_mb()}
     run.stop()
     return result
 
