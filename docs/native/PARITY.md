@@ -108,32 +108,32 @@
 |---|---|---|---|---|---|---|
 | 1.1 | 连接 agent、新建会话、恢复会话 | `chat/conversation-shell`、`contexts/` | `acp_connect`、`acp_preflight`、`acp_get_session_snapshot`、`create_conversation` | `acp://event` | — | 进行中。连接、新建、恢复都已打通（Claude Code 实测，假 agent 有自动化测试），连接时带上次的选择；没有自动重连 |
 | 1.2 | 多行输入框，Enter 与 Shift+Enter，提交键可配 | `chat/composer/rich-composer`、`submit-key` | — | — | 富文本输入，输入法 | 进行中。多行自动增高，Enter 发送，Shift+Enter 换行；提交键不可配 |
-| 1.3 | `@` 引用：文件、会话、agent、提交 | `chat/file-mention-menu`、`composer/reference-*`、`use-reference-search` | `list_workspace_files`、`list_all_conversations` | — | 输入框内嵌标记，弹出菜单 | 未开始 |
-| 1.4 | 斜杠命令、专家命令 | `chat/composer/composer-commands`、`experts-command-menu` | `acp_list_agent_skills`、`experts_list` | — | 弹出菜单 | 未开始 |
-| 1.5 | 附件和图片：选择、拖入、粘贴、缩略图 | `chat/composer/use-composer-attachments`、`composer-image-thumbnails`、`clipboard-actions` | `create_chat_dir`、`read_file_base64` | — | 剪贴板读图，拖放，图片解码 | 进行中。图片：粘贴、拖入、选文件，缩略图可逐个移除，随消息发送并显示在消息里；非图片文件被忽略（旧版作为引用附上），点缩略图不能放大 |
+| 1.3 | `@` 引用：文件、会话、agent、提交 | `chat/file-mention-menu`、`composer/reference-*`、`use-reference-search` | `list_workspace_files`、`list_all_conversations` | — | 输入框内嵌标记，弹出菜单 | 进行中。`@` 加文件名的开头：列出文件夹里的文件（忽略规则排除的不列），方向键选、回车或 Tab 取、Esc 收起；取中的文件随提示词以链接发出，打的字变成它的路径。会话、agent、提交的引用没做 |
+| 1.4 | 斜杠命令、专家命令 | `chat/composer/composer-commands`、`experts-command-menu` | `acp_list_agent_skills`、`experts_list` | — | 弹出菜单 | 进行中。`/` 加名字的开头列出 agent 报上来的命令，取法同 `@`。专家命令没做 |
+| 1.5 | 附件和图片：选择、拖入、粘贴、缩略图 | `chat/composer/use-composer-attachments`、`composer-image-thumbnails`、`clipboard-actions` | `create_chat_dir`、`read_file_base64` | — | 剪贴板读图，拖放，图片解码 | 进行中。图片：粘贴、拖入、选择、缩略图、移除。其他文件：拖入或选择后作为链接随提示词发出，消息里显示成文件标签。附件上传到远端、文件夹整个附上没做 |
 | 1.6 | 发送、排队、中止 | `chat/message-input`、`message-queue-display` | `acp_prompt`、`acp_cancel` | `acp://event` | — | 进行中。发送和中止已做；回合进行中不能再发（没有排队） |
 | 1.7 | 流式 Markdown | `message/live-transcript-view`、`ai-elements/message` | — | `acp://event` | 增量 Markdown，节流 | 进行中。流式增量解析（只解析新增部分），文字可选中复制；用户消息按原文显示。公式等见 1.9 |
 | 1.8 | 代码块高亮与复制 | `ai-elements/code-block` | — | — | 语法高亮 | 进行中。17 种常用语言着色，每个代码块有复制按钮；其余语言不着色；没有行号、没有折叠长代码块 |
 | 1.9 | 数学公式、mermaid 图 | `ai-elements/mermaid-block` | — | — | 先显示源码，后补渲染 | 未开始 |
 | 1.10 | 推理过程折叠 | `ai-elements/reasoning` | — | `acp://event` | — | 完成。进行时显示最新几行，结束后折成一行，点击展开；没有显示思考用时（核心的事件里没有这个时长） |
-| 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 进行中。命令、读文件、改文件、搜索、抓取各有样式，其余按字段全部显示；点标题行展开。待办列表、子 agent、提问等还没有专门的卡片，没有图标 |
+| 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 进行中。命令、读文件、改文件、搜索、抓取各有样式；应用自己的工具（提问、委派、查委派、看留言、读会话）各成一行；其余按字段全部显示；点标题行展开。待办列表以「计划」卡片显示在输入框上方。没有图标 |
 | 1.12 | 工具输出里的 diff、终端输出、搜索结果、JSON 树、文件树 | `ai-elements/terminal`、`json-tree`、`file-tree`、`message/search-results-output` | — | — | diff 视图，等宽文本 | 进行中。改文件显示逐行对比（上下文加删改，无行内对比、无高亮）；命令和搜索的输出按等宽文字显示并截断；没有 JSON 树、文件树、ANSI 颜色 |
 | 1.13 | 权限确认 | `chat/permission-dialog` | `acp_respond_permission` | `acp://event` | — | 进行中。显示 agent 给的全部选项并回传所选；选项附带的说明（`_meta.permission`）没显示，排队的多个请求一次只显示一个 |
 | 1.14 | agent 提问与回答 | `chat/ask-question-card`、`question-dialog` | `acp_answer_question`、`get_question_settings` | `acp://event`、`question-settings://changed` | — | 完成。输入框上方的卡片，一次一题：单选、多选、用自己的话回答、跳过。提问设置的开关（`get_question_settings`）没有界面，用核心的默认值（开） |
-| 1.15 | 计划卡片与计划审批 | `chat/plan-approval-card`、`agent-plan-overlay`、`message/plan-card` | `acp_answer_plan_approval` | `acp://event` | — | 未开始 |
+| 1.15 | 计划卡片与计划审批 | `chat/plan-approval-card`、`agent-plan-overlay`、`message/plan-card` | `acp_answer_plan_approval` | `acp://event` | — | 进行中。agent 的计划（待办清单）显示在输入框上方：进度、当前一步，点开看全部。Grok 的计划审批没做（Claude Code 退出计划模式走的是普通权限请求，已能处理） |
 | 1.16 | 模型、模式、会话配置项切换 | `chat/model-option-picker`、`mode-selector`、`session-config-selector` | `acp_set_mode`、`acp_set_config_option`、`acp_describe_agent_options` | `acp://event` | 下拉选择 | 进行中。agent 报上来的模式和配置项各有一个下拉或开关，选择按 agent 记住并在下次连接时应用；选项的说明文字没显示，没有搜索，没有「推荐值」提示 |
 | 1.17 | agent 选择器 | `chat/agent-selector` | `acp_list_agents`、`acp_get_agent_status` | `app://acp-agents-updated` | — | 进行中。新会话的空白页上列出全部 agent 供选，换 agent 会重新连接；没有图标、没有安装状态、不记上次的选择 |
 | 1.18 | 5000 条消息的长会话 | `message/virtualized-message-thread`、`message-list-view` | `get_folder_conversation_turns`（分页） | — | 虚拟列表 | 完成（按现有的条目种类）。5000 条、每秒 6000 像素滚动：窗口化 168 帧每秒，最大化 173 帧每秒（显示器 170 Hz），最大化时约 5% 的帧错过一次刷新；进程自己的内存 52 MB。以后加了新的条目种类要用 `smoke.py long` 重测 |
 | 1.19 | 消息导航、用户消息折叠、回合统计 | `message/conversation-message-nav`、`collapsible-user-message`、`turn-stats`、`live-turn-stats` | `turn_timings` | — | — | 未开始 |
-| 1.20 | 上下文用量、压缩卡片 | `chat/composer-context-usage`、`message/context-compaction-card` | — | `acp://event` | — | 未开始 |
-| 1.21 | 运行中反馈（中途给 agent 留言） | `chat/feedback-dialog`、`feedback-notes-display` | `submit_session_feedback`、`get_feedback_settings` | `feedback-settings://changed` | — | 未开始 |
+| 1.20 | 上下文用量、压缩卡片 | `chat/composer-context-usage`、`message/context-compaction-card` | — | `acp://event` | — | 进行中。输入框下面那行显示「上下文 N%」。压缩卡片没做 |
+| 1.21 | 运行中反馈（中途给 agent 留言） | `chat/feedback-dialog`、`feedback-notes-display` | `submit_session_feedback`、`get_feedback_settings` | `feedback-settings://changed` | — | 完成。见第 7 组旁的说明：agent 拿到看留言的工具时，干活期间发出去的话成为留言，显示在输入框上方并标明是否已读。带图片的留言、一轮结束后没读到的留言改发为消息没做 |
 | 1.22 | 分叉会话 | `chat/` | `acp_fork` | — | — | 未开始 |
 | 1.23 | 目标控制（goal） | `message/goal-tool-call`、`goal-control-context` | `acp_goal_control` | `acp://event` | — | 未开始 |
 | 1.24 | 后台任务条、停止异步任务 | `chat/async-task-strip`、`message/background-task-card` | `acp_stop_async_task` | `acp://event` | — | 未开始 |
 | 1.25 | 生成的图片、HTML 文件预览、回复产物 | `message/generated-images-block`、`html-file-previews`、`reply-artifacts` | `read_file_base64` | — | 图片；HTML 预览要走浏览器辅助进程 | 未开始 |
 | 1.26 | 选中文字后的操作气泡、引用到输入框 | `message/selection-action-bubble`、`composer/quote-decoration` | — | — | 文本选择 | 未开始 |
 | 1.27 | 从消息创建待办任务 | `message/use-create-task-from-message` | `work_task_create` | — | — | 未开始 |
-| 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 进行中。连接中、已连接、已断开、出错都有一行状态；agent 未安装时给安装按钮；配置过期等提示没做 |
+| 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 进行中。连接状态、未安装、错误显示在输入框下面那行；重试中、agent 没接受的设置、会话加载失败显示在输入框上方。配置过期的提示没做 |
 | 1.29 | Pi 项目信任提示 | `chat/pi-project-trust-banner` | `acp_pi_project_trust_state` 等 | — | — | 未开始 |
 | 1.30 | 欢迎页与快捷操作 | `chat/welcome-hero`、`quick-actions` | `quick_messages_list` | — | — | 未开始 |
 | 1.31 | 把内容导出为图片 | `html-to-image` 的调用处 | — | — | 离屏渲染成图 | 未开始 |
@@ -182,7 +182,7 @@
 | 4.1 | 终端面板，多标签 | `terminal/terminal-panel`、`terminal-tab-bar` | `terminal_spawn`、`terminal_list`、`terminal_kill` | `terminal://exit/{id}` | — | 进行中。底部面板，多个终端，开关、新建、关闭；shell 退出自动关标签；没有改名、关闭其它 |
 | 4.2 | 终端渲染与输入：`vim`、`htop`、宽字符、输入法 | `terminal/terminal-view`、`lib/terminal/` | `terminal_write`、`terminal_resize`、`terminal_snapshot` | `terminal://output/{id}` | 终端模拟与渲染 | 进行中。颜色、粗体斜体下划线、宽字符对齐、全屏程序、输入法、粘贴、滚动历史都有；鼠标选择复制和鼠标上报没做 |
 | 4.3 | 链接识别与菜单 | `terminal/terminal-link-menu` | `browser::service_url` | `browser://service-detected` | — | 未开始 |
-| 4.4 | 终端设置：默认 shell、命令着色 | `settings/system-network-settings` | `get_system_terminal_settings`、`get_available_terminal_shells`、`probe_terminal_shell_path` | `app://terminal-settings-updated` | — | 未开始 |
+| 4.4 | 终端设置：默认 shell、命令着色 | `settings/system-network-settings` | `get_system_terminal_settings`、`get_available_terminal_shells`、`probe_terminal_shell_path` | `app://terminal-settings-updated` | — | 进行中。默认 shell 在设置页（系统默认或自定义路径）。命令着色的开关没有界面 |
 | 4.5 | 屏幕按键条 | `terminal/term-keybar` | — | — | 触屏用，桌面上可省 | 未开始 |
 
 ## 5. 文件与 Git

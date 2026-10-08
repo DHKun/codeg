@@ -23,6 +23,9 @@
 | `phase4/7-question-several.png` | 第二题（多选）勾了两项，下面是「提交」；卡片上方是那次工具调用 |
 | `phase4/7-question-answered.png` | 答完之后：卡片消失，agent 回了一句「回答：…」，里面是选的那几项 |
 | `phase4/8-note.png` | 给干活中的 agent 留言：输入框上方的「实时反馈」里是那句话，标着「已收到」；agent 的回复里也有它 |
+| `phase4/10-mention.png` | 输入框里打了「对照 @ma」：上方列出文件夹里匹配的文件，名字在前、所在目录在后，第一条高亮 |
+| `phase4/10-attached.png` | 取了一个、又附了一个名字带空格和括号的：输入框上方两个文件标签 |
+| `phase4/10-sent.png` | 发出去之后：消息里是两个文件标签和打的字，agent 回答收到了两个文件且都读得到 |
 | `phase4/9-delegation.png` | 委托：`delegate_to_agent` 那次工具调用下面多一张子 agent 的卡片（谁在做、完成用时、任务、它最后说的话、「查看会话」）；侧栏仍是三条，子会话不在列表里 |
 
 设置页的截图一张都不进仓库（用户 2026-10-08 的决定）：页面下半是 agent 列表，能看出这台机器上装了哪些 agent、什么版本。冒烟把它们存在 `.native-work/raw/native/`（`fonts-settings.png`、`tools-settings.png`、`agents-settings.png`）。
