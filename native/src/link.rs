@@ -59,6 +59,8 @@ pub enum DevCommand {
     Delete(i32),
     /// Type into the list's search box.
     Search(String),
+    /// Show the settings page, or go back to the conversations.
+    Settings,
     /// Show or hide the panel of what changed in the front conversation's folder.
     Changes,
     /// Show or hide the panel of the files in the front conversation's folder.
@@ -105,6 +107,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "pin" => Some(DevCommand::Pin { id: value("id")?.parse().ok()?, on: value("on").as_deref() != Some("0") }),
         "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
         "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
+        "settings" => Some(DevCommand::Settings),
         "changes" => Some(DevCommand::Changes),
         "files" => Some(DevCommand::Files),
         "file" => value("path").map(DevCommand::File),
@@ -184,6 +187,7 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/delete?id=3"), Some(DevCommand::Delete(3)));
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
         assert_eq!(dev_command("codeg://dev/changes"), Some(DevCommand::Changes));
+        assert_eq!(dev_command("codeg://dev/settings"), Some(DevCommand::Settings));
         assert_eq!(dev_command("codeg://dev/files"), Some(DevCommand::Files));
         assert_eq!(dev_command("codeg://dev/file?path=src%2F%E5%86%85%E9%83%A8"), Some(DevCommand::File("src/内部".into())));
         assert_eq!(dev_command("codeg://dev/file"), None);

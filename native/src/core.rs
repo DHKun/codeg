@@ -779,12 +779,76 @@ impl Core {
         let _ = self.state.connection_manager.disconnect(connection_id).await;
     }
 
-    /// Install an agent's adapter at the version the registry pins.
-    pub async fn install_agent(&self, agent: AgentType) -> Result<String, String> {
-        let task_id = format!("native-install-{}", std::process::id());
-        native_api::install_npx_agent(agent, task_id, &self.state.db, &self.state.emitter)
+    /// Install an agent at the version the registry pins; with `replace`,
+    /// in place of what is installed. Progress comes as events on
+    /// [`native_api::AGENT_INSTALL_EVENT`] under `task`. Returns the version
+    /// found afterwards.
+    pub async fn install_agent(&self, agent: AgentType, replace: bool, task: String) -> Result<Option<String>, String> {
+        native_api::install_agent(agent, replace, task, &self.state.db, &self.state.emitter)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Remove what is installed of an agent. For one installed with npm
+    /// that is the global package, which other programs may be using too.
+    pub async fn uninstall_agent(&self, agent: AgentType, task: String) -> Result<(), String> {
+        native_api::uninstall_agent(agent, task, &self.state.db, &self.state.emitter)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Offer an agent for new conversations, or stop offering it.
+    pub async fn set_agent_enabled(&self, agent: AgentType, enabled: bool) -> Result<(), String> {
+        native_api::set_agent_enabled(agent, enabled, &self.state.db, &self.state.emitter)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Every agent with what is installed of it, in the user's order. The
+    /// core looks at the machine for this (npm's global directory, its own
+    /// cache, programs on the PATH), so it is not instant. What the core
+    /// knows of an agent's environment and config is left behind here: it
+    /// can hold keys, and nothing on this side needs it yet.
+    pub async fn agent_rows(&self) -> Result<Vec<crate::agents::AgentRow>, String> {
+        use crate::agents::{AgentRow, Kind};
+        let mut rows: Vec<AgentRow> = native_api::list_agents(&self.state.db)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|info| AgentRow {
+                agent: info.agent_type,
+                name: info.name,
+                kind: Kind::parse(&info.distribution_type),
+                available: info.available,
+                enabled: info.enabled,
+                order: info.sort_order,
+                installed: info.installed_version,
+                pinned: info.registry_version,
+                adapter: info.is_acp_adapter,
+                custom: info.custom_source.is_some(),
+            })
+            .collect();
+        rows.sort_by_key(|row| row.order);
+        Ok(rows)
+    }
+
+    /// The agents a new conversation is offered: those switched on, in the
+    /// user's order. Read from the settings alone, without looking at what
+    /// is installed.
+    pub async fn agent_choices(&self) -> Vec<AgentType> {
+        let settings = codeg_lib::db::service::agent_setting_service::list_map_by_agent_type(&self.state.db.conn)
+            .await
+            .unwrap_or_default();
+        let mut agents: Vec<(i32, usize, AgentType)> = self
+            .agents()
+            .into_iter()
+            .enumerate()
+            // An agent with no settings yet is as the core would make it: on.
+            .filter(|(_, agent)| settings.get(agent).is_none_or(|setting| setting.enabled))
+            .map(|(index, agent)| (settings.get(&agent).map_or(index as i32, |setting| setting.sort_order), index, agent))
+            .collect();
+        agents.sort();
+        agents.into_iter().map(|(_, _, agent)| agent).collect()
     }
 
     pub async fn language_settings(&self) -> SystemLanguageSettings {

@@ -1050,7 +1050,7 @@ impl ConversationView {
         cx.spawn(async move |this, cx| {
             let installed = core.spawn({
                 let core = core.clone();
-                async move { core.install_agent(agent).await }
+                async move { core.install_agent(agent, false, format!("native-install-{}", std::process::id())).await }
             });
             let result = match installed.await {
                 Ok(result) => result,
@@ -1058,7 +1058,7 @@ impl ConversationView {
             };
             let _ = this.update(cx, |this, cx| match result {
                 Ok(version) => {
-                    tracing::info!("[native] installed {agent} {version}");
+                    tracing::info!("[native] installed {agent} {}", version.as_deref().unwrap_or("(version unknown)"));
                     this.connect(cx);
                 }
                 Err(error) => {

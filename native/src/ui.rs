@@ -16,6 +16,7 @@ use codeg_lib::models::system::{AppLocale, LanguageMode, SystemLanguageSettings}
 use codeg_lib::db::entities::folder::FolderKind;
 use codeg_lib::models::folder::OpenedTab;
 use codeg_lib::models::{AgentType, DbConversationSummary};
+use codeg_lib::native_api;
 use codeg_lib::web::event_bridge::WebEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -25,6 +26,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Selectable as _, Siz
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::agents::{AgentsView, Progress};
 use crate::changes::ChangesView;
 use crate::files::FilesView;
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
@@ -94,6 +96,11 @@ pub struct Shell {
     launch: Launch,
     catalog: Rc<Catalog>,
     core: Option<Arc<Core>>,
+    /// The agents a new conversation is offered: those switched on, in the
+    /// user's order. Empty until read; then every agent is offered.
+    choices: Vec<AgentType>,
+    /// The agents part of the settings page, made when the page is first shown.
+    agents: Option<Entity<AgentsView>>,
     status: Status,
     page: Page,
     sidebar: Sidebar,
@@ -211,6 +218,8 @@ impl Shell {
             core: None,
             status: Status::Booting,
             page: Page::Conversations,
+            choices: Vec::new(),
+            agents: None,
             sidebar: Sidebar::default(),
             rows: Vec::new(),
             collapsed: HashSet::new(),
@@ -268,6 +277,7 @@ impl Shell {
         tracing::info!("[native] core ready after {:.0} ms", ms_since_process_start());
         self.status = Status::Ready;
         self.start_event_pump(&core, cx);
+        self.reload_choices(cx);
 
         // The stored preferences, then the data.
         let settings = core.clone();
@@ -338,6 +348,21 @@ impl Shell {
         if events.iter().any(|event| SIDEBAR_CHANNELS.contains(&event.channel.as_str())) {
             self.reload_sidebar(cx);
         }
+        // An agent was switched, installed or removed, here or by an install
+        // a conversation offered.
+        if events.iter().any(|event| event.channel == native_api::AGENTS_UPDATED_EVENT || event.channel == RESYNC) {
+            self.reload_choices(cx);
+            if let Some(agents) = &self.agents {
+                agents.update(cx, |agents, cx| agents.reload(cx));
+            }
+        }
+        if let Some(agents) = &self.agents {
+            for event in events.iter().filter(|event| event.channel == native_api::AGENT_INSTALL_EVENT) {
+                if let Some((task, progress)) = Progress::parse(&event.payload) {
+                    agents.update(cx, |agents, cx| agents.on_progress(&task, progress, cx));
+                }
+            }
+        }
         if let Some(progress) = events.iter().rev().find(|event| event.channel == "import-scan://progress") {
             let (done, total) = (progress.payload["done"].as_u64(), progress.payload["total"].as_u64());
             if let (true, Some(done), Some(total)) = (self.importing, done, total) {
@@ -345,6 +370,41 @@ impl Shell {
                 cx.notify();
             }
         }
+    }
+
+    /// Read again which agents a new conversation is offered.
+    fn reload_choices(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let core = core.clone();
+                async move { core.agent_choices().await }
+            });
+            if let Ok(choices) = read.await {
+                let _ = this.update(cx, |this, _| this.choices = choices);
+            }
+        })
+        .detach();
+    }
+
+    /// Show the settings page, or go back to the conversations.
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.page = if self.page == Page::Settings { Page::Conversations } else { Page::Settings };
+        if self.page == Page::Settings && self.agents.is_none() {
+            if let Some(core) = self.core.clone() {
+                let catalog = self.catalog.clone();
+                self.agents = Some(cx.new(|cx| AgentsView::new(core, catalog, cx)));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn agents_view(&self) -> Option<Entity<AgentsView>> {
+        self.agents.clone()
+    }
+
+    pub fn agent_choices(&self) -> &[AgentType] {
+        &self.choices
     }
 
     fn reload_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -472,7 +532,12 @@ impl Shell {
                 self.tabs_changed(cx);
                 return;
             };
-            let choices = if subject.conversation_id.is_none() { core.agents() } else { Vec::new() };
+            // Before the settings were read, every agent is offered.
+            let choices = match (subject.conversation_id, self.choices.is_empty()) {
+                (Some(_), _) => Vec::new(),
+                (None, true) => core.agents(),
+                (None, false) => self.choices.clone(),
+            };
             let catalog = self.catalog.clone();
             let view = cx.new(|cx| ConversationView::new(core, subject, catalog, choices, window, cx));
             cx.subscribe(&view, Self::on_conversation_event).detach();
@@ -1056,6 +1121,7 @@ impl Shell {
             DevCommand::Pin { .. } => "pin",
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
+            DevCommand::Settings => "settings",
             DevCommand::Changes => "changes",
             DevCommand::Files => "files",
             DevCommand::File(_) => "file",
@@ -1101,6 +1167,7 @@ impl Shell {
                 .detach();
                 cx.notify();
             }
+            DevCommand::Settings => self.toggle_settings(cx),
             DevCommand::Changes => self.toggle_changes(cx),
             DevCommand::Files => self.toggle_files(cx),
             DevCommand::File(path) => {
@@ -1244,6 +1311,10 @@ impl Shell {
             if let Some(panel) = &self.files {
                 let catalog = self.catalog.clone();
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
+            }
+            if let Some(agents) = &self.agents {
+                let catalog = self.catalog.clone();
+                agents.update(cx, |agents, cx| agents.set_catalog(catalog, cx));
             }
         }
         cx.notify();
@@ -1524,10 +1595,7 @@ impl Shell {
                 .small()
                 .selected(self.page == Page::Settings)
                 .label(self.t("SettingsShell.title"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.page = if this.page == Page::Settings { Page::Conversations } else { Page::Settings };
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
         );
         v_flex().size_full().bg(cx.theme().sidebar).child(header).child(search).child(body).child(footer)
     }
@@ -1686,7 +1754,9 @@ impl Shell {
         });
 
         v_flex()
+            .id("settings-page")
             .size_full()
+            .overflow_y_scroll()
             .p_6()
             .gap_4()
             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(self.t("SettingsShell.title")))
@@ -1694,6 +1764,7 @@ impl Shell {
             .child(h_flex().gap_2().children(appearance))
             .child(section(self.t("SystemSettings.languageTitle")))
             .child(h_flex().gap_2().flex_wrap().child(follow_system).children(languages))
+            .children(self.agents.clone().map(|agents| div().pt_2().max_w(px(860.)).child(agents)))
             .into_any_element()
     }
 
