@@ -224,7 +224,7 @@
 | 6.11 | 系统：代理、终端、自启动、渲染 | `settings/system-network-settings` | `*_system_proxy_settings`、`*_system_autostart_settings` | S9。渲染设置是 WebKit 专用，不做 | 进行中。默认终端（系统默认或自定义路径）已做。代理、自启动没做；「给 agent 的命令强制上色」开关没有界面 |
 | 6.12 | 版本控制：git 路径、GitHub / GitLab / Gitea 账号与令牌 | `settings/version-control-settings`、`add-git-account-dialog` | `detect_git`、`get_git_settings`、`validate_*_token`、`save_account_token` | S11 | 未开始 |
 | 6.13 | 日志：级别、实时查看、打开目录 | `settings/logs-settings` | `get_log_settings`、`get_recent_logs`、`list_log_files`、`read_log_file` | `logs://appended`，虚拟列表 | 未开始 |
-| 6.14 | 协作（委托）设置、codeg-mcp 工具组开关 | `settings/collaboration-settings`、`delegation-settings`、`agent-tools-settings` | `*_delegation_settings`、`set_codeg_mcp_tool_group`、各 `*_settings` | — | 未开始 |
+| 6.14 | 协作（委托）设置、codeg-mcp 工具组开关 | `settings/collaboration-settings`、`delegation-settings`、`agent-tools-settings` | `*_delegation_settings`、`set_codeg_mcp_tool_group`、各 `*_settings` | — | 进行中。设置页「会话内工具」：委派、实时反馈、提问、会话信息四个开关。委托深度、各 agent 作为子 agent 时的默认配置、结果缓存上限没做；浏览器、桌面、自动化、看板几组原生端不提供 |
 | 6.15 | 浏览器设置 | `settings/browser-settings` | `browser_set_host_rules` 等 | — | 未开始 |
 | 6.16 | computer use 设置 | `settings/computer-use-settings`、`computer-settings` | `get_computer_tools_settings` 等、`computer_driver_*` | — | 未开始 |
 | 6.17 | 聊天渠道、专家、科研、office 工具、快捷消息 | 见第 10、12、13 组 | — | — | 未开始 |

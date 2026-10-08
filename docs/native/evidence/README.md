@@ -23,6 +23,10 @@
 | `phase4/7-question.png` | 假 agent 经伴生程序提问：输入框上方的卡片，第一题（单选），题号 1/2 |
 | `phase4/7-question-several.png` | 第二题（多选）勾了两项，下面是「提交」；卡片上方是那次工具调用 |
 | `phase4/7-question-answered.png` | 答完之后：卡片消失，agent 回了一句「回答：…」，里面是选的那几项 |
+| `phase4/8-tools-settings.png` | 设置页的「会话内工具」：委派关着，实时反馈刚打开，提问和会话信息默认开 |
+| `phase4/8-note.png` | 给干活中的 agent 留言：输入框上方的「实时反馈」里是那句话，标着「已收到」；agent 的回复里也有它 |
+
+设置页的几张图（`6-fonts-settings.png`、`8-tools-settings.png`）底部能看到 agent 列表的头几行，也就是这台机器上哪几个 agent 装了、什么版本。完整的那张（`agents-settings.png`）没有进仓库。
 
 2026-10-08 加了字体设置之后又跑了一遍（`guard instance session terminal changes files fonts agents`），这里的图都是这一遍的。
 
