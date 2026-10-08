@@ -12,6 +12,7 @@ use codeg_lib::acp::types::{
 use codeg_lib::acp::{
     AcpEvent, LiveContentBlock, LiveSessionSnapshot, ToolCallOutput, ToolCallState, ToolCallStatus, UserMessageBlock,
 };
+use codeg_lib::acp::feedback::FeedbackStatus;
 use codeg_lib::acp::question::QuestionSpec;
 use gpui_kit::SharedString;
 
@@ -34,6 +35,16 @@ pub struct Question {
     pub questions: Vec<QuestionSpec>,
 }
 
+/// Something the user said to the agent while it was working, for it to
+/// pick up at its next look.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub id: String,
+    pub text: SharedString,
+    /// The agent has looked and got it.
+    pub read: bool,
+}
+
 #[derive(Default)]
 pub struct Live {
     pub status: Option<ConnectionStatus>,
@@ -41,6 +52,11 @@ pub struct Live {
     pub items: Vec<Item>,
     pub permission: Option<Permission>,
     pub question: Option<Question>,
+    /// What the user said during the turn that is running or was last run.
+    pub notes: Vec<Note>,
+    /// Whether this session's agent was given the tool to look for notes
+    /// when it was launched: only then is there any point leaving one.
+    pub takes_notes: bool,
     /// A prompt is in flight: between sending it and the turn completing.
     pub turn_active: bool,
     pub error: Option<String>,
@@ -112,6 +128,12 @@ impl Live {
             .pending_question
             .as_ref()
             .map(|pending| Question { id: pending.question_id.clone(), questions: pending.questions.clone() });
+        live.notes = snapshot
+            .feedback
+            .iter()
+            .map(|item| Note { id: item.id.clone(), text: item.text.clone().into(), read: item.status == FeedbackStatus::Delivered })
+            .collect();
+        live.takes_notes = snapshot.feedback_tool_available;
         live
     }
 
@@ -143,6 +165,8 @@ impl Live {
         self.status = fresh.status;
         self.permission = fresh.permission;
         self.question = fresh.question;
+        self.notes = fresh.notes;
+        self.takes_notes = fresh.takes_notes;
         self.turn_active = fresh.turn_active;
         self.conversation_id = fresh.conversation_id.or(self.conversation_id);
         self.session_id = fresh.session_id.or(self.session_id.take());
@@ -175,6 +199,22 @@ impl Live {
             AcpEvent::UserMessage { blocks, .. } => {
                 self.push_user(blocks);
                 self.error = None;
+                // The notes were for the turn before this one.
+                self.notes.clear();
+            }
+            AcpEvent::FeedbackSubmitted { item } => {
+                if !self.notes.iter().any(|note| note.id == item.id) {
+                    self.notes.push(Note {
+                        id: item.id.clone(),
+                        text: item.text.clone().into(),
+                        read: item.status == FeedbackStatus::Delivered,
+                    });
+                }
+            }
+            AcpEvent::FeedbackConsumed { ids, .. } => {
+                for note in self.notes.iter_mut().filter(|note| ids.contains(&note.id)) {
+                    note.read = true;
+                }
             }
             // Text of a sub-agent belongs inside its tool card; not shown yet.
             AcpEvent::ContentDelta { text, parent_tool_use_id: None } => self.push_text(text),

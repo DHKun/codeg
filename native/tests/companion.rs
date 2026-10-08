@@ -1,12 +1,15 @@
-//! An agent's questions, asked through the companion program and answered
-//! in the window.
+//! What an agent does through the companion program, in the window: its
+//! questions answered, and notes left for it while it works.
 //!
 //! The scripted agent is handed `codeg-mcp` as an MCP server, the way every
 //! agent that takes MCP servers is. Asked to, it starts it, lists its tools
 //! and calls `ask_user_question`, which goes companion → the core's
 //! listener → the session → the card above the composer, and comes back the
-//! same way when the user has answered. Nothing here is a stand-in: the
-//! companion is the real binary, built from the core's package.
+//! same way when the user has answered. With the tool for notes switched
+//! on from the settings page, an agent that is working looks for them
+//! through `check_user_feedback`, and what the user types meanwhile reaches
+//! it there. Nothing here is a stand-in: the companion is the real binary,
+//! built from the core's package.
 
 mod common;
 
@@ -15,6 +18,7 @@ use std::time::{Duration, Instant};
 use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{ConversationView, Item};
 use codeg_native::core::Core;
+use codeg_native::tools_setting::ToolGroups;
 use codeg_native::ui::{Booted, Launch, Shell};
 use common::{companions_running, register_fake_agent_with_mcp, Sandbox};
 use gpui_kit::test::TestWindowExt as _;
@@ -62,8 +66,13 @@ fn answers(cx: &mut TestAppContext, view: &Entity<ConversationView>) -> Vec<Stri
     })
 }
 
+/// How many prompts the user has sent.
+fn prompts(cx: &mut TestAppContext, view: &Entity<ConversationView>) -> usize {
+    view.update(cx, |view, _| view.transcript().iter().filter(|item| matches!(item, Item::User { .. })).count())
+}
+
 #[gpui_kit::test]
-fn an_agents_questions_are_answered_in_the_window(cx: &mut TestAppContext) {
+fn an_agents_questions_are_answered_and_notes_reach_it_while_it_works(cx: &mut TestAppContext) {
     // SAFETY: the only test in this process, and nothing has started yet.
     let sandbox = unsafe { Sandbox::enter() };
     // SAFETY: the same; the core has not booted.
@@ -171,7 +180,87 @@ fn an_agents_questions_are_answered_in_the_window(cx: &mut TestAppContext) {
     let told = answers(cx, &view).into_iter().skip(before).rfind(|said| said.starts_with("回答：")).expect("the agent goes on");
     assert!(!told.contains("重写") && !told.contains("测试"), "nothing was chosen; the agent was told {told}");
 
-    // The window closes: the agent goes, and its companion with it.
+    // ---- notes left while the agent works -----------------------------------
+
+    // This session's agent was launched without the tool for notes (it is
+    // off until switched on), so there is nowhere for one to go.
+    assert!(!view.update(cx, |view, _| view.takes_notes()));
+
+    // Switched on at the settings page: for sessions opened from now on.
+    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+    until(cx, &shell, "the tools part of the settings", |shell, cx| {
+        shell.tools_setting_view().is_some_and(|tools| tools.read(cx).is_loaded())
+    });
+    let tools = shell.update(cx, |shell, _| shell.tools_setting_view()).unwrap();
+    assert_eq!(
+        tools.update(cx, |tools, _| tools.groups()),
+        ToolGroups { delegation: false, feedback: false, ask: true, sessions: true },
+        "what the core starts with"
+    );
+    click(cx, "tools-feedback".into());
+    assert!(tools.update(cx, |tools, _| tools.groups().feedback));
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert!(runtime.block_on(core.tool_groups()).feedback, "stored, not only shown");
+    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+
+    // A new conversation: its agent is given the tool.
+    let first = view.clone();
+    shell.update(cx, |shell, cx| shell.new_conversation(folder, Some(agent), cx));
+    until(cx, &shell, "the second conversation", |shell, cx| {
+        shell.front_conversation().is_some_and(|front| front != first && front.read(cx).is_connected())
+    });
+    let working = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();
+    {
+        let working = working.clone();
+        until(cx, &shell, "the session to say it takes notes", move |_, cx| working.read(cx).takes_notes());
+    }
+    working.update(cx, |view, cx| view.submit("干活，听反馈".into(), cx));
+    {
+        let working = working.clone();
+        until(cx, &shell, "the agent to be at work", move |_, cx| {
+            working.read(cx).transcript().iter().any(|item| matches!(item, Item::Assistant { markdown } if markdown.contains("在干活")))
+        });
+    }
+    let offered = answers(cx, &working).into_iter().find(|said| said.starts_with("工具：")).expect("the agent lists the tools");
+    assert!(offered.contains("check_user_feedback"), "the agent was given {offered}");
+
+    // Typed while it works and sent with Enter: a note for it, not a prompt.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer", cx);
+        window.input("先看 README 再动手", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    {
+        let working = working.clone();
+        until(cx, &shell, "the note to be taken", move |_, cx| !working.read(cx).notes().is_empty());
+    }
+    assert_eq!(working.update(cx, |view, _| view.notes())[0].0, "先看 README 再动手");
+    // The agent gets it at its next look, and says so.
+    {
+        let working = working.clone();
+        until(cx, &shell, "the turn to end", move |_, cx| !working.read(cx).is_busy() && working.read(cx).is_connected());
+    }
+    // (With no tool call in between, all it said is one piece of text.)
+    let said = answers(cx, &working).join("\n");
+    let heard = said.split("收到反馈：").nth(1).unwrap_or_else(|| panic!("the agent says what it heard; it said {said}"));
+    assert!(heard.contains("先看 README 再动手"), "the agent heard {heard}");
+    // The core marks the note read once the tool's answer has gone out,
+    // which can be a moment after the agent has ended the turn on it.
+    {
+        let working = working.clone();
+        until(cx, &shell, "the note to show as read", move |_, cx| {
+            working.read(cx).notes() == [("先看 README 再动手".to_string(), true)]
+        });
+    }
+    assert_eq!(prompts(cx, &working), 1, "the note was not sent as a prompt");
+    cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    drop(working);
+    drop(first);
+    drop(tools);
+
+    // The window closes: the agents go, and their companions with them.
     drop(view);
     drop(shell);
     cx.update_window(window, |_, window, _| window.remove_window()).unwrap();

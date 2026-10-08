@@ -23,6 +23,10 @@ A prompt containing "提问" uses the MCP server named `codeg-mcp` it was
 handed with the session, the way an agent's runtime does: it starts the
 server, lists its tools, and calls `ask_user_question`, which returns when
 the user has answered. It says what tools there were and what came back.
+
+A prompt containing "反馈" works on, looking through the same server's
+`check_user_feedback` every so often the way an agent does between steps,
+until the user has left a note; it then says what the note was.
 """
 import json
 import os
@@ -70,12 +74,19 @@ class Mcp:
             if message.get("id") == self.last:
                 return message
 
-    def close(self):
-        self.child.stdin.close()
-        try:
-            self.child.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.child.kill()
+
+mcp_clients = {}  # session id -> the companion, once it has been started
+
+
+def companion(session):
+    """The `codeg-mcp` server of a session, started the first time it is
+    wanted and kept for as long as the agent runs, as an agent's runtime
+    keeps its MCP servers. (Not closed after a call: the server does part
+    of its work, such as marking notes as read, after it has answered.)"""
+    if session not in mcp_clients:
+        server = next((server for server in mcp_servers.get(session, []) if server.get("name") == "codeg-mcp"), None)
+        mcp_clients[session] = Mcp(server) if server else None
+    return mcp_clients[session]
 
 
 def said_by(result):
@@ -126,13 +137,35 @@ def run_prompt(request_id, params):
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
+    if "反馈" in said:
+        mcp = companion(session)
+        names = sorted(tool["name"] for tool in (mcp.call("tools/list", {}).get("result") or {}).get("tools", [])) if mcp else []
+        text(session, "工具：" + " ".join(names) + "\n\n")
+        if "check_user_feedback" not in names:
+            text(session, "没有看反馈的工具。")
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+            return
+        text(session, "在干活，有话直接说。\n\n")
+        heard = None
+        for _ in range(400):
+            if cancelled.is_set():
+                send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "cancelled"}})
+                return
+            looked = said_by(mcp.call("tools/call", {"name": "check_user_feedback", "arguments": {}}))
+            if "No new feedback" not in looked:
+                heard = looked
+                break
+            time.sleep(0.05)
+        text(session, "收到反馈：" + (heard or "（一直没有）"))
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
     if "提问" in said:
-        server = next((server for server in mcp_servers.get(session, []) if server.get("name") == "codeg-mcp"), None)
-        if server is None:
+        mcp = companion(session)
+        if mcp is None:
             text(session, "没有拿到 codeg-mcp。")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
             return
-        mcp = Mcp(server)
         names = sorted(tool["name"] for tool in (mcp.call("tools/list", {}).get("result") or {}).get("tools", []))
         text(session, "工具：" + " ".join(names) + "\n\n")
         questions = {"questions": [
@@ -147,7 +180,6 @@ def run_prompt(request_id, params):
         answer = said_by(mcp.call("tools/call", {"name": "ask_user_question", "arguments": questions}))
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "ask-1", "status": "completed",
                          "rawOutput": answer})
-        mcp.close()
         text(session, "回答：" + answer)
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
@@ -268,9 +300,11 @@ def main():
             }})
         elif method == "session/new":
             sessions += 1
-            mcp_servers[f"fake-session-{sessions}"] = params.get("mcpServers") or []
-            send({"jsonrpc": "2.0", "id": request_id,
-                  "result": {"sessionId": f"fake-session-{sessions}", "configOptions": config_options()}})
+            # Its own for every session of every run of this script, as a real
+            # agent's are: the core will not have one session under two conversations.
+            session = f"fake-session-{os.getpid()}-{sessions}"
+            mcp_servers[session] = params.get("mcpServers") or []
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": session, "configOptions": config_options()}})
         elif method == "session/set_config_option":
             config[params["configId"]] = params["value"]
             send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})

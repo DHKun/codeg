@@ -62,6 +62,9 @@ pub enum DevCommand {
     /// At the card of an agent's question: click the choice of this label,
     /// press the button under a question that allows several, or decline.
     Answer { option: Option<String>, confirm: bool, skip: bool },
+    /// On the settings page: give agents a group of the companion's tools
+    /// (`delegation`, `feedback`, `ask`, `sessions`), or stop giving it.
+    Tools { group: String, on: bool },
     /// Show the settings page, or go back to the conversations.
     Settings,
     /// On the settings page: choose a font's family (an empty one is the
@@ -118,6 +121,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
             confirm: value("confirm").is_some(),
             skip: value("skip").is_some(),
         }),
+        "tools" => Some(DevCommand::Tools { group: value("group")?, on: value("on").as_deref() != Some("0") }),
         "settings" => Some(DevCommand::Settings),
         "font" => Some(DevCommand::Font {
             slot: value("slot")?,
@@ -204,6 +208,8 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
         assert_eq!(dev_command("codeg://dev/changes"), Some(DevCommand::Changes));
         assert_eq!(dev_command("codeg://dev/settings"), Some(DevCommand::Settings));
+        assert_eq!(dev_command("codeg://dev/tools?group=feedback"), Some(DevCommand::Tools { group: "feedback".into(), on: true }));
+        assert_eq!(dev_command("codeg://dev/tools?group=ask&on=0"), Some(DevCommand::Tools { group: "ask".into(), on: false }));
         assert_eq!(
             dev_command("codeg://dev/answer?option=%E9%87%8D%E5%86%99"),
             Some(DevCommand::Answer { option: Some("重写".into()), confirm: false, skip: false })

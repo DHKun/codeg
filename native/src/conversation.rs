@@ -304,6 +304,8 @@ pub struct ConversationView {
     failure: Option<SharedString>,
     /// How far the user is through the questions the agent asked.
     asking: Option<Asking>,
+    /// The connection it has been asked of whether its agent takes notes.
+    notes_asked_of: Option<String>,
     /// The tool cards the user opened to see all of, by place in the list.
     opened: HashSet<usize>,
     bench: Option<Bench>,
@@ -367,6 +369,7 @@ impl ConversationView {
             returned: None,
             failure: None,
             asking: None,
+            notes_asked_of: None,
             opened: HashSet::new(),
             bench: None,
             visible: true,
@@ -522,6 +525,12 @@ impl ConversationView {
         // to it in the user's own words, not a new prompt.
         if self.asking().is_some() {
             return self.say_answer(&text, cx);
+        }
+        // While the agent works, and if it was given the tool to look for
+        // notes: what is typed is a note for it, picked up at its next look
+        // without stopping what it is doing.
+        if self.live.turn_active && self.live.takes_notes && !text.is_empty() && self.attachments.is_empty() {
+            return self.leave_note(text, cx);
         }
         if (text.is_empty() && self.attachments.is_empty()) || self.is_busy() {
             return false;
@@ -885,6 +894,7 @@ impl ConversationView {
             if let Some(outgoing) = self.queued.take() {
                 self.prompt(outgoing, cx);
             }
+            self.ask_whether_notes_are_taken(cx);
         }
         if was_active && !self.live.turn_active {
             cx.emit(ConversationEvent::Settled);
@@ -897,6 +907,33 @@ impl ConversationView {
         }
         self.tell_tab(cx);
         cx.notify();
+    }
+
+    /// Once per session, when it is up: whether its agent was given the
+    /// tool to look for notes. The core settles that while it opens the
+    /// session, after the view has taken its first look at it, and sends no
+    /// event when it has.
+    fn ask_whether_notes_are_taken(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
+        if self.notes_asked_of.as_ref() == Some(&id) {
+            return;
+        }
+        self.notes_asked_of = Some(id.clone());
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = core.spawn({
+                let (core, id) = (core.clone(), id.clone());
+                async move { core.takes_notes(&id).await }
+            });
+            let Ok(takes) = asked.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.connection.as_ref().is_some_and(|connection| connection.id == id) {
+                    this.live.takes_notes = takes;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Let the tab know when what it shows of this conversation changed.
@@ -1020,6 +1057,34 @@ impl ConversationView {
         let (Some(connection), Some(permission)) = (&self.connection, &self.live.permission) else { return };
         let (id, request) = (connection.id.clone(), permission.request_id.clone());
         self.call(cx, move |core| async move { core.respond_permission(&id, &request, &option_id).await });
+    }
+
+    /// Leave a note for the agent while it works. Returns whether it was
+    /// taken off the user's hands (it shows above the composer once the
+    /// core has it; a refusal is shown as a failure).
+    fn leave_note(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let Some(connection) = &self.connection else { return false };
+        let id = connection.id.clone();
+        tracing::info!("[native] note left");
+        self.failure = None;
+        self.call(cx, move |core| async move { core.leave_note(&id, text).await });
+        true
+    }
+
+    /// What went wrong last, as shown above the composer.
+    pub fn failure(&self) -> Option<String> {
+        self.failure.as_ref().map(|failure| failure.to_string()).or_else(|| self.live.error.clone())
+    }
+
+    /// The notes of the turn that is running or was last run, and whether
+    /// the agent has read each.
+    pub fn notes(&self) -> Vec<(String, bool)> {
+        self.live.notes.iter().map(|note| (note.text.to_string(), note.read)).collect()
+    }
+
+    /// Whether what is typed while the agent works reaches it as a note.
+    pub fn takes_notes(&self) -> bool {
+        self.live.takes_notes
     }
 
     // ---- the agent's questions ---------------------------------------------
@@ -1580,6 +1645,38 @@ impl ConversationView {
         )
     }
 
+    /// What the user said while the agent worked, and whether it has looked.
+    fn render_notes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.live.notes.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let rows = self.live.notes.iter().map(|note| {
+            // Left unread when the turn ended: the agent never looked.
+            let (state, colour) = match (note.read, self.live.turn_active) {
+                (true, _) => (self.t("LiveFeedback.delivered"), theme.success),
+                (false, true) => (self.t("LiveFeedback.pending"), theme.muted_foreground),
+                (false, false) => (self.t("LiveFeedback.turnEndedUnread"), theme.warning),
+            };
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(div().flex_1().min_w_0().text_sm().child(note.text.clone()))
+                .child(div().flex_none().text_xs().text_color(colour).child(state))
+        });
+        Some(
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("LiveFeedback.dialogTitle")))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_install(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (message, installing) = match &self.phase {
             // The core's own message stays in the log; this is the catalog's.
@@ -1801,6 +1898,7 @@ impl ConversationView {
             .children(self.render_install(cx))
             .children(self.render_permission(cx))
             .children(question)
+            .children(self.render_notes(cx))
             .when(!self.attachments.is_empty(), |column| {
                 column.child(h_flex().gap_2().flex_wrap().children(self.attachments.iter().enumerate().map(
                     |(index, image)| {

@@ -899,6 +899,71 @@ impl Core {
         self.state.connection_manager.answer_question(connection_id, question_id, answer).await.map_err(|error| error.to_string())
     }
 
+    /// Whether the session's agent was given the tool to look for notes.
+    /// Settled while the session is being opened, and announced by no
+    /// event: asked for once the session is up.
+    pub async fn takes_notes(&self, connection_id: &str) -> bool {
+        match self.state.connection_manager.get_state(connection_id).await {
+            Some(session) => session.read().await.feedback_tool_available,
+            None => false,
+        }
+    }
+
+    /// Leave a note for the agent while it works: it gets it the next time
+    /// it looks. Refused when no turn is running.
+    pub async fn leave_note(&self, connection_id: &str, text: String) -> Result<(), String> {
+        self.state.connection_manager.submit_feedback(connection_id, text, None).await.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    /// Which groups of the companion's tools agents are given.
+    pub async fn tool_groups(&self) -> crate::tools_setting::ToolGroups {
+        use codeg_lib::commands::{delegation, feedback, question, session_info};
+        let conn = &self.state.db.conn;
+        crate::tools_setting::ToolGroups {
+            delegation: delegation::load_delegation_settings(conn).await.enabled,
+            feedback: feedback::load_feedback_settings(conn).await.enabled,
+            ask: question::load_question_settings(conn).await.enabled,
+            sessions: session_info::load_session_info_settings(conn).await.enabled,
+        }
+    }
+
+    /// Give agents a group of the companion's tools, or stop giving it.
+    /// Stored and applied by the core; a session that is open keeps what
+    /// it was launched with.
+    pub async fn set_tool_group(&self, group: crate::tools_setting::Group, enabled: bool) -> Result<(), String> {
+        use crate::tools_setting::Group;
+        use codeg_lib::commands::{delegation, feedback, question, session_info};
+        let state = &self.state;
+        let (conn, emitter) = (&state.db.conn, &state.emitter);
+        match group {
+            Group::Delegation => delegation::set_delegation_enabled_core(conn, &state.delegation_broker, emitter, enabled)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            Group::Feedback => {
+                feedback::set_feedback_settings_core(conn, &state.feedback_config, emitter, feedback::FeedbackSettings { enabled })
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+            Group::Ask => {
+                question::set_question_settings_core(conn, &state.question_config, emitter, question::QuestionSettings { enabled })
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+            Group::Sessions => session_info::set_session_info_settings_core(
+                conn,
+                &state.session_info_config,
+                emitter,
+                session_info::SessionInfoSettings { enabled },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        }
+    }
+
     /// Tell the idle sweep this connection is still wanted.
     pub async fn touch(&self, connection_id: &str) -> bool {
         self.state.connection_manager.touch(connection_id).await

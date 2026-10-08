@@ -31,6 +31,7 @@ use crate::changes::ChangesView;
 use crate::files::FilesView;
 use crate::fonts::{self, Fonts, FontsView};
 use crate::shell_setting::ShellSettingView;
+use crate::tools_setting::{self, ToolsSettingView};
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
 use crate::tabs::{TabSet, TabSpec};
 use crate::terminal::{Exited, TerminalView};
@@ -107,6 +108,9 @@ pub struct Shell {
     agents: Option<Entity<AgentsView>>,
     /// The part of the settings page that names the shell of new terminals.
     shell_setting: Option<Entity<ShellSettingView>>,
+    /// The part of the settings page that says which of the companion's
+    /// tools agents are given.
+    tools_setting: Option<Entity<ToolsSettingView>>,
     /// The fonts in force, and the part of the settings page that chooses them.
     fonts: Fonts,
     fonts_view: Option<Entity<FontsView>>,
@@ -230,6 +234,7 @@ impl Shell {
             choices: Vec::new(),
             agents: None,
             shell_setting: None,
+            tools_setting: None,
             fonts: Fonts::default(),
             fonts_view: None,
             sidebar: Sidebar::default(),
@@ -406,7 +411,8 @@ impl Shell {
         if self.page == Page::Settings && self.agents.is_none() {
             if let Some(core) = self.core.clone() {
                 let catalog = self.catalog.clone();
-                self.agents = Some(cx.new(|cx| AgentsView::new(core, catalog, cx)));
+                self.agents = Some(cx.new(|cx| AgentsView::new(core.clone(), catalog.clone(), cx)));
+                self.tools_setting = Some(cx.new(|cx| ToolsSettingView::new(core, catalog, cx)));
             }
         }
         if self.page == Page::Settings && self.shell_setting.is_none() {
@@ -438,6 +444,10 @@ impl Shell {
 
     pub fn shell_setting_view(&self) -> Option<Entity<ShellSettingView>> {
         self.shell_setting.clone()
+    }
+
+    pub fn tools_setting_view(&self) -> Option<Entity<ToolsSettingView>> {
+        self.tools_setting.clone()
     }
 
     pub fn terminal_views(&self) -> &[Entity<TerminalView>] {
@@ -1167,6 +1177,7 @@ impl Shell {
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
             DevCommand::Answer { .. } => "answer",
+            DevCommand::Tools { .. } => "tools",
             DevCommand::Settings => "settings",
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
@@ -1225,6 +1236,11 @@ impl Shell {
                     view.decline_question(cx);
                 }
             }),
+            DevCommand::Tools { group, on } => {
+                if let (Some(view), Some(group)) = (&self.tools_setting, tools_setting::Group::parse(&group)) {
+                    view.update(cx, |view, cx| view.set_group(group, on, cx));
+                }
+            }
             DevCommand::Settings => self.toggle_settings(cx),
             DevCommand::Font { slot, family, size } => {
                 let (window, view) = (self.window, self.fonts_view.clone());
@@ -1396,6 +1412,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.fonts_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.tools_setting {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -1853,6 +1873,7 @@ impl Shell {
             .child(section(self.t("SystemSettings.languageTitle")))
             .child(h_flex().gap_2().flex_wrap().child(follow_system).children(languages))
             .children(self.shell_setting.clone().map(|view| div().pt_2().max_w(px(860.)).child(view)))
+            .children(self.tools_setting.clone().map(|view| div().pt_2().max_w(px(860.)).child(view)))
             .children(self.agents.clone().map(|agents| div().pt_2().max_w(px(860.)).child(agents)))
             .into_any_element()
     }
