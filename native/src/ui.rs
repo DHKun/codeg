@@ -656,6 +656,57 @@ impl Shell {
         .detach();
     }
 
+    // ---- folders -----------------------------------------------------------
+
+    /// Ask for a directory and add it to the folders.
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.open_folder(path, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Add the directory at `path` to the folders. Its row appears at the
+    /// top of the list, with the "+" that starts a conversation in it.
+    pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        let Some(path) = path.to_str().map(str::to_string) else {
+            self.notice = Some(format!("{}: not a path that can be stored", path.display()).into());
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let opened = core.spawn({
+                let core = core.clone();
+                async move { core.open_folder(path).await }
+            });
+            let result = match opened.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(id) => {
+                        // Shown open, whatever it was before.
+                        this.collapsed.remove(&id);
+                        this.reload_sidebar(cx);
+                    }
+                    Err(error) => {
+                        tracing::warn!("[native] the folder was not opened: {error}");
+                        this.notice = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ---- terminals ---------------------------------------------------------
 
     /// Show the terminal panel, starting a shell if none is running; or hide it.
@@ -855,6 +906,7 @@ impl Shell {
             DevCommand::Pin { .. } => "pin",
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
+            DevCommand::OpenFolder(_) => "open-folder",
             DevCommand::Terminal(_) => "terminal",
             DevCommand::CloseTerminal(_) => "close-terminal",
             DevCommand::Type(_) => "type",
@@ -896,6 +948,7 @@ impl Shell {
                 .detach();
                 cx.notify();
             }
+            DevCommand::OpenFolder(path) => self.open_folder(path, cx),
             DevCommand::Terminal(None) => self.toggle_terminal(cx),
             DevCommand::Terminal(shell) => self.new_terminal(shell, cx),
             DevCommand::CloseTerminal(index) => self.close_terminal(index, cx),
@@ -1260,6 +1313,15 @@ impl Shell {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(self.t("Folder.sidebar.title")))
+            .child(
+                div().id("open-folder").test_support().child(
+                    Button::new("open-folder")
+                        .ghost()
+                        .small()
+                        .label(self.t("Folder.sidebar.openFolder"))
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+                ),
+            )
             .child(
                 Button::new("import")
                     .ghost()
@@ -1931,6 +1993,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(terminal);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// A directory added as a folder shows up in the list, ready for its
+    /// first conversation; adding it again does not add it twice.
+    #[gpui_kit::test]
+    fn a_directory_is_opened_as_a_folder(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (_window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let project = dir.path().join("我的项目");
+        std::fs::create_dir_all(&project).unwrap();
+
+        shell.update(cx, |shell, cx| shell.open_folder(project.clone(), cx));
+        until(cx, &shell, "the folder", |shell| shell.sidebar.folders.len() == 1);
+        let (name, rows) = shell.update(cx, |shell, _| (shell.sidebar.folders[0].name.clone(), shell.rows.clone()));
+        assert_eq!(name, "我的项目");
+        assert_eq!(rows, [Row::Folder { folder: 0, conversations: 0 }]);
+
+        shell.update(cx, |shell, cx| shell.open_folder(project.clone(), cx));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(shell.update(cx, |shell, _| shell.sidebar.folders.len()), 1);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

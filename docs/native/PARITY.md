@@ -42,7 +42,7 @@
 | S2 | `tauri-plugin-single-instance` | 单实例，第二次启动把参数转给已运行的实例 | Unix socket 或 D-Bus 名字 | 完成。`native/src/instance.rs`，`flock` 加 Unix socket |
 | S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 进行中。`codeg://session/<数字>` 和 `codeg://workspace?conversationId=` 能打开对应会话（冷启动和已在运行两种情况都行）；按 agent 自己的会话 id 打开、注册 scheme 还没做 |
 | S4 | `tauri-plugin-window-state` | 记住窗口大小、位置、最大化 | 自己存。Wayland 客户端不能设置自己的位置，位置只能靠 KWin | 未开始 |
-| S5 | `tauri-plugin-dialog` | 文件和目录选择、确认框 | xdg-desktop-portal FileChooser，弹 KDE 原生对话框 | 未开始 |
+| S5 | `tauri-plugin-dialog` | 文件和目录选择、确认框 | xdg-desktop-portal FileChooser，弹 KDE 原生对话框 | 进行中。选图片文件和选目录用的是 gpui 的系统对话框（走桌面门户）；保存对话框还没用到 |
 | S6 | `tauri-plugin-opener` | 用系统程序打开文件、目录、链接 | portal OpenURI 或 `xdg-open` | 未开始 |
 | S7 | `tauri-plugin-notification` | 系统通知，含点击回到会话 | `org.freedesktop.Notifications` | 未开始 |
 | S8 | Tauri `tray-icon` | 托盘图标和菜单，关闭时隐藏到托盘 | StatusNotifierItem | 未开始 |
@@ -157,7 +157,7 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 3.1 | 打开、新建、克隆文件夹 | `layout/new-folder-dropdown`、`clone-dialog`、`workspace-folder-dialog` | `open_folder`、`create_folder_directory`、`clone_repository`、`add_folder_to_history` | `folder://changed` | 目录选择对话框（S5） | 未开始 |
+| 3.1 | 打开、新建、克隆文件夹 | `layout/new-folder-dropdown`、`clone-dialog`、`workspace-folder-dialog` | `open_folder`、`create_folder_directory`、`clone_repository`、`add_folder_to_history` | `folder://changed` | 目录选择对话框（S5） | 进行中。侧栏顶上的「打开文件夹」弹出系统的目录选择框，选中的目录加进列表；新建目录、克隆仓库没做 |
 | 3.2 | 文件夹分组、排序、别名、颜色、默认 agent | `conversations/sidebar-folder-group-header`、`layout/sidebar-section-order-control` | `list_folder_groups` 等、`apply_sidebar_layout`、`update_folder_alias`、`update_folder_color`、`update_folder_default_agent` | `folder-group://changed`、`folder://changed` | 拖拽排序 | 未开始 |
 | 3.3 | 多文件夹工作区（文件夹链接） | `layout/workspace-folder-dialog` | `list_folder_links` 等 6 个 | `folder://links-changed` | — | 未开始 |
 | 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；没有拖动排序、固定、右键菜单、快捷键 |

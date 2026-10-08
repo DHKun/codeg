@@ -618,6 +618,15 @@ impl Core {
         (snapshot.data, snapshot.seq)
     }
 
+    /// Add the directory at `path` to the folders conversations are started
+    /// in, or bring it back if it was there. Returns the folder's id.
+    pub async fn open_folder(&self, path: String) -> Result<i32, String> {
+        codeg_lib::commands::folders::open_folder_core(&self.state.db, path)
+            .await
+            .map(|folder| folder.id)
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn rename_conversation(&self, id: i32, title: String) -> Result<(), String> {
         let state = &self.state;
         native_api::rename_conversation(&state.db.conn, &state.emitter, &state.chat_channel_manager, id, title)

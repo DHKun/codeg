@@ -59,6 +59,8 @@ pub enum DevCommand {
     Delete(i32),
     /// Type into the list's search box.
     Search(String),
+    /// Add the directory at this path to the folders.
+    OpenFolder(std::path::PathBuf),
     /// Show the terminal panel (starting a shell if there is none), or hide
     /// it. With a shell named, start that one in a new terminal instead.
     Terminal(Option<String>),
@@ -96,6 +98,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "pin" => Some(DevCommand::Pin { id: value("id")?.parse().ok()?, on: value("on").as_deref() != Some("0") }),
         "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
         "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
+        "open-folder" => value("path").map(|path| DevCommand::OpenFolder(path.into())),
         "terminal" => Some(DevCommand::Terminal(value("shell"))),
         "close-terminal" => value("index")?.parse().ok().map(DevCommand::CloseTerminal),
         "type" => value("text").map(DevCommand::Type),
