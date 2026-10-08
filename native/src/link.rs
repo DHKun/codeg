@@ -28,7 +28,7 @@ pub fn conversation_in_args(args: &[String]) -> Option<i32> {
 }
 
 /// Something a smoke test asks the window to do, as if the user had.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DevCommand {
     /// Start a new conversation in a folder, with an agent given in its
     /// stored form (`claude_code`, `custom:<id>`) or the folder's default.
@@ -48,12 +48,15 @@ pub enum DevCommand {
     Select { id: String, value: String },
     /// Attach the image file at this path, as dropping it on the composer does.
     Attach(std::path::PathBuf),
+    /// Fill the open conversation with made-up messages and scroll through
+    /// them for some seconds, logging how the frames came.
+    Bench { messages: usize, seconds: f32 },
 }
 
 /// `codeg://dev/new?folder=3&agent=custom:x`, `codeg://dev/send?text=hi%20there`,
 /// `codeg://dev/permit?option=allow`, `codeg://dev/stop`, `codeg://dev/install`,
 /// `codeg://dev/connect`, `codeg://dev/select?id=model&value=opus`,
-/// `codeg://dev/attach?path=/tmp/shot.png`.
+/// `codeg://dev/attach?path=/tmp/shot.png`, `codeg://dev/bench?messages=5000&seconds=6`.
 pub fn dev_command(link: &str) -> Option<DevCommand> {
     let rest = link.strip_prefix("codeg://dev/")?;
     let (verb, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -69,6 +72,10 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "connect" => Some(DevCommand::Connect),
         "select" => Some(DevCommand::Select { id: value("id")?, value: value("value")? }),
         "attach" => value("path").map(|path| DevCommand::Attach(path.into())),
+        "bench" => Some(DevCommand::Bench {
+            messages: value("messages").and_then(|count| count.parse().ok()).unwrap_or(5000),
+            seconds: value("seconds").and_then(|seconds| seconds.parse().ok()).unwrap_or(6.0),
+        }),
         _ => None,
     }
 }
@@ -126,6 +133,10 @@ mod tests {
             Some(DevCommand::Select { id: "model".into(), value: "smart".into() })
         );
         assert_eq!(dev_command("codeg://dev/select?id=model"), None);
+        assert_eq!(
+            dev_command("codeg://dev/bench?messages=200"),
+            Some(DevCommand::Bench { messages: 200, seconds: 6.0 })
+        );
         assert_eq!(
             dev_command("codeg://dev/attach?path=%2Ftmp%2Fa%20shot.png"),
             Some(DevCommand::Attach("/tmp/a shot.png".into()))

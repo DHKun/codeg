@@ -26,6 +26,9 @@ importing the agents' local sessions (read-only on their side). Screenshots
 show real conversation titles, so they stay in .native-work/raw/native/ and
 are never committed. Needs kdotool and spectacle.
 
+  long      a made-up conversation of 5000 items scrolled for six seconds,
+            windowed and maximised: frames per second and how long the slow
+            frames take, against the display's refresh rate
   claude    (only when named) the same with the real Claude Code: four short
             prompts, which use the subscription. Installs the adapter through
             the app's own install offer if it is missing.
@@ -601,12 +604,49 @@ def check_claude() -> dict:
     return result
 
 
+def refresh_hz() -> float:
+    """The fastest refresh rate among the enabled outputs."""
+    rates = [float(rate) for rate in re.findall(r"@(\d+(?:\.\d+)?)\*", ANSI.sub("", sh(["kscreen-doctor", "-o"])))]
+    return max(rates, default=60.0)
+
+
+def check_long() -> dict:
+    if not (SESSION_DATA / "codeg.db").exists():
+        subprocess.run([str(FAKE_AGENT_SETUP), str(SESSION_DATA), str(SESSION_WORKSPACE)],
+                       capture_output=True, text=True, timeout=60, check=False)
+    run = Run("long", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=SESSION_DATA)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    # A view to fill: a new conversation with the agent that is installed
+    # nowhere, so that no agent process is part of the measurement.
+    run.link("codeg://dev/new?folder=1&agent=custom:codeg-missing-agent")
+    time.sleep(0.8)
+    hz = refresh_hz()
+    result: dict = {"refresh_hz": hz, "frame_budget_ms": round(1000 / hz, 1)}
+
+    def bench(tag: str, runs_before: int) -> None:
+        run.link("codeg://dev/bench?messages=5000&seconds=6")
+        done = run.wait_for_count("[native] bench items=", runs_before + 1, 30)
+        lines = [l for l in run.text().splitlines() if "[native] bench items=" in l]
+        numbers = dict(re.findall(r"(\w+)=([\d.]+)", lines[-1])) if done and lines else {}
+        result[tag] = {key: float(value) for key, value in numbers.items()}
+        result[tag]["viewport"] = run.viewport().get("viewport", "?")
+
+    bench("windowed", 0)
+    run.kdo("windowstate", "--add", "MAXIMIZED")
+    time.sleep(1.0)
+    bench("maximized", 1)
+    result["memory_mb"] = run.memory_mb()
+    run.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
-          "session": check_session, "claude": check_claude}
+          "session": check_session, "long": check_long, "claude": check_claude}
 
 
 def main() -> int:

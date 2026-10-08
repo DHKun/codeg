@@ -421,6 +421,7 @@ impl Shell {
             DevCommand::Connect => "connect",
             DevCommand::Select { .. } => "select",
             DevCommand::Attach(_) => "attach",
+            DevCommand::Bench { .. } => "bench",
         });
         match command {
             DevCommand::New { folder, agent } => {
@@ -439,6 +440,9 @@ impl Shell {
             DevCommand::Install => self.with_conversation(cx, |view, cx| view.accept_install(cx)),
             DevCommand::Connect => self.with_conversation(cx, |view, cx| view.connect_now(cx)),
             DevCommand::Attach(path) => self.with_conversation(cx, |view, cx| view.attach_files(vec![path], cx)),
+            DevCommand::Bench { messages, seconds } => {
+                self.with_conversation(cx, |view, cx| view.bench(messages, seconds, cx))
+            }
             DevCommand::Select { id, value } => self.with_conversation(cx, |view, cx| {
                 let selector = view.selector_for(id, value);
                 view.choose(selector, cx);

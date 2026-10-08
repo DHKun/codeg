@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo, PromptInputBlock, SessionConfigKindInfo};
 use codeg_lib::acp::EventEnvelope;
@@ -209,6 +209,63 @@ struct Streaming {
     pushed: usize,
 }
 
+/// A scroll through the transcript at a steady pace, timing every frame,
+/// to see whether a long conversation keeps up with the display.
+struct Bench {
+    until: Instant,
+    last_frame: Option<Instant>,
+    /// Milliseconds between one frame and the next.
+    frames: Vec<f32>,
+    /// Pixels moved per second; the direction turns at either end.
+    speed: f32,
+}
+
+/// A made-up transcript of `count` items of every kind, the same every
+/// time: what [`ConversationView::bench`] scrolls through.
+pub fn sample_items(count: usize) -> Vec<Item> {
+    let code = "```rust\nfn total(values: &[u32]) -> u32 {\n    values.iter().sum() // 求和\n}\n```";
+    let table = "| 文件 | 行数 |\n|---|---|\n| main.rs | 120 |\n| lib.rs | 48 |";
+    (0..count)
+        .map(|n| match n % 8 {
+            0 => Item::User { text: format!("第 {n} 问：这个模块 handles retries 吗？\n顺便看一下日志。").into(), images: vec![] },
+            1 => Item::Thinking { text: format!("先看调用链，再看第 {n} 处的重试逻辑。\n可能和超时有关。").into() },
+            2 | 6 => Item::Assistant {
+                markdown: format!(
+                    "## 第 {n} 段\n\n这里是一段**中英混排**的说明，mentioning `retry_with_backoff` 和 🎉。\n\n- 第一点：超时是 30 秒\n- 第二点：最多重试 3 次\n\n{}",
+                    if n % 16 == 2 { code } else { table }
+                )
+                .into(),
+            },
+            3 => Item::Tool {
+                name: "Bash".into(),
+                input: Some(ToolInput::Command(format!("cargo test --lib case_{n}").into())),
+                output: Some((0..30).map(|line| format!("test case_{n}_{line} ... ok\n")).collect::<String>().into()),
+                failed: false,
+                done: true,
+            },
+            4 => Item::Tool {
+                name: "Edit".into(),
+                input: Some(ToolInput::Edit {
+                    path: format!("/w/src/module_{n}.rs").into(),
+                    removed: "fn retry() {\n    attempt();\n}".into(),
+                    added: "fn retry() {\n    for _ in 0..3 {\n        attempt();\n    }\n}".into(),
+                }),
+                output: None,
+                failed: n % 40 == 4,
+                done: true,
+            },
+            5 => Item::Tool {
+                name: "Read".into(),
+                input: Some(ToolInput::Read { path: format!("/w/src/module_{n}.rs").into() }),
+                output: Some("fn retry() {}\n".into()),
+                failed: false,
+                done: true,
+            },
+            _ => Item::Assistant { markdown: format!("第 {n} 段的结论：改好了，测试通过。").into() },
+        })
+        .collect()
+}
+
 /// How often an open session tells the core it is still wanted. The core
 /// closes a connection nobody has touched for a minute.
 const HEARTBEAT: Duration = Duration::from_secs(20);
@@ -243,6 +300,7 @@ pub struct ConversationView {
     failure: Option<SharedString>,
     /// The tool cards the user opened to see all of, by place in the list.
     opened: HashSet<usize>,
+    bench: Option<Bench>,
     _load: Task<()>,
     _pump: Option<Task<()>>,
     _heartbeat: Option<Task<()>>,
@@ -295,6 +353,7 @@ impl ConversationView {
             returned: None,
             failure: None,
             opened: HashSet::new(),
+            bench: None,
             _load: load,
             _pump: None,
             _heartbeat: None,
@@ -454,6 +513,60 @@ impl ConversationView {
         }
         cx.notify();
         true
+    }
+
+    /// Replace the transcript with `messages` made-up items and scroll
+    /// through them for `seconds`, then log how the frames came. For
+    /// measuring; nothing of a real conversation is involved.
+    pub fn bench(&mut self, messages: usize, seconds: f32, cx: &mut Context<Self>) {
+        self.history = sample_items(messages);
+        self.live = Live::default();
+        self.stream = None;
+        self.opened.clear();
+        self.load = Load::Ready;
+        self.list.reset(self.history.len());
+        self.bench = Some(Bench {
+            until: Instant::now() + Duration::from_secs_f32(seconds),
+            last_frame: None,
+            frames: Vec::new(),
+            speed: -6000.0,
+        });
+        cx.notify();
+    }
+
+    /// One frame of the scroll: time it, move on, ask for the next.
+    fn bench_frame(&mut self, window: &mut Window) {
+        let Some(bench) = self.bench.as_mut() else { return };
+        let now = Instant::now();
+        if let Some(last) = bench.last_frame.replace(now) {
+            let elapsed = now.duration_since(last).as_secs_f32();
+            bench.frames.push(elapsed * 1000.0);
+            // Up from the latest message, and back down on reaching the top.
+            let top = self.list.logical_scroll_top();
+            if top.item_ix == 0 && bench.speed < 0.0 {
+                bench.speed = -bench.speed;
+            }
+            self.list.scroll_by(px(bench.speed * elapsed));
+        }
+        if now < bench.until {
+            window.request_animation_frame();
+            return;
+        }
+        let mut frames = std::mem::take(&mut bench.frames);
+        self.bench = None;
+        frames.sort_by(f32::total_cmp);
+        let at = |share: f32| frames.get(((frames.len() as f32 * share) as usize).min(frames.len().saturating_sub(1))).copied().unwrap_or(0.0);
+        let total: f32 = frames.iter().sum();
+        tracing::info!(
+            "[native] bench items={} frames={} fps={:.0} p50_ms={:.1} p95_ms={:.1} p99_ms={:.1} max_ms={:.1}",
+            self.history.len(),
+            frames.len(),
+            frames.len() as f32 * 1000.0 / total.max(1.0),
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            frames.last().copied().unwrap_or(0.0),
+        );
     }
 
     /// Attach an image to the next prompt.
@@ -1532,6 +1645,7 @@ impl Render for ConversationView {
                 state.set_value(both, window, cx);
             });
         }
+        self.bench_frame(window);
         let empty = self.history.is_empty() && self.live.items.is_empty();
         let body = match &self.load {
             Load::Loading => self.notice(self.catalog.t("SystemSettings.loading"), cx),
