@@ -4,6 +4,13 @@ machine, run against a scratch data directory.
 
     python3 docs/native/tools/smoke.py            # everything
     python3 docs/native/tools/smoke.py startup idle
+    python3 docs/native/tools/smoke.py --offscreen files changes
+
+With `--offscreen` the windows open in a second KWin that draws into memory
+(see `Offscreen`): nothing appears on the displays, nothing takes the
+keyboard, and the displays may be asleep. What a window shows is the same;
+what is measured against the real displays (`startup`, `wayland`,
+`geometry`, `idle`, `long`) is not run this way.
 
 Checks:
   guard     a launch carrying the probe marker exits at once; a launch with
@@ -31,6 +38,9 @@ are never committed. Needs kdotool and spectacle.
             a full-screen program, idle cost, and the process gone on exit
   changes   the panel of what changed in a folder, against a scratch
             repository (a screenshot; the logic is in the unit tests)
+  files     the panel of a folder's files, against a scratch folder: the
+            tree opened, a source file in the editor, a picture, a file too
+            long for the editor
   long      a made-up conversation of 5000 items scrolled for six seconds,
             windowed and maximised: frames per second and how long the slow
             frames take, against the display's refresh rate
@@ -51,11 +61,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
+import struct
 import subprocess
 import sys
 import time
 import urllib.parse
+import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -68,6 +81,87 @@ FAKE_AGENT_SETUP = REPO / "native" / "target" / "release" / "examples" / "fake_a
 EVIDENCE = REPO / "docs" / "native" / "evidence"
 APP_ID = "codeg-native"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+#: The `codeg-native` processes that were running before this script started
+#: (the user's own, when the windows of this run are off-screen). They are
+#: not counted and never killed.
+FOREIGN: set[str] = set()
+
+BUS_CONF = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir={runtime}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+
+class Offscreen:
+    """A second KWin that draws into memory, for windows nobody has to see.
+
+    It is kept apart from the session the user is sitting in:
+
+    * a runtime directory of its own. Its sockets go there, and so does the
+      app's cache of the shell environment. Sharing the real one let a
+      second document portal take over the real one's mount.
+    * a session bus of its own that can start no services (the config names
+      no service directories): only KWin, the app and the screenshot tool
+      are on it. No portals, no wallet, no file-system daemons.
+    * config, cache and state directories of its own, so KWin reads and
+      writes nothing of the user's desktop settings.
+
+    Everything runs in one process session, which `stop` ends as a whole.
+    """
+
+    DIR = REPO / ".native-work" / "offscreen"
+    SOCKET = "wayland-offscreen"
+
+    def __init__(self, width: int = 1600, height: int = 1000, scale: float = 1.25):
+        shutil.rmtree(self.DIR, ignore_errors=True)
+        runtime = self.DIR / "runtime"
+        for name in ("runtime", "config", "cache", "state"):
+            (self.DIR / name).mkdir(parents=True)
+        runtime.chmod(0o700)
+        conf, bus_file = self.DIR / "bus.conf", self.DIR / "bus"
+        conf.write_text(BUS_CONF.format(runtime=runtime))
+        gone = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS")
+        env = {key: value for key, value in os.environ.items() if key not in gone}
+        env.update(XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(self.DIR / "config"),
+                   XDG_CACHE_HOME=str(self.DIR / "cache"), XDG_STATE_HOME=str(self.DIR / "state"),
+                   KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1")
+        self.log = open(self.DIR / "kwin.log", "wb")
+        kwin = (f"exec kwin_wayland --virtual --width {width} --height {height} --scale {scale} "
+                f"--socket {self.SOCKET} --no-lockscreen --no-global-shortcuts --no-kactivities")
+        self.proc = subprocess.Popen(
+            ["dbus-run-session", f"--config-file={conf}", "--", "sh", "-c",
+             f'printf %s "$DBUS_SESSION_BUS_ADDRESS" > "$0" && {kwin}', str(bus_file)],
+            env=env, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, start_new_session=True)
+        deadline = time.monotonic() + 15
+        while not ((runtime / self.SOCKET).exists() and bus_file.exists() and bus_file.read_text()):
+            if time.monotonic() > deadline or self.proc.poll() is not None:
+                self.stop()
+                raise RuntimeError(f"the off-screen compositor did not come up; see {self.DIR / 'kwin.log'}")
+            time.sleep(0.05)
+        time.sleep(0.5)
+        # What every process this script starts from here on is given.
+        os.environ.pop("DISPLAY", None)
+        os.environ.update(XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY=self.SOCKET,
+                          DBUS_SESSION_BUS_ADDRESS=bus_file.read_text())
+
+    def stop(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not sh(["pgrep", "-s", str(self.proc.pid)]).split():
+                break
+            subprocess.run(["pkill", "--signal", sig.name, "-s", str(self.proc.pid)], check=False)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and sh(["pgrep", "-s", str(self.proc.pid)]).split():
+                time.sleep(0.1)
+        self.log.close()
 
 
 def sh(cmd: list[str], timeout: float = 20) -> str:
@@ -188,8 +282,13 @@ class Run:
         return self.proc.returncode
 
 
+def running() -> list[str]:
+    """The `codeg-native` processes of this run."""
+    return [pid for pid in sh(["pgrep", "-x", APP_ID]).split() if pid not in FOREIGN]
+
+
 def instances() -> int:
-    return len(sh(["pgrep", "-x", APP_ID]).split())
+    return len(running())
 
 
 def displays_on() -> bool:
@@ -807,40 +906,133 @@ def check_changes() -> dict:
     return result
 
 
+def png(width: int, height: int) -> bytes:
+    """A picture to look at: a colour gradient with a grid over it."""
+    rows = b"".join(
+        b"\0" + bytes(channel for x in range(width) for channel in (
+            (40, 40, 48) if x % 32 == 0 or y % 32 == 0 else (255 * x // width, 255 * y // height, 160)))
+        for y in range(height))
+    chunk = lambda kind, data: (struct.pack(">I", len(data)) + kind + data
+                                + struct.pack(">I", zlib.crc32(kind + data)))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def check_files() -> dict:
+    """The files panel beside a conversation, against a scratch folder."""
+    data, folder = REPO / ".native-work" / "files-data", REPO / ".native-work" / "files-folder"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, folder):
+        shutil.rmtree(scratch, ignore_errors=True)
+    (folder / "src" / "内部").mkdir(parents=True)
+    (folder / ".git").mkdir()
+    (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (folder / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+    (folder / "README.md").write_text("# 演示\n\n一个用来看文件面板的目录。\n\n- 目录在前，文件在后\n- `.git` 不列出\n")
+    source = (
+        "//! 入口：读一个名字，打个招呼。\n\nuse std::env;\n\n/// 招呼的对象，没给就是全世界。\n"
+        'fn name() -> String {\n    env::args().nth(1).unwrap_or_else(|| "世界".to_string())\n}\n\n'
+        'fn main() {\n    let name = name();\n    for round in 0..3 {\n        println!("第 {round} 次：你好，{name}！");\n    }\n}\n'
+        + "".join(f"\n/// 第 {index} 个凑数的函数。\nfn filler_{index}() -> usize {{\n    {index} * 2\n}}\n" for index in range(40)))
+    (folder / "src" / "main.rs").write_text(source)
+    (folder / "src" / "内部" / "笔记.md").write_text("## 笔记\n\n中文路径下的文件。\n")
+    (folder / "图.png").write_bytes(png(480, 320))
+    (folder / "blob.bin").write_bytes(bytes(range(256)) * 4)
+    (folder / "big.log").write_text("".join(f"{index:06d} 一行日志 a line of log\n" for index in range(40_000)))
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(folder)], capture_output=True, text=True, timeout=60, check=False)
+
+    run = Run("files", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    run.link("codeg://dev/new?folder=1&agent=custom:codeg-missing-agent")
+    time.sleep(0.6)
+    result: dict = {}
+
+    def pick(path: str, expect: str) -> bool:
+        before = run.count(expect)
+        run.link("codeg://dev/file?path=" + urllib.parse.quote(path, safe=""))
+        return run.wait_for_count(expect, before + 1, timeout=8)
+
+    run.link("codeg://dev/files")
+    result["tree"] = run.wait_for("[native] files rows=6", timeout=8)
+    result["opened"] = pick("src", "[native] files rows=8") and pick("src/内部", "[native] files rows=9")
+    time.sleep(0.4)
+    run.screenshot("5-files-tree.png", shots)
+    result["code"] = pick("src/main.rs", f"[native] file shown kind=code language=rust lines={len(source.splitlines())}")
+    time.sleep(0.8)
+    run.screenshot("5-files-code.png", shots)
+    result["editor_idle_cpu_percent"] = run.cpu_percent(4)
+    result["picture"] = pick("图.png", "[native] file shown kind=image")
+    time.sleep(0.8)
+    run.screenshot("5-files-picture.png", shots)
+    result["too_long_for_the_editor"] = pick("big.log", "[native] file shown kind=plain lines=40000")
+    time.sleep(0.8)
+    run.screenshot("5-files-plain.png", shots)
+    result["not_text"] = pick("blob.bin", "[native] file shown kind=binary")
+    time.sleep(0.5)
+    run.screenshot("5-files-refused.png", shots)
+    result["children"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
+    result["memory_mb"] = run.memory_mb()
+    run.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
+#: Checks that measure the real displays, so mean nothing off-screen.
+ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "claude": check_claude}
+          "files": check_files, "claude": check_claude}
 
 
 def main() -> int:
+    offscreen = "--offscreen" in sys.argv[1:]
+    named = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
     if not BINARY.exists():
         print(f"{BINARY} is missing; run `cargo build --release` in native/ first")
         return 2
-    if instances():
-        print("a codeg-native is already running; close it first")
+    if unknown := [name for name in named if name not in CHECKS]:
+        print(f"no such check: {', '.join(unknown)}")
         return 2
-    if not displays_on():
+    if offscreen:
+        if wrong := [name for name in named if name in ON_DISPLAY]:
+            print(f"{', '.join(wrong)}: measured against the real displays, not run off-screen")
+            return 2
+        # Whatever the user has open stays open, uncounted and untouched.
+        FOREIGN.update(sh(["pgrep", "-x", APP_ID]).split())
+    elif instances():
+        print("a codeg-native is already running; close it first, or run with --offscreen")
+        return 2
+    elif not displays_on():
         print("the displays are asleep, so nothing would be drawn; wake them "
-              "(`kscreen-doctor --dpms on`) and run this again")
+              "(`kscreen-doctor --dpms on`) and run this again, or run with --offscreen")
         return 2
-    wanted = sys.argv[1:] or [name for name in CHECKS if name not in OPT_IN]
-    summary = {"data": ensure_data()}
-    print(json.dumps(summary["data"], ensure_ascii=False))
-    for name in wanted:
-        print(f"== {name}", flush=True)
-        try:
-            summary[name] = CHECKS[name]()
-        except Exception as error:  # one broken check is itself a finding
-            summary[name] = {"error": repr(error)}
-        print(json.dumps(summary[name], indent=2, ensure_ascii=False), flush=True)
-    (RAW / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
-    if instances():
-        print("leftover codeg-native processes; killing")
-        sh(["pkill", "-x", APP_ID])
+    wanted = named or [name for name in CHECKS if name not in OPT_IN and not (offscreen and name in ON_DISPLAY)]
+    screen = Offscreen() if offscreen else None
+    if offscreen:
+        # Kept apart from what was taken on the real displays.
+        global EVIDENCE
+        EVIDENCE = EVIDENCE / "offscreen"
+    try:
+        summary = {"data": ensure_data()}
+        print(json.dumps(summary["data"], ensure_ascii=False))
+        for name in wanted:
+            print(f"== {name}", flush=True)
+            try:
+                summary[name] = CHECKS[name]()
+            except Exception as error:  # one broken check is itself a finding
+                summary[name] = {"error": repr(error)}
+            print(json.dumps(summary[name], indent=2, ensure_ascii=False), flush=True)
+        (RAW / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+        if leftover := running():
+            print("leftover codeg-native processes; killing")
+            sh(["kill", *leftover])
+    finally:
+        if screen:
+            screen.stop()
     return 0
 
 
