@@ -31,6 +31,7 @@
 | `uninstall_agent` | `commands::acp::acp_uninstall_agent_core` | 设置页的卸载 |
 | `list_agents` | `commands::acp::acp_list_agents_core` | 设置页的 agent 列表（装没装、版本、是否启用、顺序） |
 | `set_agent_enabled` | **不是照抄**。旧版开关一个 agent 走的是 `acp_update_agent_preferences_core`，它要拿到这个 agent 的全部偏好（环境变量、各种配置），并顺带用它们重写 agent 自己的配置文件。原生端还没有这些的编辑界面，手里没有可靠的全量，所以只改数据库里那一列：用同一个服务（`agent_setting_service::update`），其余两列原样写回，然后发同一个事件（`emit_acp_agents_updated`，`pub(crate)`） | 设置页的启用开关 |
+| `git_fetch`、`git_pull`、`git_push` | `commands::folders` 的 `git_fetch_core`、`git_pull_core`、`git_push_core`（都是 `pub(crate)`）。不带用户名密码：凭据走核心给 git 配的凭据助手（应用里存的账号）或 git 自己的办法。`git_pull` 把核心的结果结构拆成「改了几个文件、哪些文件冲突」，`git_push` 拆成「推了几个提交、是否这次建立了跟踪」，因为那几个结构体的字段类型在包外用不上 | 「变更」面板里的抓取、更新代码、推送 |
 | `load_terminal_settings`、`set_terminal_settings` | `commands::system_settings::load_system_terminal_settings`、`set_system_terminal_settings_core`（存下来、交给替 agent 执行命令行的运行时、广播） | 设置页的「默认终端」；新开终端时用哪个 shell |
 | `effective_terminal_shell`、`terminal_shell_exists` | `commands::system_settings::resolve_effective_shell`、`probe_terminal_shell_path_core` | 设置页上「当前使用」那一行，以及输入的路径不存在时的提醒 |
 | `AGENT_INSTALL_EVENT`、`AGENTS_UPDATED_EVENT` | `commands::acp` 里两个私有常量的值（`app://agent-install`、`app://acp-agents-updated`） | 订阅安装进度和「agent 有变化」 |
