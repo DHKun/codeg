@@ -165,6 +165,40 @@ pub async fn build_session_runtime_env(
     crate::commands::acp::build_session_runtime_env(db, agent_type, session_id, data_dir).await
 }
 
+/// `commands::system_settings::load_system_terminal_settings`: the shell new
+/// terminals start (`None` for the system's own) and the command-colour
+/// switch stored beside it.
+pub async fn load_terminal_settings(
+    conn: &DatabaseConnection,
+) -> Result<crate::models::system::SystemTerminalSettings, crate::app_error::AppCommandError> {
+    system_settings::load_system_terminal_settings(conn).await
+}
+
+/// `commands::system_settings::set_system_terminal_settings_core`: store the
+/// terminal settings, hand the shell to the runtime that runs command lines
+/// for agents, and announce the change.
+pub async fn set_terminal_settings(
+    conn: &DatabaseConnection,
+    manager: &crate::acp::manager::ConnectionManager,
+    emitter: &EventEmitter,
+    settings: crate::models::system::SystemTerminalSettings,
+) -> Result<crate::models::system::SystemTerminalSettings, crate::app_error::AppCommandError> {
+    let config = manager.terminal_shell_config();
+    system_settings::set_system_terminal_settings_core(conn, &config, emitter, settings).await
+}
+
+/// `commands::system_settings::resolve_effective_shell`: what a terminal
+/// opened with this stored choice would start.
+pub fn effective_terminal_shell(default_shell: Option<&str>) -> String {
+    system_settings::resolve_effective_shell(default_shell)
+}
+
+/// `commands::system_settings::probe_terminal_shell_path_core`: whether a
+/// path, or a name looked up on the search path, is a program on this host.
+pub fn terminal_shell_exists(path: &str) -> bool {
+    system_settings::probe_terminal_shell_path_core(path)
+}
+
 /// The channel install and uninstall progress is reported on, as
 /// `{task_id, kind: started | log | completed | failed, payload}`.
 pub const AGENT_INSTALL_EVENT: &str = "app://agent-install";
