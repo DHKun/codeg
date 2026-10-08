@@ -1,13 +1,17 @@
 //! What has changed in a folder's working tree since its last commit: the
 //! list of files as git reports them, and the change to the one picked.
 //!
-//! This is for looking at what an agent did. Nothing here changes the
-//! repository: staging, rolling back and committing come later.
+//! This is for looking at what an agent did, and then keeping it or not:
+//! the files ticked can be committed with a message, and a file can be put
+//! back to what the last commit has, after its row has asked.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -95,6 +99,9 @@ pub struct ChangesView {
     core: Arc<Core>,
     catalog: Rc<Catalog>,
     root: Option<String>,
+    /// The folder's id in Codeg, passed along with a commit so that whoever
+    /// follows the folder hears of it.
+    folder_id: Option<i32>,
     state: State,
     changes: Vec<Change>,
     selected: Option<usize>,
@@ -102,21 +109,39 @@ pub struct ChangesView {
     /// Counts the loads asked for, so that an answer that comes back after
     /// a later one was asked for is dropped.
     asked: u64,
+    /// Files left out of the next commit. Everything else that changed goes in.
+    left_out: HashSet<String>,
+    message: Entity<TextareaState>,
+    committing: bool,
+    /// How the last commit or rollback went, to say so under the list.
+    outcome: Option<(bool, SharedString)>,
+    /// The file whose row asks whether its changes are really to be thrown away.
+    rolling_back: Option<String>,
+    /// The message box is emptied at the next frame: that takes the window.
+    clear_message: bool,
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
 }
 
 impl ChangesView {
-    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>) -> Self {
+    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
         Self {
             core,
             catalog,
             root: None,
+            folder_id: None,
             state: State::Empty,
             changes: Vec::new(),
             selected: None,
             diff: Vec::new(),
             asked: 0,
+            left_out: HashSet::new(),
+            message,
+            committing: false,
+            outcome: None,
+            rolling_back: None,
+            clear_message: false,
             files_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
         }
@@ -128,9 +153,13 @@ impl ChangesView {
     }
 
     /// Look at another folder (or none).
-    pub fn set_root(&mut self, root: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_root(&mut self, root: Option<String>, folder_id: Option<i32>, cx: &mut Context<Self>) {
+        self.folder_id = folder_id;
         if self.root != root {
             self.root = root;
+            self.left_out.clear();
+            self.outcome = None;
+            self.rolling_back = None;
             self.selected = None;
             self.diff.clear();
             self.changes.clear();
@@ -254,6 +283,98 @@ impl ChangesView {
         cx.notify();
     }
 
+    /// How the last commit or rollback went, if it has anything to say.
+    pub fn outcome(&self) -> Option<String> {
+        self.outcome.as_ref().map(|(_, text)| text.to_string())
+    }
+
+    /// The files that would go into a commit now.
+    pub fn files_to_commit(&self) -> Vec<String> {
+        self.changes.iter().map(|change| change.file.clone()).filter(|file| !self.left_out.contains(file)).collect()
+    }
+
+    /// Take the file at `index` out of the next commit, or put it back in.
+    pub fn toggle_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(change) = self.changes.get(index) {
+            if !self.left_out.remove(&change.file) {
+                self.left_out.insert(change.file.clone());
+            }
+            cx.notify();
+        }
+    }
+
+    /// Commit the files that are ticked, with what is in the message box.
+    fn commit(&mut self, cx: &mut Context<Self>) {
+        let message = self.message.read(cx).value().trim().to_string();
+        let files = self.files_to_commit();
+        let Some(root) = self.root.clone() else { return };
+        if message.is_empty() || files.is_empty() || self.committing {
+            return;
+        }
+        self.committing = true;
+        self.outcome = None;
+        let (core, folder_id) = (self.core.clone(), self.folder_id);
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let core = core.clone();
+                async move { core.git_commit(root, folder_id, message, files).await }
+            });
+            let result = match done.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.committing = false;
+                match result {
+                    Ok(count) => {
+                        tracing::info!("[native] committed {count} file(s)");
+                        this.outcome = Some((true, format!("✓ {count}").into()));
+                        this.clear_message = true;
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        tracing::warn!("[native] the commit failed");
+                        this.outcome = Some((false, error.into()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Have a file's row ask whether its changes are really to be thrown away.
+    pub fn ask_rollback(&mut self, file: String, cx: &mut Context<Self>) {
+        self.rolling_back = Some(file);
+        cx.notify();
+    }
+
+    /// Put a file back to what the last commit has.
+    fn rollback(&mut self, file: String, cx: &mut Context<Self>) {
+        self.rolling_back = None;
+        let Some(root) = self.root.clone() else { return };
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let core = core.clone();
+                async move { core.git_rollback(root, file).await }
+            });
+            let result = match done.await {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.outcome = Some((false, error.into()));
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn render_files(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
         range
@@ -268,26 +389,86 @@ impl ChangesView {
                     Some((folder, name)) => (Some(folder.to_string()), name.to_string()),
                     None => (None, change.file.clone()),
                 };
+                let ticked = !self.left_out.contains(&change.file);
+                let file = change.file.clone();
+                let row = h_flex()
+                    .h(px(26.))
+                    .w_full()
+                    .pl_1()
+                    .pr_3()
+                    .gap_1()
+                    .items_center()
+                    .text_sm()
+                    .when(self.selected == Some(index), |row| row.bg(theme.accent))
+                    .hover(|style| style.bg(theme.accent))
+                    .child(
+                        div().id(SharedString::from(format!("change-tick-{index}"))).test_support().flex_none().child(
+                            Button::new(("change-tick", index))
+                                .ghost()
+                                .xsmall()
+                                .label(if ticked { "☑" } else { "☐" })
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_file(index, cx))),
+                        ),
+                    );
+                // Asked whether to throw the file's changes away.
+                if self.rolling_back.as_deref() == Some(change.file.as_str()) {
+                    let confirmed = file.clone();
+                    return Some(
+                        row.child(div().flex_1().min_w_0().truncate().child(name))
+                            .child(
+                                div().id(SharedString::from(format!("rollback-confirm-{index}"))).test_support().flex_none().child(
+                                    Button::new(("rollback-confirm", index))
+                                        .danger()
+                                        .xsmall()
+                                        .label(self.catalog.t("Folder.gitChangesTab.actions.rollback"))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.rollback(confirmed.clone(), cx))),
+                                ),
+                            )
+                            .child(
+                                Button::new(("rollback-cancel", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(self.catalog.t("Folder.sidebar.folderHeaderMenu.setAliasCancel"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rolling_back = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                let tracked = !change.untracked();
+                let rollback = self.catalog.t("Folder.gitChangesTab.actions.rollback");
+                let view = cx.entity().downgrade();
+                let row = row.child(
+                        h_flex()
+                            .id(("change", index))
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap_2()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
+                            .child(div().flex_none().w_5().font_family(theme.mono_font_family.clone()).text_xs().text_color(colour).child(change.status.clone()))
+                            .child(div().flex_none().child(name))
+                            .children(folder.map(|folder| {
+                                div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(folder)
+                            })),
+                    );
+                // Only a file git knows can be put back to what it was.
+                if !tracked {
+                    return Some(row.into_any_element());
+                }
                 Some(
-                    h_flex()
-                        .id(("change", index))
-                        .test_support()
-                        .h(px(26.))
-                        .w_full()
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(self.selected == Some(index), |row| row.bg(theme.accent))
-                        .hover(|style| style.bg(theme.accent))
-                        .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
-                        .child(div().flex_none().w_5().font_family(theme.mono_font_family.clone()).text_xs().text_color(colour).child(change.status.clone()))
-                        .child(div().flex_none().child(name))
-                        .children(folder.map(|folder| {
-                            div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(folder)
+                    row.context_menu(move |menu, _, _| {
+                        let (view, file) = (view.clone(), file.clone());
+                        menu.item(PopupMenuItem::new(rollback.clone()).on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.ask_rollback(file.clone(), cx));
                         }))
-                        .into_any_element(),
+                    })
+                    .into_any_element(),
                 )
             })
             .collect()
@@ -326,7 +507,10 @@ impl ChangesView {
 }
 
 impl Render for ChangesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.clear_message) {
+            self.message.update(cx, |state, cx| state.set_value("", window, cx));
+        }
         let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
         let header = h_flex()
             .flex_none()
@@ -377,6 +561,40 @@ impl Render for ChangesView {
                             .min_h_0()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_xs(),
+                    )
+                    // What to call the commit, and the button that makes it.
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .gap_2()
+                            .p_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(div().id("commit-message").test_support().child(Textarea::new(&self.message)))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .children(self.outcome.clone().map(|(fine, text)| {
+                                        let colour = if fine { cx.theme().success } else { cx.theme().danger };
+                                        div().flex_1().min_w_0().truncate().text_xs().text_color(colour).child(text)
+                                    }))
+                                    .when(self.outcome.is_none(), |row| row.child(div().flex_1()))
+                                    .child(
+                                        div().id("commit-button").test_support().flex_none().child(
+                                            Button::new("commit")
+                                                .primary()
+                                                .small()
+                                                .loading(self.committing)
+                                                .label(format!(
+                                                    "{} · {}",
+                                                    t("Folder.gitChangesTab.actions.commitCode"),
+                                                    self.files_to_commit().len()
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
+                                        ),
+                                    ),
+                            ),
                     )
                     .into_any_element()
             }

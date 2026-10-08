@@ -726,7 +726,22 @@ impl Shell {
     /// Show or hide the panel of what changed in the front conversation's folder.
     pub fn toggle_changes(&mut self, cx: &mut Context<Self>) {
         self.changes_shown = !self.changes_shown;
-        if self.changes_shown {
+        if self.changes_shown && self.changes.is_none() {
+            // Making the panel takes the window (it has a box to type in).
+            let (window, core, catalog) = (self.window, self.core.clone(), self.catalog.clone());
+            cx.spawn(async move |this, cx| {
+                let Some(core) = core else { return };
+                let _ = window.update(cx, |_, window, cx| {
+                    let panel = cx.new(|cx| ChangesView::new(core, catalog, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.changes = Some(panel);
+                        this.sync_changes(true, cx);
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        } else {
             self.sync_changes(true, cx);
         }
         cx.notify();
@@ -735,16 +750,12 @@ impl Shell {
     /// Point the panel at the folder in front, and have it ask git again
     /// when `refresh` says something may have changed there.
     fn sync_changes(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        if !self.changes_shown {
-            return;
-        }
-        let Some(core) = self.core.clone() else { return };
-        let catalog = self.catalog.clone();
-        let panel = self.changes.get_or_insert_with(|| cx.new(|_| ChangesView::new(core, catalog))).clone();
+        let Some(panel) = self.changes.clone().filter(|_| self.changes_shown) else { return };
         let directory = self.front_directory();
+        let folder = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
         panel.update(cx, |panel, cx| {
             let same = panel.root() == directory.as_deref();
-            panel.set_root(directory, cx);
+            panel.set_root(directory, folder, cx);
             if same && refresh {
                 panel.refresh(cx);
             }
@@ -2121,6 +2132,10 @@ mod tests {
             assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
         };
         git(&["init", "-q"]);
+        // The panel's commit is git's own: it needs to know who commits.
+        for (key, value) in [("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
+            git(&["config", key, value]);
+        }
         std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "first"]);
@@ -2142,11 +2157,13 @@ mod tests {
         until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
 
         shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        until(cx, &shell, "the panel", |shell| shell.changes.is_some());
         let panel = shell.update(cx, |shell, _| shell.changes.clone()).expect("the panel");
         let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&crate::changes::ChangesView) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !panel.update(cx, |panel, _| done(panel)) {
-                assert!(Instant::now() < deadline, "waiting for {what}");
+                let said = panel.update(cx, |panel, _| panel.outcome());
+                assert!(Instant::now() < deadline, "waiting for {what}; the panel says {said:?}");
                 cx.executor().advance_clock(Duration::from_millis(20));
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(5));
@@ -2174,14 +2191,42 @@ mod tests {
         .unwrap();
         settle(cx, "the new file", &|panel| panel.diff_rows().iter().any(|row| row.text.as_ref() == "+第一行"));
 
+        // Committed from the panel: the changed file, not the new one, which is unticked first.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("change-tick-1", cx);
+            window.render_frame(cx);
+            window.click("commit-message", cx);
+            window.input("改成中文问候", cx);
+            window.click("commit-button", cx);
+        })
+        .unwrap();
+        settle(cx, "the commit", &|panel| panel.changes().len() == 1);
+        assert_eq!(panel.update(cx, |panel, _| panel.changes()[0].file.clone()), "新文件.txt");
+        let log = std::process::Command::new("git").args(["log", "--format=%s", "--name-only", "-1"]).current_dir(&repo).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).split_whitespace().collect::<Vec<_>>(), ["改成中文问候", "main.rs"]);
+
+        // Changed again, and put back: the row asks first, then the file is what the commit has.
+        std::fs::write(repo.join("main.rs"), "乱改一通\n").unwrap();
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        settle(cx, "the new change", &|panel| panel.changes().len() == 2);
+        panel.update(cx, |panel, cx| panel.ask_rollback("main.rs".into(), cx));
+        assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "乱改一通\n", "asking changes nothing");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("rollback-confirm-0", cx);
+        })
+        .unwrap();
+        settle(cx, "the rollback", &|panel| panel.changes().len() == 1);
+        assert!(std::fs::read_to_string(repo.join("main.rs")).unwrap().contains("你好"));
+
         // The other conversation's folder is no repository: the panel follows and says so.
         shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
         settle(cx, "the other folder", &|panel| panel.root() == plain.to_str() && !panel.is_loading());
         assert!(!panel.update(cx, |panel, _| panel.is_repository()));
         assert!(panel.update(cx, |panel, _| panel.changes().is_empty()));
 
-        // Back to the repository after the change was undone: nothing but the new file.
-        std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        // Back to the repository: nothing but the new file.
         shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
         settle(cx, "the repository again", &|panel| panel.root() == repo.to_str() && panel.changes().len() == 1);
         assert!(panel.update(cx, |panel, _| panel.is_repository()));

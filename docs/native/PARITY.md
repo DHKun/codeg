@@ -194,8 +194,8 @@
 | 5.3 | 代码查看与编辑、保存、外部修改冲突 | `files/file-document-view`、`file-workspace-panel`、`external-conflict-dialog` | `read_file_for_edit`、`read_file_preview`、`save_file_content`、`save_file_copy` | — | 代码编辑器 | 未开始 |
 | 5.4 | 图片、Markdown、HTML、office 文档预览 | `files/image-preview`、`markdown-document-preview`、`html-preview`、`office-preview` | `read_file_base64`、`officecli_render_html`、`start_office_watch` | — | 图片；HTML 和 office 要走浏览器辅助进程 | 未开始 |
 | 5.5 | diff 查看：并排、统一、图片 | `diff/` | `git_diff`、`git_diff_with_branch`、`git_show_diff`、`git_show_file` | — | diff 视图 | 进行中。统一格式的 diff，红绿着色，虚拟列表；没有并排、图片对比、语法高亮、与分支对比 |
-| 5.6 | Git 改动列表、暂存、回滚文件 | `layout/aux-panel-git-changes-tab` | `git_status`、`git_add_files`、`git_rollback_file`、`git_is_tracked` | — | — | 进行中。改动文件列表和状态，自动跟随最前面的会话、回合结束自动刷新；暂存、回滚没做 |
-| 5.7 | 提交 | `layout/commit-dialog`、`app/commit` | `git_commit`、`git_current_user` | `folder://git-commit-succeeded` | — | 未开始 |
+| 5.6 | Git 改动列表、暂存、回滚文件 | `layout/aux-panel-git-changes-tab` | `git_status`、`git_add_files`、`git_rollback_file`、`git_is_tracked` | — | — | 进行中。改动文件列表和状态，自动跟随最前面的会话、回合结束自动刷新；勾选要提交的文件；回滚单个文件（先确认）。单独的暂存、删除未跟踪文件、按目录批量操作没做 |
+| 5.7 | 提交 | `layout/commit-dialog`、`app/commit` | `git_commit`、`git_current_user` | `folder://git-commit-succeeded` | — | 进行中。在「变更」面板里写说明、提交勾选的文件；没有单独的提交窗口、提交作者显示、修改上次提交 |
 | 5.8 | 推送、拉取、抓取 | `layout/push-workspace`、`app/push` | `git_push`、`git_push_info`、`git_pull`、`git_fetch` | `folder://git-push-succeeded`、`push://retarget-branch` | — | 未开始 |
 | 5.9 | 分支：切换、新建、删除、工作树 | `layout/branch-dropdown`、`branch-selector-list`、`shared/branch-picker` | `git_list_branches`、`git_checkout`、`git_new_branch`、`git_delete_branch`、`git_worktree_add`、`git_remove_worktree` | `folder://git-branch-changed` | — | 未开始 |
 | 5.10 | 合并、变基、冲突解决（三栏） | `merge/`、`app/merge`、`layout/conflict-dialog` | `git_merge`、`git_rebase`、`git_list_conflicts`、`git_conflict_file_versions`、`git_resolve_conflict`、`git_abort_operation`、`git_continue_operation` | `folder://merge-*` | 三栏合并编辑器 | 未开始 |

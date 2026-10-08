@@ -30,6 +30,7 @@
 | `install_npx_agent` | `commands::acp::acp_prepare_npx_agent_core`，固定按注册表钉的版本、不强制重装 | 对话里「未安装」提示上的安装按钮 |
 | `rename_conversation` | 三步，照抄网页端处理函数 `update_conversation_title`：`update_conversation_title_core`、`emit_conversation_upsert`（`pub(crate)`）、`sync_conversation_title_to_channels_core` | 侧栏里重命名会话 |
 | `pin_conversation` | 两步，照抄网页端处理函数 `update_conversation_pinned`：`update_conversation_pinned_core`、`emit_conversation_upsert` | 侧栏里置顶和取消置顶 |
+| `git_commit` | `commands::folders::git_commit_core`（`pub(crate)`） | 「变更」面板里的提交 |
 | `spawn_terminal` | 照抄网页端处理函数 `terminal_spawn`：`prepare_credential_env`（`pub(crate)`）加 `TerminalManager::spawn_with_id`。`terminal` 整个模块是私有的，它的启动参数结构在包外写不出来，所以只能在这里组装。多了一个参数：调用方可以再加环境变量 | 终端面板里开一个 shell |
 
 后两个包装和前面的不同：它们不是把一个函数原样转出来，而是把网页端处理函数里的几步照搬了一遍（那两个处理函数带着 HTTP 框架的参数，原生端调不了）。上游如果往那两个处理函数里加了步骤，这里不会编译失败，要靠对照发现。删除会话没有这个问题，核心有现成的 `delete_conversation_with_cleanup_core`。

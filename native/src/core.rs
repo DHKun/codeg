@@ -645,6 +645,21 @@ impl Core {
         codeg_lib::commands::folders::git_diff(root, Some(file)).await.map_err(|error| error.to_string())
     }
 
+    /// Commit `files` of the repository at `root` with `message`. Returns
+    /// how many files went into the commit.
+    pub async fn git_commit(&self, root: String, folder_id: Option<i32>, message: String, files: Vec<String>) -> Result<usize, String> {
+        let state = &self.state;
+        native_api::git_commit(&state.emitter, &state.db.conn, folder_id, &root, &message, &files)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Put one file back to what the last commit has. What was changed in
+    /// it is lost.
+    pub async fn git_rollback(&self, root: String, file: String) -> Result<(), String> {
+        codeg_lib::commands::folders::git_rollback_file(root, file).await.map_err(|error| error.to_string())
+    }
+
     /// Add the directory at `path` to the folders conversations are started
     /// in, or bring it back if it was there. Returns the folder's id.
     pub async fn open_folder(&self, path: String) -> Result<i32, String> {
