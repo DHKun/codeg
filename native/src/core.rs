@@ -312,13 +312,58 @@ impl Core {
         codeg_lib::commands::feedback::apply_persisted_feedback_config(conn, &feedback_config).await;
         codeg_lib::commands::question::apply_persisted_question_config(conn, &question_config).await;
         codeg_lib::commands::session_info::apply_persisted_session_info_config(conn, &session_info_config).await;
-        codeg_lib::commands::chat_authoring::apply_persisted_chat_authoring_config(conn, &chat_authoring_config).await;
+        // Not the switch that lets an agent create automations and board
+        // tasks from a conversation: nothing here runs or shows either yet,
+        // so those tools stay off whatever is stored (off is their default).
+        let _ = &chat_authoring_config;
         codeg_lib::commands::browser_tools::apply_persisted_browser_tools_config(conn, &state.browser_tools_config).await;
         codeg_lib::commands::computer_tools::apply_persisted_computer_tools_config(conn, &state.computer_tools_config).await;
         let terminal_shell_config = state.connection_manager.terminal_shell_config();
         codeg_lib::commands::system_settings::apply_persisted_terminal_settings(conn, &terminal_shell_config).await;
         // A stored value that cannot be read leaves the system's shell, as it does in the core.
         let default_shell = native_api::load_terminal_settings(conn).await.ok().and_then(|settings| settings.default_shell);
+
+        // What the companion program talks to. Each agent is handed
+        // `codeg-mcp` as an MCP server of its own; its tools (asking the
+        // user, handing work to another agent, looking for feedback) come
+        // back to the core through this listener. Without the companion on
+        // disk the core hands it to no agent, so there is nobody to listen
+        // for. (In a process that boots several cores, as some tests do,
+        // that also keeps them off the one socket path a process has.)
+        if codeg_lib::acp::connection::locate_codeg_mcp_binary().is_some() {
+            use codeg_lib::acp::manager::{
+                ConnectionManagerFeedbackLookup, ConnectionManagerParentLookup, ConnectionManagerQuestionLookup,
+            };
+            let manager = || Arc::new(state.connection_manager.clone_ref());
+            let database = || Arc::new(codeg_lib::db::AppDatabase { conn: state.db.conn.clone() });
+            let listener = codeg_lib::acp::delegation::listener::DelegationListener::new(
+                state.delegation_broker.clone(),
+                state.delegation_tokens.clone(),
+                Arc::new(ConnectionManagerParentLookup { manager: manager() }),
+                Arc::new(ConnectionManagerFeedbackLookup { manager: manager() }),
+                Arc::new(ConnectionManagerQuestionLookup { manager: manager() }),
+                Arc::new(codeg_lib::commands::session_info::DbSessionInfoLookup::new(database())),
+                Arc::new(codeg_lib::work_task::EngineWorkTaskTools),
+                Arc::new(codeg_lib::commands::chat_authoring::DbChatAuthoring::new(
+                    database(),
+                    state.emitter.clone(),
+                    state.chat_authoring_config.clone(),
+                )),
+                // No browser tabs and no shared desktop in this shell yet.
+                Arc::new(codeg_lib::acp::browser_tools::NoBrowserTabs),
+                Arc::new(codeg_lib::acp::computer_tools::NoComputerDesktop),
+            );
+            let service = codeg_lib::acp::delegation::service::DelegationService::new(listener, state.delegation_socket_path.clone());
+            codeg_lib::acp::delegation::service::install(service.clone());
+            tokio::spawn(async move {
+                match service.start().await {
+                    Ok(()) => tracing::info!("[native] companion listener up"),
+                    Err(error) => tracing::error!("[native] companion listener failed to start: {error}"),
+                }
+            });
+        } else {
+            tracing::warn!("[native] no codeg-mcp beside the program: agents get no companion tools");
+        }
 
         // What sessions need running behind them.
         //  - The lifecycle subscriber writes what happens on any connection
@@ -841,6 +886,17 @@ impl Core {
         let shells: Vec<i32> = self.terminal_shells.lock().map(|mut shells| shells.drain().map(|(_, pid)| pid).collect()).unwrap_or_default();
         let _ = tokio::task::spawn_blocking(move || shells.into_iter().for_each(end_terminal_session)).await;
         (sessions, terminals)
+    }
+
+    /// Answer the questions an agent asked through the companion, or
+    /// decline them: the tool call it is held in returns.
+    pub async fn answer_question(
+        &self,
+        connection_id: &str,
+        question_id: &str,
+        answer: codeg_lib::acp::question::QuestionAnswer,
+    ) -> Result<(), String> {
+        self.state.connection_manager.answer_question(connection_id, question_id, answer).await.map_err(|error| error.to_string())
     }
 
     /// Tell the idle sweep this connection is still wanted.

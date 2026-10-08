@@ -5,6 +5,7 @@
 //! process of their own, with their own data directory.
 
 pub mod agents;
+pub mod asking;
 pub mod changes;
 pub mod conversation;
 pub mod core;

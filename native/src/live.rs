@@ -12,6 +12,7 @@ use codeg_lib::acp::types::{
 use codeg_lib::acp::{
     AcpEvent, LiveContentBlock, LiveSessionSnapshot, ToolCallOutput, ToolCallState, ToolCallStatus, UserMessageBlock,
 };
+use codeg_lib::acp::question::QuestionSpec;
 use gpui_kit::SharedString;
 
 use crate::conversation::Item;
@@ -25,12 +26,21 @@ pub struct Permission {
     pub options: Vec<PermissionOptionInfo>,
 }
 
+/// Questions an agent put to the user through the companion's tool. The
+/// tool call is held until they are answered or declined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub id: String,
+    pub questions: Vec<QuestionSpec>,
+}
+
 #[derive(Default)]
 pub struct Live {
     pub status: Option<ConnectionStatus>,
     /// The turns of this session that are not in the stored history yet.
     pub items: Vec<Item>,
     pub permission: Option<Permission>,
+    pub question: Option<Question>,
     /// A prompt is in flight: between sending it and the turn completing.
     pub turn_active: bool,
     pub error: Option<String>,
@@ -98,6 +108,10 @@ impl Live {
             title: permission_title(&pending.tool_call),
             options: pending.options.clone(),
         });
+        live.question = snapshot
+            .pending_question
+            .as_ref()
+            .map(|pending| Question { id: pending.question_id.clone(), questions: pending.questions.clone() });
         live
     }
 
@@ -128,6 +142,7 @@ impl Live {
         let fresh = Live::from_snapshot(snapshot);
         self.status = fresh.status;
         self.permission = fresh.permission;
+        self.question = fresh.question;
         self.turn_active = fresh.turn_active;
         self.conversation_id = fresh.conversation_id.or(self.conversation_id);
         self.session_id = fresh.session_id.or(self.session_id.take());
@@ -217,12 +232,22 @@ impl Live {
                     self.permission = None;
                 }
             }
+            AcpEvent::QuestionRequest { question_id, questions } => {
+                self.question = Some(Question { id: question_id.clone(), questions: questions.clone() });
+            }
+            // Answered here or elsewhere, or the tool call was given up.
+            AcpEvent::QuestionResolved { question_id } => {
+                if self.question.as_ref().is_some_and(|pending| &pending.id == question_id) {
+                    self.question = None;
+                }
+            }
             AcpEvent::TurnComplete { .. } => {
                 // The streams stay open: the core can announce the end of a
                 // turn before the last of its text, and that text belongs to
                 // the sentence already on screen.
                 self.turn_active = false;
                 self.permission = None;
+                self.question = None;
             }
             AcpEvent::StatusChanged { status } => self.status = Some(status.clone()),
             AcpEvent::ConversationLinked { conversation_id, .. } => self.conversation_id = Some(*conversation_id),

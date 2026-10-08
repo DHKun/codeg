@@ -25,6 +25,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, Theme}
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::asking::Asking;
 use crate::core::{Attached, ConnectError, Core, Selector};
 use crate::i18n::Catalog;
 use crate::live::{selected_name, Live};
@@ -301,6 +302,8 @@ pub struct ConversationView {
     returned: Option<Outgoing>,
     /// Something the view itself could not do (connect, send, answer).
     failure: Option<SharedString>,
+    /// How far the user is through the questions the agent asked.
+    asking: Option<Asking>,
     /// The tool cards the user opened to see all of, by place in the list.
     opened: HashSet<usize>,
     bench: Option<Bench>,
@@ -363,6 +366,7 @@ impl ConversationView {
             queued: None,
             returned: None,
             failure: None,
+            asking: None,
             opened: HashSet::new(),
             bench: None,
             visible: true,
@@ -435,7 +439,7 @@ impl ConversationView {
     /// Whether the conversation waits for the user: a permission to give,
     /// an install to accept.
     pub fn needs_attention(&self) -> bool {
-        self.live.permission.is_some() || matches!(self.phase, Phase::NotInstalled(_))
+        self.live.permission.is_some() || self.live.question.is_some() || matches!(self.phase, Phase::NotInstalled(_))
     }
 
     /// Everything on screen, oldest first.
@@ -514,6 +518,11 @@ impl ConversationView {
     /// while a turn is running, and not with images the agent cannot take.
     pub fn submit(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         let text = text.trim().to_string();
+        // While the agent waits on a question, what is typed is the answer
+        // to it in the user's own words, not a new prompt.
+        if self.asking().is_some() {
+            return self.say_answer(&text, cx);
+        }
         if (text.is_empty() && self.attachments.is_empty()) || self.is_busy() {
             return false;
         }
@@ -1013,6 +1022,80 @@ impl ConversationView {
         self.call(cx, move |core| async move { core.respond_permission(&id, &request, &option_id).await });
     }
 
+    // ---- the agent's questions ---------------------------------------------
+
+    /// How far the user is through what the agent asked, kept in step with
+    /// what the session says is waiting: a new set starts at its first
+    /// question, a set that is no longer waiting is forgotten.
+    fn asking(&mut self) -> Option<&mut Asking> {
+        match &self.live.question {
+            None => self.asking = None,
+            Some(waiting) => {
+                if self.asking.as_ref().is_none_or(|asking| asking.id != waiting.id) {
+                    self.asking = Some(Asking::new(waiting));
+                }
+            }
+        }
+        self.asking.as_mut()
+    }
+
+    /// The question in front, which one it is counted from one, and how
+    /// many there are.
+    pub fn question(&mut self) -> Option<(codeg_lib::acp::question::QuestionSpec, usize, usize)> {
+        let asking = self.asking()?;
+        let (at, of) = asking.place();
+        Some((asking.current()?.clone(), at, of))
+    }
+
+    /// Whether a choice of the question in front is picked (on a question
+    /// that allows several).
+    pub fn is_option_picked(&mut self, label: &str) -> bool {
+        self.asking().is_some_and(|asking| asking.is_picked(label))
+    }
+
+    fn send_answer(&mut self, answer: codeg_lib::acp::question::QuestionAnswer, cx: &mut Context<Self>) {
+        let (Some(connection), Some(question)) = (&self.connection, &self.live.question) else { return };
+        let (id, question) = (connection.id.clone(), question.id.clone());
+        self.call(cx, move |core| async move { core.answer_question(&id, &question, answer).await });
+    }
+
+    /// Click a choice of the question in front.
+    pub fn pick_option(&mut self, label: &str, cx: &mut Context<Self>) {
+        if let Some(answer) = self.asking().and_then(|asking| asking.pick(label)) {
+            self.send_answer(answer, cx);
+        }
+        cx.notify();
+    }
+
+    /// Done with a question that allows several choices.
+    pub fn confirm_options(&mut self, cx: &mut Context<Self>) {
+        if let Some(answer) = self.asking().and_then(|asking| asking.confirm()) {
+            self.send_answer(answer, cx);
+        }
+        cx.notify();
+    }
+
+    /// Answer the question in front in the user's own words. Returns
+    /// whether there were any.
+    fn say_answer(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        if let Some(answer) = self.asking().and_then(|asking| asking.say(text)) {
+            self.send_answer(answer, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Answer none of them: the agent goes on by its own judgment.
+    pub fn decline_question(&mut self, cx: &mut Context<Self>) {
+        if self.asking().is_some() {
+            self.send_answer(Asking::declined(), cx);
+        }
+        cx.notify();
+    }
+
     /// Run a core call whose only news is failure.
     fn call<F>(&mut self, cx: &mut Context<Self>, call: impl FnOnce(Arc<Core>) -> F + Send + 'static)
     where
@@ -1398,6 +1481,103 @@ impl ConversationView {
         )
     }
 
+    /// The question the agent waits on, above the box the user may answer
+    /// it in: its choices as buttons, one question at a time.
+    fn render_question(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (question, at, of) = self.question()?;
+        let picked: Vec<bool> = question.options.iter().map(|option| self.is_option_picked(&option.label)).collect();
+        let last = at >= of;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let options = question.options.iter().enumerate().map(|(index, option)| {
+            let label = option.label.clone();
+            v_flex()
+                .gap_0p5()
+                .child(
+                    div().id(("question-option", index)).test_support().child(
+                        Button::new(("question-option-button", index))
+                            .small()
+                            .label(option.label.clone())
+                            .when(picked[index], |button| button.primary())
+                            .when(!picked[index], |button| button.outline())
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick_option(&label, cx))),
+                    ),
+                )
+                .when(!option.description.is_empty(), |choice| {
+                    choice.child(div().max_w(px(260.)).text_xs().text_color(muted).child(option.description.clone()))
+                })
+        });
+        let kind = if question.multi_select { "Folder.chat.askQuestion.multiSelect" } else { "Folder.chat.askQuestion.singleSelect" };
+        let confirm = question.multi_select.then(|| {
+            div().id("question-confirm").test_support().child(
+                Button::new("question-confirm-button")
+                    .primary()
+                    .small()
+                    .label(self.t(if last { "Folder.chat.askQuestion.submit" } else { "Folder.chat.askQuestion.next" }))
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_options(cx))),
+            )
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.warning)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(self.t("Folder.chat.askQuestion.title")))
+                        .when(of > 1, |title| title.child(div().text_xs().text_color(muted).child(format!("{at}/{of}"))))
+                        .child(div().flex_1())
+                        .child(
+                            div().id("question-skip").test_support().child(
+                                Button::new("question-skip-button")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(self.t("Folder.chat.askQuestion.skip"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.decline_question(cx))),
+                            ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .when(!question.header.is_empty(), |line| {
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(question.header.clone()),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().text_sm().child(question.question.clone()))
+                        .child(div().flex_none().text_xs().text_color(muted).child(self.t(kind))),
+                )
+                .child(h_flex().gap_3().flex_wrap().items_start().children(options))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .children(confirm)
+                        // The box under the card takes an answer in the user's own words.
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "{}：{}",
+                            self.t("Folder.chat.askQuestion.other"),
+                            self.t("Folder.chat.askQuestion.otherPlaceholder")
+                        ))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_install(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (message, installing) = match &self.phase {
             // The core's own message stays in the log; this is the catalog's.
@@ -1579,7 +1759,7 @@ impl ConversationView {
         (self.t(key), theme.muted_foreground)
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(&self, question: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
         let (line, color) = self.session_line(cx);
         let running = self.live.turn_active || self.queued.is_some();
         let button = if running {
@@ -1618,6 +1798,7 @@ impl ConversationView {
             }))
             .children(self.render_install(cx))
             .children(self.render_permission(cx))
+            .children(question)
             .when(!self.attachments.is_empty(), |column| {
                 column.child(h_flex().gap_2().flex_wrap().children(self.attachments.iter().enumerate().map(
                     |(index, image)| {
@@ -1717,7 +1898,8 @@ impl Render for ConversationView {
                 .flex_1()
                 .into_any_element(),
         };
-        v_flex().size_full().child(self.render_header(cx)).child(body).child(self.render_composer(cx))
+        let question = self.render_question(cx);
+        v_flex().size_full().child(self.render_header(cx)).child(body).child(self.render_composer(question, cx))
     }
 }
 

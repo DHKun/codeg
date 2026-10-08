@@ -18,9 +18,16 @@ one tool of each common kind (a command, a read, a search, an edit) without
 asking, to show their cards, and one containing "code" is answered with
 code blocks in two languages. A prompt with images in it is answered with
 how many there were.
+
+A prompt containing "提问" uses the MCP server named `codeg-mcp` it was
+handed with the session, the way an agent's runtime does: it starts the
+server, lists its tools, and calls `ask_user_question`, which returns when
+the user has answered. It says what tools there were and what came back.
 """
 import json
+import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +37,52 @@ replies = {}  # id of a request we sent -> queue for its response
 cancelled = threading.Event()
 next_id = [1000]
 config = {"model": "fast"}
+mcp_servers = {}  # session id -> the MCP servers handed over with it
+
+
+class Mcp:
+    """An MCP server spoken to over its standard streams, one JSON message
+    per line."""
+
+    def __init__(self, server):
+        env = dict(os.environ)
+        for pair in server.get("env") or []:
+            env[pair["name"]] = pair["value"]
+        self.child = subprocess.Popen([server["command"], *(server.get("args") or [])], env=env, text=True,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.last = 0
+        self.call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                 "clientInfo": {"name": "fake-agent", "version": "1"}})
+        self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def write(self, message):
+        self.child.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+        self.child.stdin.flush()
+
+    def call(self, method, params):
+        self.last += 1
+        self.write({"jsonrpc": "2.0", "id": self.last, "method": method, "params": params})
+        while True:
+            line = self.child.stdout.readline()
+            if not line:
+                return {"error": {"message": "the MCP server went away"}}
+            message = json.loads(line)
+            if message.get("id") == self.last:
+                return message
+
+    def close(self):
+        self.child.stdin.close()
+        try:
+            self.child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+
+
+def said_by(result):
+    """The text of an MCP tool's result, or of its error."""
+    if "error" in result:
+        return "error: " + str(result["error"].get("message"))
+    return " ".join(block.get("text", "") for block in (result.get("result") or {}).get("content", []))
 
 
 def config_options():
@@ -70,6 +123,32 @@ def run_prompt(request_id, params):
     pictures = [block for block in params.get("prompt", []) if block.get("type") == "image"]
     if pictures:
         text(session, f"收到 {len(pictures)} 张图片（{pictures[0].get('mimeType')}）")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "提问" in said:
+        server = next((server for server in mcp_servers.get(session, []) if server.get("name") == "codeg-mcp"), None)
+        if server is None:
+            text(session, "没有拿到 codeg-mcp。")
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+            return
+        mcp = Mcp(server)
+        names = sorted(tool["name"] for tool in (mcp.call("tools/list", {}).get("result") or {}).get("tools", []))
+        text(session, "工具：" + " ".join(names) + "\n\n")
+        questions = {"questions": [
+            {"question": "用哪种做法？", "header": "做法", "multiSelect": False,
+             "options": [{"label": "小步改", "description": "每次改动都小"}, {"label": "重写", "description": "一次到位"}]},
+            {"question": "要带上哪些？", "header": "范围", "multiSelect": True,
+             "options": [{"label": "测试", "description": ""}, {"label": "文档", "description": ""},
+                         {"label": "示例", "description": ""}]},
+        ]}
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "ask-1", "title": "mcp__codeg-mcp__ask_user_question",
+                         "kind": "other", "status": "in_progress", "rawInput": questions})
+        answer = said_by(mcp.call("tools/call", {"name": "ask_user_question", "arguments": questions}))
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "ask-1", "status": "completed",
+                         "rawOutput": answer})
+        mcp.close()
+        text(session, "回答：" + answer)
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
@@ -189,6 +268,7 @@ def main():
             }})
         elif method == "session/new":
             sessions += 1
+            mcp_servers[f"fake-session-{sessions}"] = params.get("mcpServers") or []
             send({"jsonrpc": "2.0", "id": request_id,
                   "result": {"sessionId": f"fake-session-{sessions}", "configOptions": config_options()}})
         elif method == "session/set_config_option":
@@ -196,6 +276,7 @@ def main():
             send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})
         elif method == "session/load":
             session = params["sessionId"]
+            mcp_servers[session] = params.get("mcpServers") or []
             update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "旧问题"}})
             text(session, "旧回答")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})
