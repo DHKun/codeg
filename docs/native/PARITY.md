@@ -110,7 +110,7 @@
 | 1.2 | 多行输入框，Enter 与 Shift+Enter，提交键可配 | `chat/composer/rich-composer`、`submit-key` | — | — | 富文本输入，输入法 | 进行中。多行自动增高，Enter 发送，Shift+Enter 换行；提交键不可配 |
 | 1.3 | `@` 引用：文件、会话、agent、提交 | `chat/file-mention-menu`、`composer/reference-*`、`use-reference-search` | `list_workspace_files`、`list_all_conversations` | — | 输入框内嵌标记，弹出菜单 | 未开始 |
 | 1.4 | 斜杠命令、专家命令 | `chat/composer/composer-commands`、`experts-command-menu` | `acp_list_agent_skills`、`experts_list` | — | 弹出菜单 | 未开始 |
-| 1.5 | 附件和图片：选择、拖入、粘贴、缩略图 | `chat/composer/use-composer-attachments`、`composer-image-thumbnails`、`clipboard-actions` | `create_chat_dir`、`read_file_base64` | — | 剪贴板读图，拖放，图片解码 | 未开始 |
+| 1.5 | 附件和图片：选择、拖入、粘贴、缩略图 | `chat/composer/use-composer-attachments`、`composer-image-thumbnails`、`clipboard-actions` | `create_chat_dir`、`read_file_base64` | — | 剪贴板读图，拖放，图片解码 | 进行中。图片：粘贴、拖入、选文件，缩略图可逐个移除，随消息发送并显示在消息里；非图片文件被忽略（旧版作为引用附上），点缩略图不能放大 |
 | 1.6 | 发送、排队、中止 | `chat/message-input`、`message-queue-display` | `acp_prompt`、`acp_cancel` | `acp://event` | — | 进行中。发送和中止已做；回合进行中不能再发（没有排队） |
 | 1.7 | 流式 Markdown | `message/live-transcript-view`、`ai-elements/message` | — | `acp://event` | 增量 Markdown，节流 | 进行中。流式增量解析（只解析新增部分），文字可选中复制；用户消息按原文显示。公式等见 1.9 |
 | 1.8 | 代码块高亮与复制 | `ai-elements/code-block` | — | — | 语法高亮 | 进行中。17 种常用语言着色，每个代码块有复制按钮；其余语言不着色；没有行号、没有折叠长代码块 |

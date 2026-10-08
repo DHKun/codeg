@@ -105,6 +105,9 @@ class Run:
             found = sh(["kdotool", "search", "--class", APP_ID]).split()
             if found:
                 self.window = found[0]
+                # Bring it to the front: a window covered by another gets no
+                # frames, and the checks look at what it draws.
+                self.kdo("windowactivate")
                 return self.window
             time.sleep(0.1)
         return None
@@ -179,6 +182,18 @@ class Run:
 
 def instances() -> int:
     return len(sh(["pgrep", "-x", APP_ID]).split())
+
+
+def displays_on() -> bool:
+    """Whether any connected display is powered.
+
+    With all of them asleep the compositor draws nothing, so a window keeps
+    showing its first frame however much goes on behind it: the screenshots
+    and the frame counts would be of that frame, and quietly wrong.
+    """
+    states = [(path.parent / "status").read_text().strip() == "connected" and path.read_text().strip() == "On"
+              for path in Path("/sys/class/drm").glob("card*-*/dpms")]
+    return any(states) or not states
 
 
 def ensure_data() -> dict:
@@ -428,6 +443,16 @@ def check_session() -> dict:
     time.sleep(0.8)
     run.screenshot("5d-code.png", shots)
 
+    # An image attached to the prompt box, then sent with a prompt.
+    icon = REPO / "src-tauri" / "icons" / "128x128.png"
+    run.link("codeg://dev/attach?path=" + urllib.parse.quote(str(icon), safe=""))
+    time.sleep(0.8)
+    run.screenshot("5e-attached.png", shots)
+    send("看图")
+    result["image_turn_over"] = run.wait_for_count("[native] turn over", 6)
+    time.sleep(0.8)
+    run.screenshot("5f-image.png", shots)
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()
@@ -590,6 +615,10 @@ def main() -> int:
         return 2
     if instances():
         print("a codeg-native is already running; close it first")
+        return 2
+    if not displays_on():
+        print("the displays are asleep, so nothing would be drawn; wake them "
+              "(`kscreen-doctor --dpms on`) and run this again")
         return 2
     wanted = sys.argv[1:] or [name for name in CHECKS if name not in OPT_IN]
     summary = {"data": ensure_data()}
