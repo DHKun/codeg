@@ -17,11 +17,61 @@ pub enum ToolKind {
     Edit,
     Search,
     Fetch,
+    /// One of the tools the app itself gives agents, through its companion.
+    Companion(Companion),
     Other,
+}
+
+/// The tools of the companion program this shell serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Companion {
+    Ask,
+    Delegate,
+    DelegationStatus,
+    CancelDelegation,
+    ResumeDelegation,
+    Feedback,
+    SessionInfo,
+}
+
+impl Companion {
+    /// The tool an agent's name for a call means. Agents put their own
+    /// prefix on an MCP tool's name (`mcp__codeg-mcp__ask_user_question`,
+    /// `codeg-mcp__ask_user_question`), so the name is looked for at the end.
+    pub fn of(name: &str) -> Option<Companion> {
+        let name = name.trim().to_lowercase();
+        let name = name.split_whitespace().next().unwrap_or_default();
+        [
+            ("ask_user_question", Companion::Ask),
+            ("delegate_to_agent", Companion::Delegate),
+            ("get_delegation_status", Companion::DelegationStatus),
+            ("cancel_delegation", Companion::CancelDelegation),
+            ("resume_delegation", Companion::ResumeDelegation),
+            ("check_user_feedback", Companion::Feedback),
+            ("get_session_info", Companion::SessionInfo),
+        ]
+        .into_iter()
+        .find(|(tool, _)| name.ends_with(tool))
+        .map(|(_, companion)| companion)
+    }
+
+    /// The group of the settings page the tool belongs to: what its card
+    /// is called, in the catalog's `AgentTools` section.
+    pub fn group(self) -> &'static str {
+        match self {
+            Companion::Ask => "ask",
+            Companion::Delegate | Companion::DelegationStatus | Companion::CancelDelegation | Companion::ResumeDelegation => "delegation",
+            Companion::Feedback => "feedback",
+            Companion::SessionInfo => "sessions",
+        }
+    }
 }
 
 /// The kind of the tool an agent calls by this name.
 pub fn classify(name: &str) -> ToolKind {
+    if let Some(companion) = Companion::of(name) {
+        return ToolKind::Companion(companion);
+    }
     match name.to_lowercase().trim() {
         "bash" | "exec_command" | "shell" | "powershell" | "execute_command" | "run_command" => ToolKind::Command,
         "read" | "read file" | "read_file" | "view" => ToolKind::Read,
@@ -37,6 +87,9 @@ pub fn classify(name: &str) -> ToolKind {
 /// only says "other", the first word of the call's title is usually the
 /// tool's name.
 pub fn kind_of_live(protocol_kind: &str, title: &str) -> ToolKind {
+    if let Some(companion) = Companion::of(title) {
+        return ToolKind::Companion(companion);
+    }
     match protocol_kind {
         "execute" => ToolKind::Command,
         "read" => ToolKind::Read,
@@ -57,6 +110,11 @@ pub enum ToolInput {
     Edit { path: SharedString, removed: SharedString, added: SharedString },
     Search { query: SharedString, scope: Option<SharedString> },
     Fetch(SharedString),
+    /// A call to one of the app's own tools: which, and what it is about
+    /// in a line (the question, the task, the session). The rest of it is
+    /// shown where it belongs: the question in its card, the other agent
+    /// under the call.
+    Companion { tool: Companion, about: SharedString },
     /// The input's fields one to a line, in the agent's order; or, when it
     /// is not a JSON object, the text as it came.
     Other(SharedString),
@@ -94,9 +152,39 @@ pub fn parse_input(kind: ToolKind, raw: &str) -> ToolInput {
         ToolKind::Search => text(&["pattern", "query", "regex", "glob"])
             .map(|query| ToolInput::Search { query, scope: text(&["path", "directory", "dir", "include"]) }),
         ToolKind::Fetch => text(&["url", "query"]).map(ToolInput::Fetch),
+        ToolKind::Companion(tool) => Some(ToolInput::Companion { tool, about: companion_about(tool, &fields).into() }),
         ToolKind::Other => None,
     };
     shown.unwrap_or_else(|| ToolInput::Other(fields_text(&fields).into()))
+}
+
+/// What a call to one of the app's own tools is about, in a line.
+fn companion_about(tool: Companion, fields: &Map<String, Value>) -> String {
+    let first_line = |value: Option<&Value>| value.and_then(Value::as_str).and_then(|text| text.lines().next()).unwrap_or_default().trim().to_string();
+    match tool {
+        Companion::Ask => {
+            let questions = fields.get("questions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let first = first_line(questions.first().and_then(|question| question.get("question")));
+            match questions.len() {
+                0 | 1 => first,
+                more => format!("{first} (+{})", more - 1),
+            }
+        }
+        Companion::Delegate => {
+            let (agent, task) = (first_line(fields.get("agent_type")), first_line(fields.get("task")));
+            match agent.is_empty() {
+                true => task,
+                false => format!("{agent}: {task}"),
+            }
+        }
+        Companion::DelegationStatus => {
+            let ids = fields.get("task_ids").and_then(Value::as_array).map_or(0, Vec::len);
+            if ids > 1 { format!("×{ids}") } else { String::new() }
+        }
+        Companion::CancelDelegation | Companion::ResumeDelegation => first_line(fields.get("reason")),
+        Companion::Feedback => String::new(),
+        Companion::SessionInfo => first_line(fields.get("session_id")),
+    }
 }
 
 fn fields_text(fields: &Map<String, Value>) -> String {
@@ -151,6 +239,33 @@ pub fn diff(removed: &str, added: &str, context: usize) -> Vec<DiffLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_apps_own_tools_are_known_under_any_agents_prefix_and_say_what_they_are_about() {
+        assert_eq!(classify("mcp__codeg-mcp__ask_user_question"), ToolKind::Companion(Companion::Ask));
+        assert_eq!(kind_of_live("other", "codeg-mcp__delegate_to_agent"), ToolKind::Companion(Companion::Delegate));
+        assert_eq!(kind_of_live("fetch", "get_delegation_status"), ToolKind::Companion(Companion::DelegationStatus), "whatever kind the agent calls it");
+        assert_eq!(classify("Check_User_Feedback"), ToolKind::Companion(Companion::Feedback));
+        assert_eq!(classify("ask_user"), ToolKind::Other, "a name that only begins like one");
+        assert_eq!((Companion::Ask.group(), Companion::CancelDelegation.group()), ("ask", "delegation"));
+
+        let about = |tool: Companion, raw: &str| match parse_input(ToolKind::Companion(tool), raw) {
+            ToolInput::Companion { tool: parsed, about } => {
+                assert_eq!(parsed, tool);
+                about.to_string()
+            }
+            other => panic!("not read as one of the app's tools: {other:?}"),
+        };
+        assert_eq!(about(Companion::Ask, r#"{"questions":[{"question":"用哪种做法？\n细节在下面"},{"question":"第二个"}]}"#), "用哪种做法？ (+1)");
+        assert_eq!(about(Companion::Ask, r#"{"questions":[{"question":"只有一个"}]}"#), "只有一个");
+        assert_eq!(about(Companion::Delegate, r#"{"agent_type":"codex","task":"把测试补上\n要求如下"}"#), "codex: 把测试补上");
+        assert_eq!(about(Companion::DelegationStatus, r#"{"task_ids":["a","b","c"],"wait_ms":1000}"#), "×3");
+        assert_eq!(about(Companion::DelegationStatus, r#"{"task_ids":["a"]}"#), "");
+        assert_eq!(about(Companion::Feedback, "{}"), "");
+        assert_eq!(about(Companion::SessionInfo, r#"{"session_id":"conv-12"}"#), "conv-12");
+        // Input that is no object is shown as it came, as for any tool.
+        assert_eq!(parse_input(ToolKind::Companion(Companion::Ask), "not json"), ToolInput::Other("not json".into()));
+    }
 
     #[test]
     fn tools_are_told_apart_by_name_and_live_calls_by_what_the_protocol_says() {

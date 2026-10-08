@@ -1655,14 +1655,23 @@ impl ConversationView {
                 (Some(subject.into()), None)
             }
             Some(ToolInput::Fetch(target)) => (Some(target.clone()), None),
+            // One of the app's own tools: a line saying what it is about.
+            Some(ToolInput::Companion { about, .. }) => ((!about.is_empty()).then(|| about.clone()), None),
             Some(ToolInput::Other(text)) => {
                 (None, Some(Self::tool_text(clip(text, if opened { OPENED_LINES } else { INPUT_LINES }), false, theme)))
             }
             None => (None, None),
         };
         // A file that was read is not repeated under the card unless asked
-        // for; other output is shown, cut short.
-        let hidden = matches!(input, Some(ToolInput::Read { .. })) && !opened && !failed;
+        // for, and neither is what one of the app's own tools answered (the
+        // answer is on screen where it belongs, or is for the agent alone);
+        // other output is shown, cut short.
+        let hidden = matches!(input, Some(ToolInput::Read { .. } | ToolInput::Companion { .. })) && !opened && !failed;
+        // The app's own tools go by what the settings page calls them.
+        let name: SharedString = match input {
+            Some(ToolInput::Companion { tool, .. }) => self.t(&format!("AgentTools.{}.label", tool.group())),
+            _ => name.clone(),
+        };
         let output = output.filter(|text| !hidden && !text.trim().is_empty()).map(|text| {
             div()
                 .pt_1()
@@ -1685,7 +1694,7 @@ impl ConversationView {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
                     .child(div().flex_none().text_color(mark_color).child(mark))
-                    .child(div().flex_none().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).child(name.clone()))
+                    .child(div().flex_none().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).child(name))
                     .children(subject.map(|subject| {
                         div()
                             .flex_1()
