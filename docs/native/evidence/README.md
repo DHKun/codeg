@@ -17,6 +17,11 @@
 | `phase4/5-files-picture.png` | 点了一张图片：直接显示 |
 | `phase4/5-files-plain.png` | 点了 40000 行的日志：超出编辑器的量，退回带行号的纯文本列表 |
 | `phase4/5-files-refused.png` | 点了二进制文件：一句「二进制文件 — 不显示内容」 |
+| `phase4/6-fonts-settings.png` | 设置页：字体一节（界面 18、编辑器 Source Code Pro 16、终端 16），下面是语言、默认终端、agent 列表的开头。「界面」那行下面的「未安装」是冒烟故意递了一个不存在的字体名留下的 |
+| `phase4/6-fonts-in-use.png` | 同一次运行回到会话页：整个界面按 18 放大，右边的代码是 Source Code Pro 16，下面的终端是 16，汉字和英文的列对得上 |
+| `phase4/6-fonts-restarted.png` | 关掉重开：还没按任何东西，界面已经是 18 |
+
+2026-10-08 加了字体设置之后又跑了一遍（`guard instance session terminal changes files fonts agents`），这里的图都是这一遍的。
 
 ## phase3/
 

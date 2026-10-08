@@ -218,7 +218,7 @@
 | 6.5 | MCP：本地扫描、市场、安装、按 agent 开关 | `settings/mcp-settings` | `mcp_*` 8 个 | — | 未开始 |
 | 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 未开始 |
 | 6.7 | 技能包 | `settings/skill-packs-settings` | 同 6.6 及第 12 组 | — | 未开始 |
-| 6.8 | 外观：主题、字体、自定义 CSS、背景 | `settings/appearance-settings`、`font-settings-section`、`custom-css-dialog` | `update_appearance_mode`、`background_*` | 自定义 CSS 在原生端没有对应物，需要替代方案 | 未开始 |
+| 6.8 | 外观：主题、字体、自定义 CSS、背景 | `settings/appearance-settings`、`font-settings-section`、`custom-css-dialog` | `update_appearance_mode`、`background_*` | 自定义 CSS 在原生端没有对应物，需要替代方案 | 进行中。明暗主题已做；字体已做（界面、代码、终端各选字体和字号，只用系统已装的字体）。连字和换行开关、内置字体预设、自定义 CSS、背景没做 |
 | 6.9 | 通用：语言、关闭行为、通知与提示音 | `settings/general-settings`、`close-behavior-settings`、`desktop-notification-settings`、`notification-sound-settings` | `*_system_language_settings`、`*_system_close_behavior_settings`、`send_notification`、`notification_identity` | 播放提示音 | 未开始 |
 | 6.10 | 快捷键 | `settings/shortcut-settings` | — | — | 未开始 |
 | 6.11 | 系统：代理、终端、自启动、渲染 | `settings/system-network-settings` | `*_system_proxy_settings`、`*_system_autostart_settings` | S9。渲染设置是 WebKit 专用，不做 | 进行中。默认终端（系统默认或自定义路径）已做。代理、自启动没做；「给 agent 的命令强制上色」开关没有界面 |
