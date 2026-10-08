@@ -135,6 +135,7 @@ cd native
 cargo test                                 # 含两条对着假 agent 跑完整对话的测试，不用模型、不花额度
 cargo clippy --all-targets -- -D warnings
 cargo build --release --example fake_agent_setup --bin codeg-native   # 产物：native/target/release/codeg-native
+../docs/native/tools/build.sh              # 上一条再加伴生程序 codeg-mcp（放到可执行文件旁边，agent 提问和委托要它）
 
 docs/native/tools/check-core.sh --all      # 核心（无 Tauri）、上游桌面构建、原生端，一起检查
 python3 docs/native/tools/smoke.py         # 真机冒烟：启动防护、单实例、启动时间、Wayland、最大化、空闲、一次完整对话（假 agent）

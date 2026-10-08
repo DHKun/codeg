@@ -119,7 +119,7 @@
 | 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 进行中。命令、读文件、改文件、搜索、抓取各有样式，其余按字段全部显示；点标题行展开。待办列表、子 agent、提问等还没有专门的卡片，没有图标 |
 | 1.12 | 工具输出里的 diff、终端输出、搜索结果、JSON 树、文件树 | `ai-elements/terminal`、`json-tree`、`file-tree`、`message/search-results-output` | — | — | diff 视图，等宽文本 | 进行中。改文件显示逐行对比（上下文加删改，无行内对比、无高亮）；命令和搜索的输出按等宽文字显示并截断；没有 JSON 树、文件树、ANSI 颜色 |
 | 1.13 | 权限确认 | `chat/permission-dialog` | `acp_respond_permission` | `acp://event` | — | 进行中。显示 agent 给的全部选项并回传所选；选项附带的说明（`_meta.permission`）没显示，排队的多个请求一次只显示一个 |
-| 1.14 | agent 提问与回答 | `chat/ask-question-card`、`question-dialog` | `acp_answer_question`、`get_question_settings` | `acp://event`、`question-settings://changed` | — | 未开始 |
+| 1.14 | agent 提问与回答 | `chat/ask-question-card`、`question-dialog` | `acp_answer_question`、`get_question_settings` | `acp://event`、`question-settings://changed` | — | 完成。输入框上方的卡片，一次一题：单选、多选、用自己的话回答、跳过。提问设置的开关（`get_question_settings`）没有界面，用核心的默认值（开） |
 | 1.15 | 计划卡片与计划审批 | `chat/plan-approval-card`、`agent-plan-overlay`、`message/plan-card` | `acp_answer_plan_approval` | `acp://event` | — | 未开始 |
 | 1.16 | 模型、模式、会话配置项切换 | `chat/model-option-picker`、`mode-selector`、`session-config-selector` | `acp_set_mode`、`acp_set_config_option`、`acp_describe_agent_options` | `acp://event` | 下拉选择 | 进行中。agent 报上来的模式和配置项各有一个下拉或开关，选择按 agent 记住并在下次连接时应用；选项的说明文字没显示，没有搜索，没有「推荐值」提示 |
 | 1.17 | agent 选择器 | `chat/agent-selector` | `acp_list_agents`、`acp_get_agent_status` | `app://acp-agents-updated` | — | 进行中。新会话的空白页上列出全部 agent 供选，换 agent 会重新连接；没有图标、没有安装状态、不记上次的选择 |
@@ -235,7 +235,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
 | 7.1 | `@` 多个 agent 并行开工，子智能体卡片实时填充 | `message/delegation-*`、`collab-agent-card`、`delegated-sub-thread`、`chat/sub-agent-overlay` | `acp/delegation/`（经 `codeg-mcp`） | `acp://event` | — | 未开始 |
-| 7.2 | codeg-mcp 服务状态与重启 | `layout/status-bar-mcp` | `get_codeg_mcp_service_status`、`start_codeg_mcp_service` | — | — | 未开始 |
+| 7.2 | codeg-mcp 服务状态与重启 | `layout/status-bar-mcp` | `get_codeg_mcp_service_status`、`start_codeg_mcp_service` | — | — | 进行中。伴生程序随构建放在可执行文件旁边，监听随启动拉起；状态显示和手动重启没做 |
 | 7.3 | 待办任务看板与列表 | `tasks/tasks-page`、`board-columns`、`task-list` | `work_task_list`、`work_task_reorder` | `task://changed` | 看板，拖拽 | 未开始 |
 | 7.4 | 任务的新建、编辑、定时、模板、目录级设置 | `tasks/task-editor-dialog`、`task-schedule-dialog`、`task-settings-dialog` | `work_task_create`、`work_task_schedule`、`work_task_template_*`、`work_task_settings_*` | `task://changed` | — | 未开始 |
 | 7.5 | 任务的启动、重试、取消、退回 | `tasks/task-actions`、`task-restart-dialog`、`task-cancel-dialog` | `work_task_start`、`work_task_retry`、`work_task_cancel`、`work_task_return` | `task://changed` | — | 未开始 |

@@ -20,6 +20,9 @@
 | `phase4/6-fonts-settings.png` | 设置页：字体一节（界面 18、编辑器 Source Code Pro 16、终端 16），下面是语言、默认终端、agent 列表的开头。「界面」那行下面的「未安装」是冒烟故意递了一个不存在的字体名留下的 |
 | `phase4/6-fonts-in-use.png` | 同一次运行回到会话页：整个界面按 18 放大，右边的代码是 Source Code Pro 16，下面的终端是 16，汉字和英文的列对得上 |
 | `phase4/6-fonts-restarted.png` | 关掉重开：还没按任何东西，界面已经是 18 |
+| `phase4/7-question.png` | 假 agent 经伴生程序提问：输入框上方的卡片，第一题（单选），题号 1/2 |
+| `phase4/7-question-several.png` | 第二题（多选）勾了两项，下面是「提交」；卡片上方是那次工具调用 |
+| `phase4/7-question-answered.png` | 答完之后：卡片消失，agent 回了一句「回答：…」，里面是选的那几项 |
 
 2026-10-08 加了字体设置之后又跑了一遍（`guard instance session terminal changes files fonts agents`），这里的图都是这一遍的。
 
