@@ -59,6 +59,9 @@ pub enum DevCommand {
     Delete(i32),
     /// Type into the list's search box.
     Search(String),
+    /// At the card of an agent's question: click the choice of this label,
+    /// press the button under a question that allows several, or decline.
+    Answer { option: Option<String>, confirm: bool, skip: bool },
     /// Show the settings page, or go back to the conversations.
     Settings,
     /// On the settings page: choose a font's family (an empty one is the
@@ -110,6 +113,11 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "pin" => Some(DevCommand::Pin { id: value("id")?.parse().ok()?, on: value("on").as_deref() != Some("0") }),
         "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
         "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
+        "answer" => Some(DevCommand::Answer {
+            option: value("option"),
+            confirm: value("confirm").is_some(),
+            skip: value("skip").is_some(),
+        }),
         "settings" => Some(DevCommand::Settings),
         "font" => Some(DevCommand::Font {
             slot: value("slot")?,
@@ -196,6 +204,12 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
         assert_eq!(dev_command("codeg://dev/changes"), Some(DevCommand::Changes));
         assert_eq!(dev_command("codeg://dev/settings"), Some(DevCommand::Settings));
+        assert_eq!(
+            dev_command("codeg://dev/answer?option=%E9%87%8D%E5%86%99"),
+            Some(DevCommand::Answer { option: Some("重写".into()), confirm: false, skip: false })
+        );
+        assert_eq!(dev_command("codeg://dev/answer?confirm=1"), Some(DevCommand::Answer { option: None, confirm: true, skip: false }));
+        assert_eq!(dev_command("codeg://dev/answer?skip=1"), Some(DevCommand::Answer { option: None, confirm: false, skip: true }));
         assert_eq!(
             dev_command("codeg://dev/font?slot=editor&family=Noto%20Sans%20Mono&size=15"),
             Some(DevCommand::Font { slot: "editor".into(), family: Some("Noto Sans Mono".into()), size: Some(15.) })

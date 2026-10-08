@@ -40,7 +40,9 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime");
     let (folder, agent, missing) = runtime.block_on(async {
         let core = Core::boot(data.clone()).await.expect("the core boots");
-        let agent = common::register_fake_agent(&core).await;
+        // Declared to take MCP servers, so its sessions are handed the
+        // companion when the shell has one beside it.
+        let agent = common::register_fake_agent_with_mcp(&core).await;
         let missing = common::register_missing_agent(&core).await;
         let folder = folder_service::add_folder(&core.state.db.conn, workspace.to_str().expect("a UTF-8 path"))
             .await

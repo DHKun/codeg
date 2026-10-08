@@ -41,6 +41,10 @@ are never committed. Needs kdotool and spectacle.
   files     the panel of a folder's files, against a scratch folder: the
             tree opened, a source file in the editor, a picture, a file too
             long for the editor
+  ask       an agent's questions through the companion program: the card
+            above the composer, a choice clicked, several picked, the answer
+            back at the agent, and the companion gone with the window.
+            Needs `codeg-mcp` beside the binary (docs/native/tools/build.sh)
   fonts     the fonts part of the settings page: an installed family and
             sizes chosen, a family that is not installed refused without a
             crash, and the choice still in force after a restart
@@ -1009,6 +1013,65 @@ def check_agents() -> dict:
     return result
 
 
+def companions() -> int:
+    """Companion programs serving this run's sessions (not the user's own app's)."""
+    ours = set(running())
+    count = 0
+    for pid in sh(["pgrep", "-x", "codeg-mcp"]).split():
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if b"--parent-pid" in args and args[args.index(b"--parent-pid") + 1].decode() in ours:
+            count += 1
+    return count
+
+
+def check_ask() -> dict:
+    """An agent's questions, asked through the companion and answered in
+    the window."""
+    if not (BINARY.parent / "codeg-mcp").exists():
+        return {"error": f"no codeg-mcp beside {BINARY.name}; run docs/native/tools/build.sh"}
+    data, folder = REPO / ".native-work" / "ask-data", REPO / ".native-work" / "ask-workspace"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, folder):
+        shutil.rmtree(scratch, ignore_errors=True)
+    setup = subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(folder)], capture_output=True, text=True, timeout=60, check=False)
+    made = dict(re.findall(r"(\w+)=(\S+)", setup.stdout))
+    if "folder" not in made:
+        return {"error": "the setup did not finish", "stderr": setup.stderr[-400:]}
+    quote = lambda text: urllib.parse.quote(text, safe="")
+
+    run = Run("ask", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    result: dict = {"listener_up": run.wait_for("[native] companion listener up", timeout=5)}
+    run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['agent']}")
+    result["connected"] = run.wait_for("connected as")
+    result["companions_before_it_is_used"] = companions()
+    run.link("codeg://dev/send?text=" + quote("提问"))
+    result["asked"] = run.wait_for("[native] question asked questions=2", timeout=10)
+    result["companions_while_asking"] = companions()
+    time.sleep(0.5)
+    run.screenshot("7-question.png", shots)
+    run.link("codeg://dev/answer?option=" + quote("重写"))
+    time.sleep(0.3)
+    run.link("codeg://dev/answer?option=" + quote("测试"))
+    run.link("codeg://dev/answer?option=" + quote("示例"))
+    time.sleep(0.5)
+    run.screenshot("7-question-several.png", shots)
+    run.link("codeg://dev/answer?confirm=1")
+    result["answered"] = run.wait_for("[native] question answered declined=false answers=2", timeout=5)
+    time.sleep(1.5)
+    run.screenshot("7-question-answered.png", shots)
+    result["children_before_closing"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
+    run.stop()
+    time.sleep(0.5)
+    result["companions_after_closing"] = len(sh(["pgrep", "-x", "codeg-mcp", "-a"]).splitlines()) and companions()
+    result["agents_after_closing"] = len(sh(["pgrep", "-f", str(data / "acp-binaries")]).split())
+    return result
+
+
 def check_fonts() -> dict:
     """Fonts chosen on the settings page, seen in code, in the terminal
     and after a restart."""
@@ -1083,7 +1146,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "fonts": check_fonts, "agents": check_agents, "claude": check_claude}
+          "files": check_files, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "claude": check_claude}
 
 
 def main() -> int:

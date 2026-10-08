@@ -1032,6 +1032,7 @@ impl ConversationView {
             None => self.asking = None,
             Some(waiting) => {
                 if self.asking.as_ref().is_none_or(|asking| asking.id != waiting.id) {
+                    tracing::info!("[native] question asked questions={}", waiting.questions.len());
                     self.asking = Some(Asking::new(waiting));
                 }
             }
@@ -1056,6 +1057,7 @@ impl ConversationView {
     fn send_answer(&mut self, answer: codeg_lib::acp::question::QuestionAnswer, cx: &mut Context<Self>) {
         let (Some(connection), Some(question)) = (&self.connection, &self.live.question) else { return };
         let (id, question) = (connection.id.clone(), question.id.clone());
+        tracing::info!("[native] question answered declined={} answers={}", answer.declined, answer.answers.len());
         self.call(cx, move |core| async move { core.answer_question(&id, &question, answer).await });
     }
 

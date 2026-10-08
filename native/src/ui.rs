@@ -1166,6 +1166,7 @@ impl Shell {
             DevCommand::Pin { .. } => "pin",
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
+            DevCommand::Answer { .. } => "answer",
             DevCommand::Settings => "settings",
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
@@ -1213,6 +1214,17 @@ impl Shell {
                 .detach();
                 cx.notify();
             }
+            DevCommand::Answer { option, confirm, skip } => self.with_conversation(cx, |view, cx| {
+                if let Some(label) = option {
+                    view.pick_option(&label, cx);
+                }
+                if confirm {
+                    view.confirm_options(cx);
+                }
+                if skip {
+                    view.decline_question(cx);
+                }
+            }),
             DevCommand::Settings => self.toggle_settings(cx),
             DevCommand::Font { slot, family, size } => {
                 let (window, view) = (self.window, self.fonts_view.clone());
