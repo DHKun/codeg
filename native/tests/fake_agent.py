@@ -15,7 +15,8 @@ the way real agents replay their history.
 It offers one selector, a model with two values, and a prompt containing
 "model" is answered with the one in force. A prompt containing "tools" runs
 one tool of each common kind (a command, a read, a search, an edit) without
-asking, to show their cards.
+asking, to show their cards, and one containing "code" is answered with
+code blocks in two languages.
 """
 import json
 import queue
@@ -87,6 +88,30 @@ def run_prompt(request_id, params):
             update(session, done)
         text(session, "四个工具都跑完了。")
         # Real agents do not answer in the same instant as their last update.
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "code" in said:
+        answer = (
+            "两段代码：\n\n"
+            "```rust\n"
+            "/// 把两个数加起来。\n"
+            "fn add(a: i32, b: i32) -> i32 {\n"
+            "    let sum = a + b; // 注释\n"
+            "    println!(\"{sum}\");\n"
+            "    sum\n"
+            "}\n"
+            "```\n\n"
+            "```python\n"
+            "def add(a: int, b: int) -> int:\n"
+            "    \"\"\"把两个数加起来。\"\"\"\n"
+            "    return a + b\n"
+            "```\n\n"
+            "还有一段行内的 `cargo test`。"
+        )
+        for start in range(0, len(answer), 24):
+            text(session, answer[start:start + 24])
+            time.sleep(0.005)
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return

@@ -36,6 +36,8 @@ pub const OUTPUT_LINES: usize = 14;
 pub const OPENED_LINES: usize = 400;
 /// Unchanged lines shown on each side of a change.
 const DIFF_CONTEXT: usize = 2;
+/// Lines of thinking shown while it is still coming in: the latest ones.
+const THINKING_LINES: usize = 6;
 
 /// One thing to draw in the transcript.
 #[derive(Clone, Debug, PartialEq)]
@@ -844,18 +846,17 @@ impl ConversationView {
                     bubble.child(div().text_xs().text_color(theme.muted_foreground).child(format!("🖼 × {images}")))
                 })
                 .into_any_element(),
-            Item::Assistant { markdown } => match streaming {
-                Some(stream) => TextView::new(&stream.view).into_any_element(),
-                None => TextView::markdown(("assistant", index), markdown.clone()).into_any_element(),
-            },
-            Item::Thinking { text } => div()
-                .pl_3()
-                .border_l_2()
-                .border_color(theme.border)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(clip(text, 8))
-                .into_any_element(),
+            Item::Assistant { markdown } => {
+                let view = match streaming {
+                    Some(stream) => TextView::new(&stream.view),
+                    None => TextView::markdown(("assistant", index), markdown.clone()),
+                };
+                Self::answer(view, self.t("Folder.chat.messageList.copyMessage")).into_any_element()
+            }
+            Item::Thinking { text } => {
+                let coming_in = index + 1 == stored + self.live.items.len() && index >= stored && self.live.streaming_thought();
+                self.render_thinking(index, text, coming_in, self.opened.contains(&index), cx)
+            }
             Item::System { text } => div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
@@ -867,6 +868,79 @@ impl ConversationView {
             }
         };
         div().w_full().px_6().py_2().child(body).into_any_element()
+    }
+
+    /// An answer's text: selectable, and every code block in it with a
+    /// button that copies the code.
+    fn answer(view: TextView, copy: SharedString) -> TextView {
+        view.selectable(true).code_block_actions(move |block, _, _| {
+            let code = block.code();
+            // One button per block: its id must differ from its siblings'.
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(code.as_ref(), &mut hasher);
+            let id = SharedString::from(format!("copy-code-{:x}", std::hash::Hasher::finish(&hasher)));
+            Button::new(id).ghost().xsmall().label(copy.clone()).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+            })
+        })
+    }
+
+    /// The agent's thinking. While it comes in, its latest lines; afterwards
+    /// one line that opens into all of it.
+    fn render_thinking(
+        &self,
+        index: usize,
+        text: &SharedString,
+        coming_in: bool,
+        opened: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let block = |text: SharedString| {
+            div().pl_3().border_l_2().border_color(theme.border).text_sm().text_color(theme.muted_foreground).child(text)
+        };
+        if coming_in {
+            let lines: Vec<&str> = text.lines().collect();
+            let latest = lines[lines.len().saturating_sub(THINKING_LINES)..].join("\n");
+            return v_flex()
+                .gap_1()
+                .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("Folder.chat.reasoning.thinking")))
+                .child(block(latest.into()))
+                .into_any_element();
+        }
+        let first_line: SharedString = text.lines().next().unwrap_or_default().to_string().into();
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id(("thinking", index))
+                    .test_support()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
+                    .child(div().flex_none().w_3().child(if opened { "▾" } else { "▸" }))
+                    .child(div().flex_none().child(self.t("Folder.chat.reasoning.thoughtForSeconds")))
+                    .when(!opened, |row| row.child(div().flex_1().min_w_0().truncate().child(first_line))),
+            )
+            .when(opened, |column| column.child(block(clip(text, OPENED_LINES))))
+            .into_any_element()
+    }
+
+    /// Open or close the card at `index` (a tool's, or the thinking).
+    fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.opened.remove(&index) {
+            self.opened.insert(index);
+        }
+        // Its height changed.
+        self.list.remeasure_items(index..index + 1);
+        cx.notify();
+    }
+
+    /// Whether the card at `index` has been opened.
+    pub fn is_opened(&self, index: usize) -> bool {
+        self.opened.contains(&index)
     }
 
     /// A tool call's card: a line saying what it does, then what its kind
@@ -938,17 +1012,11 @@ impl ConversationView {
             .child(
                 h_flex()
                     .id(("tool", index))
+                    .test_support()
                     .gap_2()
                     .text_xs()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.opened.remove(&index) {
-                            this.opened.insert(index);
-                        }
-                        // Its height changed.
-                        this.list.remeasure_items(index..index + 1);
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
                     .child(div().flex_none().text_color(mark_color).child(mark))
                     .child(div().flex_none().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).child(name.clone()))
                     .children(subject.map(|subject| {

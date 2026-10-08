@@ -113,6 +113,11 @@ impl Live {
         self.streaming_text
     }
 
+    /// Whether the last item is thinking the agent is still doing.
+    pub fn streaming_thought(&self) -> bool {
+        self.streaming_thought && self.turn_active
+    }
+
     /// Catch up after events were lost. What the session has streamed since
     /// the last prompt is rebuilt from `snapshot`; the turns before it, which
     /// no snapshot carries, are kept as they were.

@@ -20,7 +20,29 @@ path = "src/main.rs"
 codeg = { path = "../src-tauri", default-features = false }
 # Pins and re-exports gpui-pre, gpui-base and gpui-component as one stack.
 # Upgrades are deliberate: the kit ships weekly and its API still moves.
-gpui-kit = "=0.7.1"
+# The grammars highlight code blocks in agents' answers. Each one is
+# compiled in, so this is the set worth its size rather than all of them
+# (these 17 take the binary from 69 MB to 84 MB; all 35 take it to 108 MB).
+# A block in any other language is shown without colours.
+gpui-kit = { version = "=0.7.1", features = [
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-diff",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-sql",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
 # The core runs on tokio; the UI on gpui's executor. These carry work and
 # events between the two.
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

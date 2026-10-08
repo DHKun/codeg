@@ -27,6 +27,14 @@ struct Session {
 }
 
 impl Session {
+    /// Wait until the session takes a prompt. The core announces the end of
+    /// a turn a moment before it is ready for the next one, and refuses a
+    /// prompt sent in between; the window holds one back the same way.
+    async fn ready(&mut self) {
+        self.until("the session to be ready", |live| !live.turn_active && live.status == Some(ConnectionStatus::Connected))
+            .await;
+    }
+
     /// Fold events in until `done` holds, failing with what was seen if it
     /// does not within ten seconds.
     async fn until(&mut self, what: &str, done: impl Fn(&Live) -> bool) {
@@ -124,6 +132,7 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
 
         // Turn 2: the same, refused.
         let before = session.live.items.len();
+        session.ready().await;
         core.prompt(&connection, "再写一次".into(), Some(folder), Some(conversation)).await.unwrap();
         session.until("the second permission request", |live| live.permission.is_some()).await;
         let permission = session.live.permission.clone().unwrap();
@@ -136,6 +145,7 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         );
 
         // Turn 3: a long answer, stopped by the user.
+        session.ready().await;
         core.prompt(&connection, "slow".into(), Some(folder), Some(conversation)).await.unwrap();
         session
             .until("streamed text", |live| {
@@ -152,6 +162,7 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         assert!(stopped.elapsed() < Duration::from_secs(3), "stopping took {:?}", stopped.elapsed());
 
         // Turn 4: the agent fails the prompt; the session says so and lives on.
+        session.ready().await;
         core.prompt(&connection, "fail".into(), Some(folder), Some(conversation)).await.unwrap();
         session.until("the failure", |live| live.error.is_some()).await;
         session.until("the end of turn 4", |live| !live.turn_active).await;
@@ -203,12 +214,14 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         core.respond_permission(&connection, &permission.request_id, "allow").await.unwrap();
         session.until("the end of the resumed turn", |live| !live.turn_active && live.items.last() == Some(&said("写好了。"))).await;
         assert_eq!(core.sidebar().await.unwrap().conversations.len(), 1, "still one conversation");
+        session.ready().await;
         core.prompt(&connection, "which model?".into(), Some(folder), Some(conversation)).await.unwrap();
         session.until("the agent to name its model", |live| live.items.last() == Some(&said("model=smart"))).await;
 
         // One tool of each kind: each card gets the part of the input its
         // kind is about, and the whole of the output.
         let before = session.live.items.len();
+        session.ready().await;
         core.prompt(&connection, "run the tools".into(), Some(folder), Some(conversation)).await.unwrap();
         session.until("the tools", |live| !live.turn_active && live.items.last() == Some(&said("四个工具都跑完了。"))).await;
         let tools: Vec<(&ToolInput, Option<&str>)> = session.live.items[before..]

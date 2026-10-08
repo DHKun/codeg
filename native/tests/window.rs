@@ -120,6 +120,17 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     );
     assert!(view.update(cx, |view, _| view.permission_options().is_empty()));
 
+    // The thinking is one line until it is clicked, and so is a tool card's
+    // output beyond its first lines; clicking again closes them.
+    assert!(matches!(transcript[1], Item::Thinking { .. }));
+    drive(cx, window, |window, cx| {
+        window.click(("thinking", 1usize), cx);
+        window.click(("tool", 3usize), cx);
+    });
+    assert_eq!(view.update(cx, |view, _| (view.is_opened(1), view.is_opened(3))), (true, true));
+    drive(cx, window, |window, cx| window.click(("thinking", 1usize), cx));
+    assert_eq!(view.update(cx, |view, _| (view.is_opened(1), view.is_opened(3))), (false, true));
+
     // The next prompt goes out on Enter; Shift+Enter is a line break.
     drive(cx, window, |window, cx| {
         window.click("composer", cx);
