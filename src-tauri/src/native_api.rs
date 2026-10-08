@@ -64,6 +64,38 @@ pub async fn list_all_conversations(
     .await
 }
 
+/// Start a shell in a pseudo-terminal, the way the web handler
+/// `terminal_spawn` does: with the environment that lets git in it find the
+/// accounts stored in Codeg, plus whatever the caller adds in `extra_env`.
+/// The `terminal` module is private, so its spawn options cannot be named
+/// from outside the crate.
+pub fn spawn_terminal(
+    manager: &crate::terminal::manager::TerminalManager,
+    emitter: &EventEmitter,
+    data_dir: &Path,
+    terminal_id: String,
+    working_dir: String,
+    shell: Option<String>,
+    extra_env: std::collections::HashMap<String, String>,
+) -> Result<String, String> {
+    let mut env = crate::commands::terminal::prepare_credential_env(data_dir).unwrap_or_default();
+    env.extend(extra_env);
+    manager
+        .spawn_with_id(
+            crate::terminal::manager::SpawnOptions {
+                terminal_id,
+                working_dir,
+                owner_window_label: "main".to_string(),
+                shell,
+                initial_command: None,
+                extra_env: Some(env),
+                temp_files: Vec::new(),
+            },
+            emitter.clone(),
+        )
+        .map_err(|error| error.to_string())
+}
+
 /// Rename a conversation, the way the web handler `update_conversation_title`
 /// does: store the title, broadcast the row, and pass the name on to any
 /// chat channel thread bound to it.
