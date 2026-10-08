@@ -29,6 +29,8 @@ are never committed. Needs kdotool and spectacle.
 
   terminal  a plain shell in the terminal panel: colours, wide characters,
             a full-screen program, idle cost, and the process gone on exit
+  changes   the panel of what changed in a folder, against a scratch
+            repository (a screenshot; the logic is in the unit tests)
   long      a made-up conversation of 5000 items scrolled for six seconds,
             windowed and maximised: frames per second and how long the slow
             frames take, against the display's refresh rate
@@ -749,12 +751,47 @@ def check_terminal() -> dict:
     return result
 
 
+def check_changes() -> dict:
+    """The changes panel beside a conversation, against a scratch
+    repository with one file changed and one added."""
+    data, repo = REPO / ".native-work" / "changes-data", REPO / ".native-work" / "changes-repo"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, repo):
+        shutil.rmtree(scratch, ignore_errors=True)
+    repo.mkdir(parents=True)
+    git = lambda *args: subprocess.run(
+        ["git", "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "commit.gpgsign=false", *args],
+        cwd=repo, capture_output=True, text=True, timeout=30, check=True)
+    git("init", "-q")
+    (repo / "main.rs").write_text('fn main() {\n    let name = "world";\n    println!("hello, {name}");\n}\n')
+    (repo / "README.md").write_text("# demo\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "first")
+    (repo / "main.rs").write_text('fn main() {\n    let name = "世界";\n    println!("你好，{name}");\n    done();\n}\n')
+    (repo / "notes.txt").write_text("新加的文件\n第二行\n")
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(repo)], capture_output=True, text=True, timeout=60, check=False)
+
+    run = Run("changes", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=40, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    # A conversation in the repository's folder, with an agent that is
+    # installed nowhere: nothing is started.
+    run.link("codeg://dev/new?folder=1&agent=custom:codeg-missing-agent")
+    time.sleep(0.6)
+    run.link("codeg://dev/changes")
+    time.sleep(1.5)
+    run.screenshot("4-changes.png", shots)
+    result = {"children": len(sh(["pgrep", "-P", str(run.proc.pid)]).split()), "memory_mb": run.memory_mb()}
+    run.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
-          "session": check_session, "long": check_long, "terminal": check_terminal,
+          "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
           "claude": check_claude}
 
 

@@ -44,6 +44,12 @@
 | `2-terminal-less.png` | 全屏程序 `less` 占着屏幕 |
 | `3-terminal-closed.png` | 打 `exit` 之后面板自己关掉 |
 
+### 变更面板（`smoke.py changes`）
+
+| 图 | 内容 |
+|---|---|
+| `4-changes.png` | 会话右边的「变更」面板：一个改过的文件和一个新文件，下面是选中文件的 diff。侧栏顶上是「打开文件夹」，状态栏右边是「变更」「终端」两个开关 |
+
 ### 真实的 Claude Code（`smoke.py claude`，四句很短的话，会用订阅额度）
 
 2026-10-07 跑了一次。

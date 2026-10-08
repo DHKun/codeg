@@ -25,6 +25,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Selectable as _, Siz
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::changes::ChangesView;
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
 use crate::tabs::{TabSet, TabSpec};
 use crate::terminal::{Exited, TerminalView};
@@ -117,6 +118,10 @@ pub struct Shell {
     renaming_since: Instant,
     /// The conversation whose row asks whether it is really to be deleted.
     deleting: Option<i32>,
+    /// The panel beside the conversation that shows what changed in its
+    /// folder, and whether it is shown.
+    changes: Option<Entity<ChangesView>>,
+    changes_shown: bool,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
     terminals: Vec<Entity<TerminalView>>,
@@ -208,6 +213,8 @@ impl Shell {
             renaming: None,
             renaming_since: Instant::now(),
             deleting: None,
+            changes: None,
+            changes_shown: false,
             terminals: Vec::new(),
             front_terminal: 0,
             terminal_shown: false,
@@ -422,6 +429,7 @@ impl Shell {
         self.closing = None;
         self.fill_front_tab_soon(cx);
         self.save_tabs(cx);
+        self.sync_changes(false, cx);
         cx.notify();
     }
 
@@ -707,6 +715,42 @@ impl Shell {
         .detach();
     }
 
+    // ---- changes -----------------------------------------------------------
+
+    /// The directory the conversation in front works in.
+    fn front_directory(&self) -> Option<String> {
+        let folder = self.tabs.active_tab()?.spec.folder_id;
+        self.sidebar.folders.iter().find(|detail| detail.id == folder).map(|detail| detail.path.clone())
+    }
+
+    /// Show or hide the panel of what changed in the front conversation's folder.
+    pub fn toggle_changes(&mut self, cx: &mut Context<Self>) {
+        self.changes_shown = !self.changes_shown;
+        if self.changes_shown {
+            self.sync_changes(true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Point the panel at the folder in front, and have it ask git again
+    /// when `refresh` says something may have changed there.
+    fn sync_changes(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        if !self.changes_shown {
+            return;
+        }
+        let Some(core) = self.core.clone() else { return };
+        let catalog = self.catalog.clone();
+        let panel = self.changes.get_or_insert_with(|| cx.new(|_| ChangesView::new(core, catalog))).clone();
+        let directory = self.front_directory();
+        panel.update(cx, |panel, cx| {
+            let same = panel.root() == directory.as_deref();
+            panel.set_root(directory, cx);
+            if same && refresh {
+                panel.refresh(cx);
+            }
+        });
+    }
+
     // ---- terminals ---------------------------------------------------------
 
     /// Show the terminal panel, starting a shell if none is running; or hide it.
@@ -880,7 +924,9 @@ impl Shell {
                     self.save_tabs(cx);
                 }
             }
-            ConversationEvent::Settled | ConversationEvent::Changed => {}
+            // A turn is over: the agent may have changed files.
+            ConversationEvent::Settled => self.sync_changes(true, cx),
+            ConversationEvent::Changed => {}
         }
         // The tab shows whether its conversation is working or waiting.
         cx.notify();
@@ -906,6 +952,7 @@ impl Shell {
             DevCommand::Pin { .. } => "pin",
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
+            DevCommand::Changes => "changes",
             DevCommand::OpenFolder(_) => "open-folder",
             DevCommand::Terminal(_) => "terminal",
             DevCommand::CloseTerminal(_) => "close-terminal",
@@ -948,6 +995,7 @@ impl Shell {
                 .detach();
                 cx.notify();
             }
+            DevCommand::Changes => self.toggle_changes(cx),
             DevCommand::OpenFolder(path) => self.open_folder(path, cx),
             DevCommand::Terminal(None) => self.toggle_terminal(cx),
             DevCommand::Terminal(shell) => self.new_terminal(shell, cx),
@@ -1076,6 +1124,10 @@ impl Shell {
             for view in self.tabs.tabs().iter().filter_map(|tab| tab.content.clone()) {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, window, cx));
+            }
+            if let Some(panel) = &self.changes {
+                let catalog = self.catalog.clone();
+                panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
             }
         }
         cx.notify();
@@ -1552,6 +1604,16 @@ impl Shell {
             .children(self.notice.clone())
             .child(div().flex_1())
             .child(
+                div().id("changes-toggle").test_support().child(
+                    Button::new("changes-toggle")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.changes_shown)
+                        .label(self.t("Folder.auxPanel.tabs.changes"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
+                ),
+            )
+            .child(
                 div().id("terminal-toggle").test_support().child(
                     Button::new("terminal-toggle")
                         .ghost()
@@ -1571,6 +1633,14 @@ impl Render for Shell {
         let page = match self.page {
             Page::Conversations => self.render_conversation(cx),
             Page::Settings => self.render_settings(cx),
+        };
+        // The conversation with what changed in its folder beside it.
+        let page = match self.changes.clone().filter(|_| self.changes_shown && self.page == Page::Conversations) {
+            Some(panel) => h_resizable("page-and-changes")
+                .child(resizable_panel().child(div().size_full().overflow_hidden().child(page)))
+                .child(resizable_panel().size(px(420.)).size_range(px(260.)..px(900.)).child(panel))
+                .into_any_element(),
+            None => page,
         };
         v_flex()
             .size_full()
@@ -2021,6 +2091,100 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         cx.run_until_parked();
         assert_eq!(shell.update(cx, |shell, _| shell.sidebar.folders.len()), 1);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// The changes panel against a real repository: a file changed and a
+    /// file added show up with their changes, a folder that is no
+    /// repository says so, and the panel follows the conversation in front.
+    #[gpui_kit::test]
+    fn the_changes_panel_shows_what_git_says_changed_in_the_front_folder(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+
+        // A repository with one commit, then a change and a new file; and a plain directory.
+        let (repo, plain) = (dir.path().join("repo"), dir.path().join("plain"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"你好\");\n}\n").unwrap();
+        std::fs::write(repo.join("新文件.txt"), "第一行\n第二行\n").unwrap();
+
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let mut ids = Vec::new();
+            for (path, title) in [(&repo, "在仓库里"), (&plain, "不在仓库里")] {
+                let folder = folder_service::add_folder(conn, path.to_str().unwrap()).await.unwrap().id;
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 2);
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+
+        shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        let panel = shell.update(cx, |shell, _| shell.changes.clone()).expect("the panel");
+        let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&crate::changes::ChangesView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !panel.update(cx, |panel, _| done(panel)) {
+                assert!(Instant::now() < deadline, "waiting for {what}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(cx, "the changes", &|panel| panel.changes().len() == 2 && !panel.diff_rows().is_empty());
+        let (changes, diff) = panel.update(cx, |panel, _| (panel.changes().to_vec(), panel.diff_rows().to_vec()));
+        assert_eq!(
+            changes.iter().map(|change| (change.status.as_str(), change.file.as_str())).collect::<Vec<_>>(),
+            [("M", "main.rs"), ("??", "新文件.txt")]
+        );
+        // The first file's change is shown without being asked for.
+        use crate::changes::LineKind;
+        let texts = |kind: LineKind, rows: &[crate::changes::DiffRow]| {
+            rows.iter().filter(|row| row.kind == kind).map(|row| row.text.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(LineKind::Removed, &diff), ["-    println!(\"hi\");"]);
+        assert_eq!(texts(LineKind::Added, &diff), ["+    println!(\"你好\");"]);
+
+        // Clicking the new file shows its content as the change.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("change", 1usize), cx);
+        })
+        .unwrap();
+        settle(cx, "the new file", &|panel| panel.diff_rows().iter().any(|row| row.text.as_ref() == "+第一行"));
+
+        // The other conversation's folder is no repository: the panel follows and says so.
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        settle(cx, "the other folder", &|panel| panel.root() == plain.to_str() && !panel.is_loading());
+        assert!(!panel.update(cx, |panel, _| panel.is_repository()));
+        assert!(panel.update(cx, |panel, _| panel.changes().is_empty()));
+
+        // Back to the repository after the change was undone: nothing but the new file.
+        std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        settle(cx, "the repository again", &|panel| panel.root() == repo.to_str() && panel.changes().len() == 1);
+        assert!(panel.update(cx, |panel, _| panel.is_repository()));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

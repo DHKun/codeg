@@ -178,6 +178,13 @@ pub struct Attached {
     pub events: broadcast::Receiver<Arc<EventEnvelope>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitError {
+    /// The folder is not in a git repository: nothing to show, not a fault.
+    NotARepository,
+    Other(String),
+}
+
 /// Why a session could not be started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
@@ -616,6 +623,26 @@ impl Core {
     pub fn terminal_snapshot(&self, id: &str) -> (String, u64) {
         let snapshot = self.state.terminal_manager.snapshot(id);
         (snapshot.data, snapshot.seq)
+    }
+
+    /// The files that differ from the last commit in the repository at
+    /// `root`, as `(status, path)`: git's own short status.
+    pub async fn git_changes(&self, root: String) -> Result<Vec<(String, String)>, GitError> {
+        codeg_lib::commands::folders::git_status(root, Some(true))
+            .await
+            .map(|entries| entries.into_iter().map(|entry| (entry.status.trim().to_string(), entry.file)).collect())
+            // The error's code is of a type in a private module of the
+            // core: it can be looked at, not named. A test holds this to
+            // what the core calls it.
+            .map_err(|error| match format!("{:?}", error.code).as_str() {
+                "NotAGitRepository" => GitError::NotARepository,
+                _ => GitError::Other(error.to_string()),
+            })
+    }
+
+    /// The change to one file since the last commit, as a unified diff.
+    pub async fn git_diff(&self, root: String, file: String) -> Result<String, String> {
+        codeg_lib::commands::folders::git_diff(root, Some(file)).await.map_err(|error| error.to_string())
     }
 
     /// Add the directory at `path` to the folders conversations are started

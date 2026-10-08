@@ -162,7 +162,7 @@
 | 3.3 | 多文件夹工作区（文件夹链接） | `layout/workspace-folder-dialog` | `list_folder_links` 等 6 个 | `folder://links-changed` | — | 未开始 |
 | 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；没有拖动排序、固定、右键菜单、快捷键 |
 | 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 未开始 |
-| 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 未开始 |
+| 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 进行中。右侧面板只有「变更」一项；文件树、Git 日志、会话详情没做 |
 | 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 未开始 |
 | 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 未开始 |
@@ -193,8 +193,8 @@
 | 5.2 | 工作区状态流（文件变化实时刷新） | `lib/` | `start_workspace_state_stream`、`get_workspace_snapshot` | `folder://workspace-state-event` | — | 未开始 |
 | 5.3 | 代码查看与编辑、保存、外部修改冲突 | `files/file-document-view`、`file-workspace-panel`、`external-conflict-dialog` | `read_file_for_edit`、`read_file_preview`、`save_file_content`、`save_file_copy` | — | 代码编辑器 | 未开始 |
 | 5.4 | 图片、Markdown、HTML、office 文档预览 | `files/image-preview`、`markdown-document-preview`、`html-preview`、`office-preview` | `read_file_base64`、`officecli_render_html`、`start_office_watch` | — | 图片；HTML 和 office 要走浏览器辅助进程 | 未开始 |
-| 5.5 | diff 查看：并排、统一、图片 | `diff/` | `git_diff`、`git_diff_with_branch`、`git_show_diff`、`git_show_file` | — | diff 视图 | 未开始 |
-| 5.6 | Git 改动列表、暂存、回滚文件 | `layout/aux-panel-git-changes-tab` | `git_status`、`git_add_files`、`git_rollback_file`、`git_is_tracked` | — | — | 未开始 |
+| 5.5 | diff 查看：并排、统一、图片 | `diff/` | `git_diff`、`git_diff_with_branch`、`git_show_diff`、`git_show_file` | — | diff 视图 | 进行中。统一格式的 diff，红绿着色，虚拟列表；没有并排、图片对比、语法高亮、与分支对比 |
+| 5.6 | Git 改动列表、暂存、回滚文件 | `layout/aux-panel-git-changes-tab` | `git_status`、`git_add_files`、`git_rollback_file`、`git_is_tracked` | — | — | 进行中。改动文件列表和状态，自动跟随最前面的会话、回合结束自动刷新；暂存、回滚没做 |
 | 5.7 | 提交 | `layout/commit-dialog`、`app/commit` | `git_commit`、`git_current_user` | `folder://git-commit-succeeded` | — | 未开始 |
 | 5.8 | 推送、拉取、抓取 | `layout/push-workspace`、`app/push` | `git_push`、`git_push_info`、`git_pull`、`git_fetch` | `folder://git-push-succeeded`、`push://retarget-branch` | — | 未开始 |
 | 5.9 | 分支：切换、新建、删除、工作树 | `layout/branch-dropdown`、`branch-selector-list`、`shared/branch-picker` | `git_list_branches`、`git_checkout`、`git_new_branch`、`git_delete_branch`、`git_worktree_add`、`git_remove_worktree` | `folder://git-branch-changed` | — | 未开始 |

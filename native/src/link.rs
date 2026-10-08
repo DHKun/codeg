@@ -59,6 +59,8 @@ pub enum DevCommand {
     Delete(i32),
     /// Type into the list's search box.
     Search(String),
+    /// Show or hide the panel of what changed in the front conversation's folder.
+    Changes,
     /// Add the directory at this path to the folders.
     OpenFolder(std::path::PathBuf),
     /// Show the terminal panel (starting a shell if there is none), or hide
@@ -98,6 +100,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "pin" => Some(DevCommand::Pin { id: value("id")?.parse().ok()?, on: value("on").as_deref() != Some("0") }),
         "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
         "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
+        "changes" => Some(DevCommand::Changes),
         "open-folder" => value("path").map(|path| DevCommand::OpenFolder(path.into())),
         "terminal" => Some(DevCommand::Terminal(value("shell"))),
         "close-terminal" => value("index")?.parse().ok().map(DevCommand::CloseTerminal),
