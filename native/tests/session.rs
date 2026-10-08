@@ -15,9 +15,11 @@ use codeg_lib::acp::types::ConnectionStatus;
 use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{items_from_turns, Item};
 use codeg_native::core::{Attached, ConnectError, Core, Selector};
+use codeg_lib::acp::types::PromptInputBlock;
 use codeg_native::live::{selected_name, Live};
+use codeg_native::picture;
 use codeg_native::tool::ToolInput;
-use common::{register_fake_agent, register_missing_agent, said, Sandbox};
+use common::{register_fake_agent, register_missing_agent, said, Sandbox, PIXEL};
 
 /// A session as the window holds it: the reducer, fed from the stream.
 struct Session {
@@ -104,7 +106,7 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         assert_eq!(
             session.live.items[..3],
             [
-                Item::User { text: "写个文件".into(), images: 0 },
+                Item::User { text: "写个文件".into(), images: vec![] },
                 Item::Thinking { text: "先写个文件。".into() },
                 Item::Assistant { markdown: "好的，我来写入 notes.txt。".into() },
             ]
@@ -208,7 +210,7 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         let linked = core.prompt(&connection, "接着写".into(), Some(folder), Some(conversation)).await.unwrap();
         assert!(linked.is_none() || linked == Some(conversation), "no second row: {linked:?}");
         session.until("the permission request after resuming", |live| live.permission.is_some()).await;
-        assert_eq!(session.live.items[0], Item::User { text: "接着写".into(), images: 0 }, "no replayed history");
+        assert_eq!(session.live.items[0], Item::User { text: "接着写".into(), images: vec![] }, "no replayed history");
         assert_eq!(session.live.session_id.as_deref(), Some(session_id.as_str()), "the same session");
         let permission = session.live.permission.clone().unwrap();
         core.respond_permission(&connection, &permission.request_id, "allow").await.unwrap();
@@ -242,6 +244,21 @@ fn a_conversation_with_a_scripted_agent_runs_from_connect_to_disconnect() {
         assert_eq!(found.map(|output| output.lines().count()), Some(2));
         assert!(matches!(edit, ToolInput::Edit { path, removed, added }
             if path.as_ref() == "/w/src/main.rs" && removed.contains("hi") && added.contains("你好")));
+
+        // A prompt with an image: the agent gets it, and so does the transcript.
+        session.ready().await;
+        assert_eq!(session.live.accepts_images, Some(true));
+        let pixel = picture::from_base64(PIXEL, "image/png").unwrap();
+        let before = session.live.items.len();
+        let blocks = vec![picture::to_block(&pixel), PromptInputBlock::Text { text: "看图".into() }];
+        core.prompt_blocks(&connection, blocks, Some(folder), Some(conversation)).await.unwrap();
+        session.until("the agent to see the image", |live| live.items.last() == Some(&said("收到 1 张图片（image/png）"))).await;
+        assert!(
+            matches!(&session.live.items[before], Item::User { text, images }
+                if text.as_ref() == "看图" && images.len() == 1 && images[0].bytes == pixel.bytes),
+            "the image is in the transcript: {:?}",
+            session.live.items[before]
+        );
 
         core.disconnect(&connection).await;
         let deadline = Instant::now() + Duration::from_secs(5);

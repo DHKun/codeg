@@ -8,11 +8,12 @@
 //! are there to be set before the first prompt.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo, SessionConfigKindInfo};
+use codeg_lib::acp::types::{ConnectionStatus, PermissionOptionInfo, PromptInputBlock, SessionConfigKindInfo};
 use codeg_lib::acp::EventEnvelope;
 use codeg_lib::models::message::{ContentBlock, MessageTurn, TurnRole};
 use codeg_lib::models::AgentType;
@@ -27,6 +28,7 @@ use gpui_kit::*;
 use crate::core::{Attached, ConnectError, Core, Selector};
 use crate::i18n::Catalog;
 use crate::live::{selected_name, Live};
+use crate::picture;
 use crate::tool::{self, DiffLine, ToolInput};
 
 /// Lines of a tool's input and output shown before the rest is cut, and
@@ -42,7 +44,7 @@ const THINKING_LINES: usize = 6;
 /// One thing to draw in the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    User { text: SharedString, images: usize },
+    User { text: SharedString, images: Vec<Arc<Image>> },
     Assistant { markdown: SharedString },
     Thinking { text: SharedString },
     /// `output` is everything the tool returned; how much of it is shown is
@@ -57,7 +59,7 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
     for turn in turns {
-        let mut images = 0;
+        let mut images: Vec<Arc<Image>> = Vec::new();
         let mut texts: Vec<&str> = Vec::new();
         for block in &turn.blocks {
             match block {
@@ -67,7 +69,9 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
                     }
                 }
                 ContentBlock::Text { text } => texts.push(text),
-                ContentBlock::Image { .. } | ContentBlock::ImageGeneration { .. } => images += 1,
+                ContentBlock::Image { data, mime_type, .. } => images.extend(picture::from_base64(data, mime_type)),
+                // Shown with the tool call that made them; not yet.
+                ContentBlock::ImageGeneration { .. } => {}
                 ContentBlock::Thinking { text } => {
                     if !text.trim().is_empty() {
                         items.push(Item::Thinking { text: text.clone().into() });
@@ -107,7 +111,7 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
             }
         }
         let text = texts.join("\n").trim().to_string();
-        if !text.is_empty() || images > 0 {
+        if !text.is_empty() || !images.is_empty() {
             match turn.role {
                 TurnRole::User => items.push(Item::User { text: text.into(), images }),
                 TurnRole::System => items.push(Item::System { text: text.into() }),
@@ -189,6 +193,13 @@ enum Incoming {
     Closed,
 }
 
+/// A prompt on its way out: what was typed, and the images attached to it.
+#[derive(Clone, Debug, Default)]
+struct Outgoing {
+    text: String,
+    images: Vec<Arc<Image>>,
+}
+
 /// The assistant text being streamed, parsed as it grows instead of from
 /// the start on every chunk.
 struct Streaming {
@@ -221,11 +232,13 @@ pub struct ConversationView {
     composer: Entity<TextareaState>,
     phase: Phase,
     connection: Option<Connection>,
+    /// Images waiting to go out with the next prompt.
+    attachments: Vec<Arc<Image>>,
     /// Sent before the session was up; goes out as soon as it is.
-    queued: Option<String>,
+    queued: Option<Outgoing>,
     /// A prompt that could not be sent after all, on its way back into the
     /// composer rather than lost.
-    returned: Option<String>,
+    returned: Option<Outgoing>,
     /// Something the view itself could not do (connect, send, answer).
     failure: Option<SharedString>,
     /// The tool cards the user opened to see all of, by place in the list.
@@ -277,6 +290,7 @@ impl ConversationView {
             composer,
             phase: Phase::Idle,
             connection: None,
+            attachments: Vec::new(),
             queued: None,
             returned: None,
             failure: None,
@@ -406,21 +420,33 @@ impl ConversationView {
         }
     }
 
-    /// Send `text` as the next prompt, opening the session first if there is
-    /// none. Returns whether it was taken: not while a turn is running.
+    /// Send `text`, with the images attached, as the next prompt, opening
+    /// the session first if there is none. Returns whether it was taken: not
+    /// while a turn is running, and not with images the agent cannot take.
     pub fn submit(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         let text = text.trim().to_string();
-        if text.is_empty() || self.is_busy() {
+        if (text.is_empty() && self.attachments.is_empty()) || self.is_busy() {
             return false;
         }
+        if !self.attachments.is_empty() && self.live.accepts_images == Some(false) {
+            let agent = self.subject.agent.to_string();
+            let refused = self.catalog.tf(
+                "Folder.chat.acpConnections.backendErrors.imageDropped",
+                &[("agent", agent.as_str().into())],
+            );
+            self.failure = Some(refused.into());
+            cx.notify();
+            return false;
+        }
+        let outgoing = Outgoing { text, images: std::mem::take(&mut self.attachments) };
         self.failure = None;
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
         if self.is_connected() {
-            self.prompt(text, cx);
+            self.prompt(outgoing, cx);
         } else {
             // Goes out when the session is up. One may be on its way already.
-            self.queued = Some(text);
+            self.queued = Some(outgoing);
             let open = self.connection.is_some() && self.live.status != Some(ConnectionStatus::Disconnected);
             if !open && self.phase != Phase::Connecting {
                 self.connect(cx);
@@ -428,6 +454,56 @@ impl ConversationView {
         }
         cx.notify();
         true
+    }
+
+    /// Attach an image to the next prompt.
+    pub fn attach(&mut self, image: Arc<Image>, cx: &mut Context<Self>) {
+        self.attachments.push(image);
+        cx.notify();
+    }
+
+    /// How many images are attached to the next prompt.
+    pub fn attachment_count(&self) -> usize {
+        self.attachments.len()
+    }
+
+    /// Take the images on the clipboard, as pasting into the composer does.
+    /// Returns whether there were any: text is left to the composer.
+    fn take_clipboard_images(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let before = self.attachments.len();
+        self.attachments.extend(item.entries().iter().filter_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(Arc::new(image.clone())),
+            _ => None,
+        }));
+        cx.notify();
+        self.attachments.len() > before
+    }
+
+    /// Attach the image files among `paths`. Other files are left out: they
+    /// are attached by reference, which this build does not do yet.
+    pub fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let read = cx.background_executor().spawn(async move {
+                paths.iter().filter_map(|path| picture::from_file(path)).collect::<Vec<_>>()
+            });
+            let images = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.attachments.extend(images);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ask for image files to attach.
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                let _ = this.update(cx, |this, cx| this.attach_files(paths, cx));
+            }
+        })
+        .detach();
     }
 
     /// Open the session without sending anything, to set its selectors first.
@@ -645,8 +721,8 @@ impl ConversationView {
             cx.emit(ConversationEvent::Linked(id));
         }
         if self.live.status == Some(ConnectionStatus::Connected) {
-            if let Some(text) = self.queued.take() {
-                self.prompt(text, cx);
+            if let Some(outgoing) = self.queued.take() {
+                self.prompt(outgoing, cx);
             }
         }
         if was_active && !self.live.turn_active {
@@ -704,14 +780,18 @@ impl ConversationView {
         self.connection = None;
     }
 
-    fn prompt(&mut self, text: String, cx: &mut Context<Self>) {
+    fn prompt(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
         let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
         let core = self.core.clone();
         let (folder, conversation) = (self.subject.folder_id, self.subject.conversation_id);
+        let mut blocks: Vec<PromptInputBlock> = outgoing.images.iter().map(|image| picture::to_block(image)).collect();
+        if !outgoing.text.is_empty() {
+            blocks.push(PromptInputBlock::Text { text: outgoing.text });
+        }
         cx.spawn(async move |this, cx| {
             let sent = core.spawn({
                 let core = core.clone();
-                async move { core.prompt(&id, text, Some(folder), conversation).await }
+                async move { core.prompt_blocks(&id, blocks, Some(folder), conversation).await }
             });
             let result = match sent.await {
                 Ok(result) => result,
@@ -841,10 +921,12 @@ impl ConversationView {
                 .bg(theme.accent)
                 // What the user typed, as typed: line breaks kept, Markdown
                 // syntax not interpreted.
-                .child(div().child(text.clone()))
-                .when(*images > 0, |bubble| {
-                    bubble.child(div().text_xs().text_color(theme.muted_foreground).child(format!("🖼 × {images}")))
+                .when(!images.is_empty(), |bubble| {
+                    bubble.child(h_flex().gap_2().flex_wrap().children(
+                        images.iter().map(|image| img(image.clone()).max_h(px(200.)).max_w(px(360.)).rounded_md()),
+                    ))
                 })
+                .when(!text.is_empty(), |bubble| bubble.child(div().child(text.clone())))
                 .into_any_element(),
             Item::Assistant { markdown } => {
                 let view = match streaming {
@@ -1349,12 +1431,56 @@ impl ConversationView {
             .border_t_1()
             .border_color(cx.theme().border)
             // Sent, and waiting for the session to come up.
-            .children(self.queued.clone().map(|text| {
-                div().p_3().rounded_lg().bg(cx.theme().accent).opacity(0.6).text_sm().child(clip(&text, 4))
+            .children(self.queued.as_ref().map(|outgoing| {
+                let pictures = (!outgoing.images.is_empty()).then(|| format!("🖼 × {}", outgoing.images.len()));
+                v_flex()
+                    .gap_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(cx.theme().accent)
+                    .opacity(0.6)
+                    .text_sm()
+                    .children(pictures)
+                    .child(clip(&outgoing.text, 4))
             }))
             .children(self.render_install(cx))
             .children(self.render_permission(cx))
-            .child(div().id("composer").test_support().child(Textarea::new(&self.composer)))
+            .when(!self.attachments.is_empty(), |column| {
+                column.child(h_flex().gap_2().flex_wrap().children(self.attachments.iter().enumerate().map(
+                    |(index, image)| {
+                        h_flex()
+                            .items_start()
+                            .child(img(image.clone()).size(px(64.)).rounded_md())
+                            .child(
+                                div().id(SharedString::from(format!("attachment-remove-{index}"))).test_support().child(
+                                    Button::new(("attachment-remove", index)).ghost().xsmall().label("×").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            if index < this.attachments.len() {
+                                                this.attachments.remove(index);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                                ),
+                            )
+                    },
+                )))
+            })
+            .child(
+                div()
+                    .id("composer")
+                    .test_support()
+                    // Image files dragged in from a file manager.
+                    .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
+                        this.attach_files(dropped.paths().to_vec(), cx);
+                    }))
+                    .child(Textarea::new(&self.composer).on_paste({
+                        let view = cx.entity().downgrade();
+                        // Images are taken here; anything else falls through
+                        // to the ordinary paste of text.
+                        move |item, _, cx| view.update(cx, |this, cx| this.take_clipboard_images(item, cx)).unwrap_or(false)
+                    })),
+            )
             .child(
                 h_flex()
                     .gap_3()
@@ -1373,6 +1499,11 @@ impl ConversationView {
                         )
                     })
                     .child(h_flex().flex_1().min_w_0().gap_1().flex_wrap().children(self.render_selectors(cx)))
+                    .child(
+                        div().id("attach-button").test_support().child(
+                            Button::new("attach").ghost().xsmall().label("📎").on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                        ),
+                    )
                     .child(button),
             )
     }
@@ -1392,7 +1523,9 @@ impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A prompt that could not be sent goes back where it was typed, in
         // front of whatever has been typed since.
-        if let Some(text) = self.returned.take() {
+        if let Some(Outgoing { text, mut images }) = self.returned.take() {
+            images.append(&mut self.attachments);
+            self.attachments = images;
             self.composer.update(cx, |state, cx| {
                 let typed = state.value().to_string();
                 let both = if typed.trim().is_empty() { text } else { format!("{text}\n{typed}") };
@@ -1475,7 +1608,7 @@ mod tests {
         assert_eq!(
             items,
             [
-                Item::User { text: "列出文件".into(), images: 0 },
+                Item::User { text: "列出文件".into(), images: vec![] },
                 Item::Thinking { text: "先看目录".into() },
                 Item::Assistant { markdown: "我来看一下。".into() },
                 Item::Tool {

@@ -422,12 +422,23 @@ impl Core {
         folder_id: Option<i32>,
         conversation_id: Option<i32>,
     ) -> Result<Option<i32>, String> {
+        self.prompt_blocks(connection_id, vec![PromptInputBlock::Text { text }], folder_id, conversation_id).await
+    }
+
+    /// Send a prompt made of several parts (text, images).
+    pub async fn prompt_blocks(
+        &self,
+        connection_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+    ) -> Result<Option<i32>, String> {
         self.state
             .connection_manager
             .send_prompt_linked_with_message_id(
                 &self.state.db,
                 connection_id,
-                vec![PromptInputBlock::Text { text }],
+                blocks,
                 folder_id,
                 conversation_id,
                 None,

@@ -124,6 +124,10 @@ fn processes_mentioning(needle: &str) -> Vec<u32> {
     found
 }
 
+/// A 1×1 PNG, as base64.
+pub const PIXEL: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
 pub fn said(text: &str) -> Item {
     Item::Assistant { markdown: text.to_string().into() }
 }

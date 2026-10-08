@@ -45,6 +45,8 @@ pub struct Live {
     /// in force. Both are the agent's to define and can change at any time.
     pub modes: Option<SessionModeStateInfo>,
     pub config_options: Vec<SessionConfigOptionInfo>,
+    /// Whether the agent takes images in a prompt, once it has said.
+    pub accepts_images: Option<bool>,
     tool_at: HashMap<String, usize>,
     /// The kind each tool call was first reported as: its input can arrive
     /// later, and is read for that kind.
@@ -69,6 +71,7 @@ impl Live {
             modes.current_mode_id = current.clone();
         }
         live.config_options = snapshot.config_options.clone().unwrap_or_default();
+        live.accepts_images = snapshot.prompt_capabilities.as_ref().map(|capabilities| capabilities.image);
         live.error = snapshot.last_error.as_ref().map(|error| error.message.clone());
         // The prompt of the turn that is running: its one-shot event is not
         // repeated for whoever attaches later.
@@ -130,6 +133,7 @@ impl Live {
         self.session_id = fresh.session_id.or(self.session_id.take());
         self.modes = fresh.modes;
         self.config_options = fresh.config_options;
+        self.accepts_images = fresh.accepts_images.or(self.accepts_images);
         // No turn is running: what is on screen is all there will ever be.
         if snapshot.live_message.is_none() {
             return;
@@ -229,6 +233,7 @@ impl Live {
                 None => return false,
             },
             AcpEvent::SessionConfigOptions { config_options } => self.config_options = config_options.clone(),
+            AcpEvent::PromptCapabilities { prompt_capabilities } => self.accepts_images = Some(prompt_capabilities.image),
             AcpEvent::Error { message, .. } => {
                 self.close_streams();
                 self.turn_active = false;
@@ -247,7 +252,13 @@ impl Live {
                 UserMessageBlock::Image { .. } => None,
             })
             .collect();
-        let images = blocks.iter().filter(|block| matches!(block, UserMessageBlock::Image { .. })).count();
+        let images = blocks
+            .iter()
+            .filter_map(|block| match block {
+                UserMessageBlock::Image { data, mime_type } => crate::picture::from_base64(data, mime_type),
+                UserMessageBlock::Text { .. } => None,
+            })
+            .collect();
         self.close_streams();
         self.touch(self.items.len());
         self.items.push(Item::User { text: text.join("\n").into(), images });
@@ -401,7 +412,7 @@ mod tests {
         assert_eq!(
             live.items,
             [
-                Item::User { text: "跑一下测试".into(), images: 0 },
+                Item::User { text: "跑一下测试".into(), images: vec![] },
                 Item::Thinking { text: "先看配置".into() },
                 // Deltas of one stretch of text are one item …
                 Item::Assistant { markdown: "好的，我来跑。".into() },
@@ -501,7 +512,7 @@ mod tests {
 
         assert_eq!(live.items.len(), 5);
         assert_eq!(live.items[1], Item::Assistant { markdown: "第一轮的回答".into() });
-        assert_eq!(live.items[2], Item::User { text: "第二问".into(), images: 0 });
+        assert_eq!(live.items[2], Item::User { text: "第二问".into(), images: vec![] });
         assert_eq!(live.items[3], Item::Assistant { markdown: "只收到一半，现在完整了".into() });
         assert!(live.turn_active);
         assert_eq!((live.conversation_id, live.take_changed()), (Some(7), Some(2)));

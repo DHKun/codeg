@@ -15,7 +15,8 @@ use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{ConversationView, Item, Subject};
 use codeg_native::core::{Core, Selector};
 use codeg_native::i18n::{Catalog, Locale};
-use common::{register_fake_agent, said, Sandbox};
+use codeg_native::picture;
+use common::{register_fake_agent, said, Sandbox, PIXEL};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
 
@@ -107,7 +108,7 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     // The composer was emptied, and the conversation has its row.
     let (id, transcript) = view.update(cx, |view, _| (view.conversation_id(), view.transcript()));
     assert!(id.is_some());
-    assert_eq!(transcript[0], Item::User { text: "写个文件".into(), images: 0 });
+    assert_eq!(transcript[0], Item::User { text: "写个文件".into(), images: vec![] });
 
     // Allow the tool call.
     drive(cx, window, |window, cx| window.click("permission-allow", cx));
@@ -144,7 +145,7 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     });
     assert_eq!(
         view.update(cx, |view, _| view.transcript()[5].clone()),
-        Item::User { text: "slow\nplease".into(), images: 0 }
+        Item::User { text: "slow\nplease".into(), images: vec![] }
     );
     // While it runs, the send button is the stop button.
     let stopped = Instant::now();
@@ -164,6 +165,36 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     });
     until(cx, &view, "the agent to name its model", |view| view.transcript().last() == Some(&said("model=smart")));
     until(cx, &view, "that short turn to be over", |view| !view.is_busy());
+
+    // An image on the clipboard is attached by pasting into the composer,
+    // can be taken off again, and goes out with the next prompt.
+    let pixel = picture::from_base64(PIXEL, "image/png").unwrap();
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&pixel));
+    drive(cx, window, |window, cx| {
+        window.click("composer", cx);
+        window.press("ctrl-v", cx);
+    });
+    assert_eq!(view.update(cx, |view, _| view.attachment_count()), 1);
+    drive(cx, window, |window, cx| window.click("attachment-remove-0", cx));
+    assert_eq!(view.update(cx, |view, _| view.attachment_count()), 0);
+    drive(cx, window, |window, cx| {
+        window.click("composer", cx);
+        window.press("ctrl-v", cx);
+        window.input("看图", cx);
+        window.press("enter", cx);
+    });
+    until(cx, &view, "the agent to see the image", |view| {
+        view.transcript().last() == Some(&said("收到 1 张图片（image/png）"))
+    });
+    let transcript = view.update(cx, |view, _| view.transcript());
+    assert!(
+        matches!(&transcript[transcript.len() - 2], Item::User { text, images }
+            if text.as_ref() == "看图" && images.len() == 1),
+        "the image is in the transcript: {:?}",
+        transcript[transcript.len() - 2]
+    );
+    assert_eq!(view.update(cx, |view, _| view.attachment_count()), 0, "sent, so no longer waiting");
+    until(cx, &view, "the image turn to be over", |view| !view.is_busy());
 
     // Closing the window closes the session, and with it the agent.
     drop(view);

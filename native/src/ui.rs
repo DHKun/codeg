@@ -89,9 +89,10 @@ pub struct Shell {
     /// Views that were switched away from in the middle of a turn. They
     /// keep their session until the turn is over, or they are opened again.
     background: Vec<Entity<ConversationView>>,
-    /// What to show next. The view is made at the next frame, when there
-    /// is a window to make it in.
+    /// What to show next. Making its view takes the window, which the
+    /// callers that ask for a conversation do not all have.
     wanted: Option<Subject>,
+    window: AnyWindowHandle,
     /// A conversation asked for before the sidebar had loaded.
     pending_open: Option<i32>,
     scroll: UniformListScrollHandle,
@@ -156,6 +157,7 @@ impl Shell {
             conversation: None,
             background: Vec::new(),
             wanted: None,
+            window: window.window_handle(),
             pending_open,
             scroll: UniformListScrollHandle::new(),
             language: SystemLanguageSettings::default(),
@@ -325,7 +327,7 @@ impl Shell {
             title: summary.title,
             branch: summary.git_branch,
         });
-        cx.notify();
+        self.show_soon(cx);
     }
 
     /// Start a conversation in `folder` that exists once its first prompt
@@ -343,6 +345,22 @@ impl Shell {
             title: None,
             branch: detail.git_branch.clone(),
         });
+        self.show_soon(cx);
+    }
+
+    /// Make the wanted conversation's view as soon as this update is over.
+    ///
+    /// Not left to the next frame: a window that is covered by another gets
+    /// no frames, and a new conversation has a session to open whether or
+    /// not anyone can see it yet.
+    fn show_soon(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.show_wanted(window, cx));
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -402,6 +420,7 @@ impl Shell {
             DevCommand::Install => "install",
             DevCommand::Connect => "connect",
             DevCommand::Select { .. } => "select",
+            DevCommand::Attach(_) => "attach",
         });
         match command {
             DevCommand::New { folder, agent } => {
@@ -419,6 +438,7 @@ impl Shell {
             DevCommand::Stop => self.with_conversation(cx, |view, cx| view.stop(cx)),
             DevCommand::Install => self.with_conversation(cx, |view, cx| view.accept_install(cx)),
             DevCommand::Connect => self.with_conversation(cx, |view, cx| view.connect_now(cx)),
+            DevCommand::Attach(path) => self.with_conversation(cx, |view, cx| view.attach_files(vec![path], cx)),
             DevCommand::Select { id, value } => self.with_conversation(cx, |view, cx| {
                 let selector = view.selector_for(id, value);
                 view.choose(selector, cx);

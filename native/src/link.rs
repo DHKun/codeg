@@ -46,11 +46,14 @@ pub enum DevCommand {
     Connect,
     /// Set one of the agent's selectors (`id=mode` for its modes).
     Select { id: String, value: String },
+    /// Attach the image file at this path, as dropping it on the composer does.
+    Attach(std::path::PathBuf),
 }
 
 /// `codeg://dev/new?folder=3&agent=custom:x`, `codeg://dev/send?text=hi%20there`,
 /// `codeg://dev/permit?option=allow`, `codeg://dev/stop`, `codeg://dev/install`,
-/// `codeg://dev/connect`, `codeg://dev/select?id=model&value=opus`.
+/// `codeg://dev/connect`, `codeg://dev/select?id=model&value=opus`,
+/// `codeg://dev/attach?path=/tmp/shot.png`.
 pub fn dev_command(link: &str) -> Option<DevCommand> {
     let rest = link.strip_prefix("codeg://dev/")?;
     let (verb, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -65,6 +68,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "install" => Some(DevCommand::Install),
         "connect" => Some(DevCommand::Connect),
         "select" => Some(DevCommand::Select { id: value("id")?, value: value("value")? }),
+        "attach" => value("path").map(|path| DevCommand::Attach(path.into())),
         _ => None,
     }
 }
@@ -122,6 +126,10 @@ mod tests {
             Some(DevCommand::Select { id: "model".into(), value: "smart".into() })
         );
         assert_eq!(dev_command("codeg://dev/select?id=model"), None);
+        assert_eq!(
+            dev_command("codeg://dev/attach?path=%2Ftmp%2Fa%20shot.png"),
+            Some(DevCommand::Attach("/tmp/a shot.png".into()))
+        );
         // Not a dev link, an unknown verb, a missing argument.
         assert_eq!(dev_command("codeg://session/3"), None);
         assert_eq!(dev_command("codeg://dev/quit"), None);

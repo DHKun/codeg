@@ -16,7 +16,8 @@ It offers one selector, a model with two values, and a prompt containing
 "model" is answered with the one in force. A prompt containing "tools" runs
 one tool of each common kind (a command, a read, a search, an edit) without
 asking, to show their cards, and one containing "code" is answered with
-code blocks in two languages.
+code blocks in two languages. A prompt with images in it is answered with
+how many there were.
 """
 import json
 import queue
@@ -66,6 +67,12 @@ def run_prompt(request_id, params):
     said = " ".join(block.get("text", "") for block in params.get("prompt", []) if block.get("type") == "text")
     cancelled.clear()
 
+    pictures = [block for block in params.get("prompt", []) if block.get("type") == "image"]
+    if pictures:
+        text(session, f"收到 {len(pictures)} 张图片（{pictures[0].get('mimeType')}）")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
     if "tools" in said:
         calls = [
             ("t-run", "execute", "Run the tests", {"command": "cargo test --lib", "description": "Run the tests"},
@@ -177,7 +184,7 @@ def main():
             send({"jsonrpc": "2.0", "id": request_id, "result": {
                 "protocolVersion": 1,
                 "agentCapabilities": {"loadSession": True,
-                                      "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False}},
+                                      "promptCapabilities": {"image": True, "audio": False, "embeddedContext": False}},
                 "authMethods": [],
             }})
         elif method == "session/new":

@@ -11,5 +11,6 @@ pub mod i18n;
 pub mod instance;
 pub mod link;
 pub mod live;
+pub mod picture;
 pub mod tool;
 pub mod ui;

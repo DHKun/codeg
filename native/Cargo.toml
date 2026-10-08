@@ -51,6 +51,8 @@ serde = { version = "1", features = ["derive"] }
 # Field order as the agents sent it: a tool call's input is shown in that order.
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
+# Images go to and come from the agents as base64.
+base64 = "0.22"
 tracing = "0.1"
 dirs = "6"
 libc = "0.2"
