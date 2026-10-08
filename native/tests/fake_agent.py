@@ -27,10 +27,16 @@ the user has answered. It says what tools there were and what came back.
 A prompt containing "反馈" works on, looking through the same server's
 `check_user_feedback` every so often the way an agent does between steps,
 until the user has left a note; it then says what the note was.
+
+A prompt containing "委托" hands a question ("which model?") to another
+agent through `delegate_to_agent` (to this same scripted agent, under the
+name the server lists it by), waits for it with `get_delegation_status`,
+and says what came back.
 """
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -137,6 +143,35 @@ def run_prompt(request_id, params):
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
+    if "委托" in said:
+        mcp = companion(session)
+        tools = (mcp.call("tools/list", {}).get("result") or {}).get("tools", []) if mcp else []
+        text(session, "工具：" + " ".join(sorted(tool["name"] for tool in tools)) + "\n\n")
+        delegate = next((tool for tool in tools if tool["name"] == "delegate_to_agent"), None)
+        slugs = ((delegate or {}).get("inputSchema", {}).get("properties", {}).get("agent_type", {}).get("enum") or [])
+        target = next((slug for slug in slugs if "fake" in slug), None)
+        if target is None:
+            text(session, "没法委托：" + ("没有这个工具。" if delegate is None else "对象里没有我自己：" + " ".join(slugs)))
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+            return
+        arguments = {"agent_type": target, "task": "which model?"}
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "delegate-1", "title": "mcp__codeg-mcp__delegate_to_agent",
+                         "kind": "other", "status": "in_progress", "rawInput": arguments})
+        started = said_by(mcp.call("tools/call", {"name": "delegate_to_agent", "arguments": arguments,
+                                                  "_meta": {"tool_use_id": "delegate-1"}}))
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "delegate-1", "status": "completed",
+                         "rawOutput": started})
+        task = re.search(r"task_id=([\w-]+)", started)
+        if task is None:
+            text(session, "没有拿到任务号：" + started)
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+            return
+        report = said_by(mcp.call("tools/call", {"name": "get_delegation_status",
+                                                 "arguments": {"task_ids": [task.group(1)], "wait_ms": 20000}}))
+        text(session, "子 agent 的结果：" + report)
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
     if "反馈" in said:
         mcp = companion(session)
         names = sorted(tool["name"] for tool in (mcp.call("tools/list", {}).get("result") or {}).get("tools", [])) if mcp else []
@@ -235,6 +270,10 @@ def run_prompt(request_id, params):
         return
     if "model" in said:
         text(session, f"model={config['model']}")
+        # Not in the same instant as the text: the core may then take the end
+        # of the turn first, and an agent that was handed this as its task
+        # is found to have said nothing.
+        time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
     if "fail" in said:

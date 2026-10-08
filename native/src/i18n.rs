@@ -185,6 +185,11 @@ impl Catalog {
         self.messages.get(key).or_else(|| self.english.get(key)).map(String::as_str)
     }
 
+    /// Whether there is a message for `key` at all.
+    pub fn has(&self, key: &str) -> bool {
+        self.pattern(key).is_some()
+    }
+
     /// The message for `key`. A key nobody translated shows as the key
     /// itself, which is ugly on purpose: it gets noticed.
     pub fn t(&self, key: &str) -> String {

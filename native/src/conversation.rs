@@ -28,7 +28,7 @@ use gpui_kit::*;
 use crate::asking::Asking;
 use crate::core::{Attached, ConnectError, Core, Selector};
 use crate::i18n::Catalog;
-use crate::live::{selected_name, Live};
+use crate::live::{selected_name, Delegation, DelegationOutcome, Live};
 use crate::picture;
 use crate::tool::{self, DiffLine, ToolInput};
 
@@ -163,6 +163,9 @@ pub enum ConversationEvent {
     /// What a tab shows of the conversation changed: whether a turn is
     /// running, whether it waits for the user, its title.
     Changed,
+    /// The user asked to see another conversation: the one an agent that
+    /// was handed work is doing it in.
+    Open(i32),
 }
 
 /// Where the view's own session stands, as far as the view drives it. Once
@@ -1076,6 +1079,28 @@ impl ConversationView {
         self.failure.as_ref().map(|failure| failure.to_string()).or_else(|| self.live.error.clone())
     }
 
+    /// The work this session's agent handed to other agents, as
+    /// `(the conversation it runs in, what was said at the end)`: `None`
+    /// while it runs, and for one that failed the reason.
+    pub fn delegations(&self) -> Vec<(i32, Option<Result<String, String>>)> {
+        self.live
+            .delegations()
+            .into_iter()
+            .map(|delegation| {
+                let outcome = delegation.outcome.as_ref().map(|outcome| match outcome {
+                    DelegationOutcome::Done { said, .. } => Ok(said.as_ref().map(|said| said.to_string()).unwrap_or_default()),
+                    DelegationOutcome::Failed(why) => Err(why.to_string()),
+                });
+                (delegation.child, outcome)
+            })
+            .collect()
+    }
+
+    /// Ask for the conversation an agent that was handed work is doing it in.
+    pub fn open_delegated(&mut self, conversation: i32, cx: &mut Context<Self>) {
+        cx.emit(ConversationEvent::Open(conversation));
+    }
+
     /// The notes of the turn that is running or was last run, and whether
     /// the agent has read each.
     pub fn notes(&self) -> Vec<(String, bool)> {
@@ -1266,7 +1291,15 @@ impl ConversationView {
                 .into_any_element(),
             Item::Tool { name, input, output, failed, done } => {
                 let opened = self.opened.contains(&index);
-                self.render_tool(index, name, input.as_ref(), output.as_ref(), (*failed, *done), opened, cx)
+                let card = self.render_tool(index, name, input.as_ref(), output.as_ref(), (*failed, *done), opened, cx);
+                // A tool call that handed work to another agent: who has
+                // it, how it stands, and the way to its conversation.
+                match index.checked_sub(stored).and_then(|at| self.live.delegation_at(at)) {
+                    Some(delegation) => {
+                        v_flex().gap_1().child(card).child(self.render_delegation(index, delegation, cx)).into_any_element()
+                    }
+                    None => card,
+                }
             }
         };
         div().w_full().px_6().py_2().child(body).into_any_element()
@@ -1643,6 +1676,62 @@ impl ConversationView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Under the tool call that handed work on: the agent that has it, what
+    /// it was asked, how it stands, and what it said at the end.
+    fn render_delegation(&self, index: usize, delegation: &Delegation, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let (state, colour): (SharedString, Hsla) = match &delegation.outcome {
+            None => (self.t("Folder.chat.delegation.status.running"), theme.primary),
+            Some(DelegationOutcome::Done { seconds, .. }) => {
+                (format!("{} · {seconds:.1}s", self.t("Folder.chat.delegation.status.ok")).into(), theme.success)
+            }
+            Some(DelegationOutcome::Failed(why)) => {
+                // The core's code for why, in words where the catalog has them.
+                let key = format!("Folder.chat.delegation.status.err.{why}");
+                let said = match self.catalog.has(&key) {
+                    true => self.t(&key),
+                    false => format!("{} · {why}", self.t("Folder.chat.delegation.status.err.default")).into(),
+                };
+                (said, theme.danger)
+            }
+        };
+        let said = match &delegation.outcome {
+            Some(DelegationOutcome::Done { said: Some(said), .. }) if !said.is_empty() => Some(said.clone()),
+            _ => None,
+        };
+        let child = delegation.child;
+        v_flex()
+            .ml_4()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_none().text_sm().font_weight(FontWeight::MEDIUM).child(delegation.agent.to_string()))
+                    .child(div().flex_none().text_xs().text_color(colour).child(state))
+                    .child(div().flex_1())
+                    .child(
+                        div().id(("delegation-open", index)).test_support().flex_none().child(
+                            Button::new(("delegation-open-button", index))
+                                .ghost()
+                                .xsmall()
+                                .label(self.t("Folder.chat.delegation.openDetail"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_delegated(child, cx))),
+                        ),
+                    ),
+            )
+            .when(!delegation.task.is_empty(), |card| {
+                card.child(div().text_xs().text_color(muted).child(clip(&delegation.task, 3)))
+            })
+            .children(said.map(|said| div().text_sm().child(clip(&said, 8))))
+            .into_any_element()
     }
 
     /// What the user said while the agent worked, and whether it has looked.

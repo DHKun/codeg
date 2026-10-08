@@ -7,8 +7,10 @@
 use std::collections::HashMap;
 
 use codeg_lib::acp::types::{
-    ConnectionStatus, PermissionOptionInfo, SessionConfigKindInfo, SessionConfigOptionInfo, SessionModeStateInfo,
+    ConnectionStatus, DelegationResultSummary, PermissionOptionInfo, SessionConfigKindInfo, SessionConfigOptionInfo,
+    SessionModeStateInfo,
 };
+use codeg_lib::models::AgentType;
 use codeg_lib::acp::{
     AcpEvent, LiveContentBlock, LiveSessionSnapshot, ToolCallOutput, ToolCallState, ToolCallStatus, UserMessageBlock,
 };
@@ -45,6 +47,28 @@ pub struct Note {
     pub read: bool,
 }
 
+/// A piece of work the agent handed to another agent through the
+/// companion's `delegate_to_agent`: it runs in a session and a conversation
+/// of its own, and its result comes back to the tool call it was started by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delegation {
+    /// The conversation the other agent works in.
+    pub child: i32,
+    pub agent: AgentType,
+    /// The start of what it was asked to do.
+    pub task: SharedString,
+    /// `None` while it works.
+    pub outcome: Option<DelegationOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DelegationOutcome {
+    /// It finished; the start of what it said last, when it said anything.
+    Done { seconds: f32, said: Option<SharedString> },
+    /// It did not: the core's code for why (timed out, cancelled, …).
+    Failed(SharedString),
+}
+
 #[derive(Default)]
 pub struct Live {
     pub status: Option<ConnectionStatus>,
@@ -57,6 +81,8 @@ pub struct Live {
     /// Whether this session's agent was given the tool to look for notes
     /// when it was launched: only then is there any point leaving one.
     pub takes_notes: bool,
+    /// What was handed to other agents, by the id of the tool call that did it.
+    delegations: HashMap<String, Delegation>,
     /// A prompt is in flight: between sending it and the turn completing.
     pub turn_active: bool,
     pub error: Option<String>,
@@ -147,6 +173,25 @@ impl Live {
         self.changed_from = Some(self.changed_from.map_or(index, |from| from.min(index)));
     }
 
+    /// The item of a tool call looks different now, if it is on screen yet.
+    fn touch_tool(&mut self, tool_call: &str) {
+        if let Some(at) = self.tool_at.get(tool_call).copied() {
+            self.touch(at);
+        }
+    }
+
+    /// The work handed on by the tool call shown as item `at`, if that is
+    /// what the tool call did.
+    pub fn delegation_at(&self, at: usize) -> Option<&Delegation> {
+        let (id, _) = self.tool_at.iter().find(|(_, item)| **item == at)?;
+        self.delegations.get(id)
+    }
+
+    /// Everything handed on in this session, in no particular order.
+    pub fn delegations(&self) -> Vec<&Delegation> {
+        self.delegations.values().collect()
+    }
+
     /// Whether the last item is assistant text the agent may still add to.
     pub fn streaming_text(&self) -> bool {
         self.streaming_text
@@ -210,6 +255,36 @@ impl Live {
                         read: item.status == FeedbackStatus::Delivered,
                     });
                 }
+            }
+            AcpEvent::DelegationStarted { parent_tool_use_id, child_conversation_id, agent_type, task_preview, .. } => {
+                self.delegations.insert(
+                    parent_tool_use_id.clone(),
+                    Delegation {
+                        child: *child_conversation_id,
+                        agent: *agent_type,
+                        task: task_preview.clone().into(),
+                        outcome: None,
+                    },
+                );
+                self.touch_tool(parent_tool_use_id);
+            }
+            AcpEvent::DelegationCompleted { parent_tool_use_id, child_conversation_id, agent_type, result, .. } => {
+                let outcome = match result {
+                    DelegationResultSummary::Ok { duration_ms, text_preview } => DelegationOutcome::Done {
+                        seconds: *duration_ms as f32 / 1000.0,
+                        said: text_preview.clone().map(Into::into),
+                    },
+                    DelegationResultSummary::Err { error_code } => DelegationOutcome::Failed(error_code.clone().into()),
+                };
+                // The start may have been missed (attached mid-flight): the end says enough.
+                let delegation = self.delegations.entry(parent_tool_use_id.clone()).or_insert_with(|| Delegation {
+                    child: *child_conversation_id,
+                    agent: *agent_type,
+                    task: SharedString::default(),
+                    outcome: None,
+                });
+                delegation.outcome = Some(outcome);
+                self.touch_tool(parent_tool_use_id);
             }
             AcpEvent::FeedbackConsumed { ids, .. } => {
                 for note in self.notes.iter_mut().filter(|note| ids.contains(&note.id)) {

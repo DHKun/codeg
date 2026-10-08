@@ -72,7 +72,7 @@ fn prompts(cx: &mut TestAppContext, view: &Entity<ConversationView>) -> usize {
 }
 
 #[gpui_kit::test]
-fn an_agents_questions_are_answered_and_notes_reach_it_while_it_works(cx: &mut TestAppContext) {
+fn an_agent_asks_is_left_notes_and_hands_work_on_through_the_companion(cx: &mut TestAppContext) {
     // SAFETY: the only test in this process, and nothing has started yet.
     let sandbox = unsafe { Sandbox::enter() };
     // SAFETY: the same; the core has not booted.
@@ -256,6 +256,64 @@ fn an_agents_questions_are_answered_and_notes_reach_it_while_it_works(cx: &mut T
     }
     assert_eq!(prompts(cx, &working), 1, "the note was not sent as a prompt");
     cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    // ---- work handed to another agent ---------------------------------------
+
+    // Switched on at the settings page too; then a third conversation.
+    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+    click(cx, "tools-delegation".into());
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert!(runtime.block_on(core.tool_groups()).delegation);
+    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+    let second = working.clone();
+    shell.update(cx, |shell, cx| shell.new_conversation(folder, Some(agent), cx));
+    until(cx, &shell, "the third conversation", |shell, cx| {
+        shell.front_conversation().is_some_and(|front| front != second && front != first && front.read(cx).is_connected())
+    });
+    let lead = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();
+
+    // The agent hands a question to another agent (another of itself) and waits for it.
+    lead.update(cx, |view, cx| view.submit("委托出去".into(), cx));
+    {
+        let lead = lead.clone();
+        until(cx, &shell, "the work to be handed on", move |_, cx| !lead.read(cx).delegations().is_empty());
+    }
+    let child = lead.update(cx, |view, _| view.delegations()[0].0);
+    {
+        let lead = lead.clone();
+        until(cx, &shell, "the other agent to finish", move |_, cx| lead.read(cx).delegations()[0].1.is_some());
+    }
+    // What it said at the end is on the card of the tool call that started it…
+    let outcome = lead.update(cx, |view, _| view.delegations()[0].1.clone()).unwrap();
+    assert_eq!(outcome.as_ref().map(|said| said.contains("model=fast")), Ok(true), "the other agent's answer; got {outcome:?}");
+    // …and went back to the agent that asked.
+    {
+        let lead = lead.clone();
+        until(cx, &shell, "the lead's turn to end", move |_, cx| !lead.read(cx).is_busy() && lead.read(cx).is_connected());
+    }
+    let said = answers(cx, &lead).join("\n");
+    let report = said.split("子 agent 的结果：").nth(1).unwrap_or_else(|| panic!("the lead reports back; it said {said}"));
+    assert!(report.contains("model=fast"), "the lead was told {report}");
+
+    // The other agent's conversation is not in the list; it opens from the card.
+    until(cx, &shell, "the conversations to be listed", |shell, _| shell.listed_conversations().len() == 3);
+    assert!(!shell.update(cx, |shell, _| shell.listed_conversations()).contains(&child), "a handed-on conversation is not listed");
+    let at = lead.update(cx, |view, _| view.transcript().iter().position(|item| matches!(item, Item::Tool { .. }))).expect("the tool call");
+    click(cx, ("delegation-open", at).into());
+    until(cx, &shell, "the other agent's conversation to open", |shell, _| shell.open_tabs().last() == Some(&Some(child)));
+    {
+        let lead = lead.clone();
+        until(cx, &shell, "its view", move |shell, cx| {
+            shell.front_conversation().is_some_and(|front| front != lead && !front.read(cx).transcript().is_empty())
+        });
+    }
+    let opened = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();
+    let transcript = opened.update(cx, |view, _| view.transcript());
+    assert!(matches!(&transcript[0], Item::User { text, .. } if text.contains("which model?")), "{transcript:?}");
+    assert!(transcript.iter().any(|item| matches!(item, Item::Assistant { markdown } if markdown.contains("model=fast"))), "{transcript:?}");
+    drop(opened);
+    drop(lead);
+    drop(second);
+
     drop(working);
     drop(first);
     drop(tools);

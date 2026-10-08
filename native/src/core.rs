@@ -453,7 +453,10 @@ impl Core {
             &state.db.conn,
             &state.emitter,
             &state.chat_channel_manager,
-            ConversationFilter::default(),
+            // With the conversations of agents that were handed work: the
+            // list does not show them, but they can be opened from the
+            // tool call that started them.
+            ConversationFilter { include_children: true, ..Default::default() },
         )
         .await
         .map_err(|error| error.to_string())?;

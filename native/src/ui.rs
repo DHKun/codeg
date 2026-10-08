@@ -454,6 +454,12 @@ impl Shell {
         &self.terminals
     }
 
+    /// The conversations the list holds: all but those of agents that were
+    /// handed work, which are reached from the tool call that started them.
+    pub fn listed_conversations(&self) -> Vec<i32> {
+        self.sidebar.conversations.iter().filter(|conversation| conversation.parent_id.is_none()).map(|conversation| conversation.id).collect()
+    }
+
     pub fn fonts_view(&self) -> Option<Entity<FontsView>> {
         self.fonts_view.clone()
     }
@@ -1151,6 +1157,7 @@ impl Shell {
             // A turn is over: the agent may have changed files.
             ConversationEvent::Settled => self.sync_side(true, cx),
             ConversationEvent::Changed => {}
+            ConversationEvent::Open(id) => self.open_conversation(*id, cx),
         }
         // The tab shows whether its conversation is working or waiting.
         cx.notify();
@@ -1809,7 +1816,7 @@ impl Shell {
                         .text_color(cx.theme().muted_foreground)
                         .child(self.catalog.tf(
                             "Folder.sidebar.conversationCountUnit",
-                            &[("count", self.sidebar.conversations.len().into())],
+                            &[("count", self.listed_conversations().len().into())],
                         )),
                 )
                 .into_any_element();
@@ -1884,7 +1891,7 @@ impl Shell {
             Status::Failed(error) => error.clone().into(),
             Status::Ready => self
                 .catalog
-                .tf("Folder.sidebar.conversationCountUnit", &[("count", self.sidebar.conversations.len().into())])
+                .tf("Folder.sidebar.conversationCountUnit", &[("count", self.listed_conversations().len().into())])
                 .into(),
         };
         h_flex()
@@ -2006,13 +2013,19 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str) -> Vec<Row>
     let matches = |index: &usize| {
         query.is_empty() || sidebar.conversations[*index].title.as_deref().unwrap_or_default().to_lowercase().contains(&query)
     };
-    let mut pinned: Vec<usize> =
-        (0..sidebar.conversations.len()).filter(|index| sidebar.conversations[*index].pinned_at.is_some()).filter(matches).collect();
+    // The conversation of an agent that was handed work belongs to the
+    // tool call that started it, not to the list.
+    let listed = |index: &usize| sidebar.conversations[*index].parent_id.is_none();
+    let mut pinned: Vec<usize> = (0..sidebar.conversations.len())
+        .filter(listed)
+        .filter(|index| sidebar.conversations[*index].pinned_at.is_some())
+        .filter(matches)
+        .collect();
     pinned.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].pinned_at));
 
     let mut by_folder: HashMap<i32, Vec<usize>> = HashMap::new();
     for (index, conversation) in sidebar.conversations.iter().enumerate() {
-        if conversation.pinned_at.is_none() && matches(&index) {
+        if conversation.parent_id.is_none() && conversation.pinned_at.is_none() && matches(&index) {
             by_folder.entry(conversation.folder_id).or_default().push(index);
         }
     }
