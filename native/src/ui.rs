@@ -99,6 +99,28 @@ struct Front(WeakEntity<Shell>, AnyWindowHandle);
 
 impl Global for Front {}
 
+/// A tab being dragged along the tab bar: which one, and what follows the
+/// pointer while it is.
+#[derive(Clone)]
+struct DraggedTab {
+    index: usize,
+    title: SharedString,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .child(self.title.clone())
+    }
+}
+
 /// What stands beside the conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -749,6 +771,7 @@ impl Shell {
         on::<keys::ZoomIn>(cx, |this, _, cx| this.zoom(Some(1.), cx));
         on::<keys::ZoomOut>(cx, |this, _, cx| this.zoom(Some(-1.), cx));
         on::<keys::ZoomReset>(cx, |this, _, cx| this.zoom(None, cx));
+        on::<keys::ReopenTab>(cx, |this, _, cx| this.reopen_tab(cx));
         on::<keys::PreviousPrompt>(cx, |this, _, cx| this.with_conversation(cx, |view, cx| {
             view.jump(-1, cx);
         }));
@@ -914,6 +937,36 @@ impl Shell {
         }
         // Dropped here: the view closes its session as it goes.
         self.tabs.close(index);
+        self.tabs_changed(cx);
+    }
+
+    /// Close every tab but this one, or with `None` every tab. One in
+    /// which something is under way stays: closing it would cut that off,
+    /// and it has its own button to ask with.
+    pub fn close_tabs_but(&mut self, keep: Option<usize>, cx: &mut Context<Self>) {
+        for index in (0..self.tabs.len()).rev() {
+            let busy = self.tabs.tabs()[index].content.as_ref().is_some_and(|view| view.read(cx).is_busy());
+            if Some(index) != keep && !busy {
+                self.tabs.close(index);
+            }
+        }
+        self.tabs_changed(cx);
+    }
+
+    /// Bring back the tab closed last whose conversation is still there.
+    pub fn reopen_tab(&mut self, cx: &mut Context<Self>) {
+        while let Some(spec) = self.tabs.take_closed() {
+            let listed = |id: &i32| self.sidebar.conversations.iter().any(|conversation| conversation.id == *id);
+            if let Some(id) = spec.conversation_id.filter(listed).filter(|_| !self.sidebar.closed.contains(&spec.folder_id)) {
+                self.open_conversation(id, cx);
+                return;
+            }
+        }
+    }
+
+    /// Put the tab at `from` where the one at `to` is.
+    pub fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.tabs.move_to(from, to);
         self.tabs_changed(cx);
     }
 
@@ -2386,7 +2439,10 @@ impl Shell {
                 (false, false) => None,
             };
             let armed = self.closing == Some(index);
+            let labels = [self.t("Folder.tabs.close"), self.t("Folder.tabs.closeOthers"), self.t("Folder.tabs.closeAll")];
+            let (shell, dragged) = (cx.entity().downgrade(), DraggedTab { index, title: title.clone() });
             h_flex()
+                .id(("tab-frame", index))
                 .flex_none()
                 .max_w(px(220.))
                 .h_full()
@@ -2398,6 +2454,22 @@ impl Shell {
                 .border_color(cx.theme().border)
                 .when(is_front, |tab| tab.bg(cx.theme().background))
                 .when(!is_front, |tab| tab.text_color(cx.theme().muted_foreground))
+                // Dragged onto another tab, it takes that tab's place.
+                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .drag_over::<DraggedTab>(|tab, _, _, cx| tab.bg(cx.theme().accent))
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| this.move_tab(dragged.index, index, cx)))
+                .context_menu(move |menu, _, _| {
+                    let [close, others, all] = labels.clone();
+                    let on = |act: fn(&mut Shell, usize, &mut Context<Shell>)| {
+                        let shell = shell.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            let _ = shell.update(cx, |this, cx| act(this, index, cx));
+                        }
+                    };
+                    menu.item(PopupMenuItem::new(close).on_click(on(|this, index, cx| this.close_tab(index, cx))))
+                        .item(PopupMenuItem::new(others).on_click(on(|this, index, cx| this.close_tabs_but(Some(index), cx))))
+                        .item(PopupMenuItem::new(all).on_click(on(|this, _, cx| this.close_tabs_but(None, cx))))
+                })
                 .child(
                     h_flex()
                         .id(SharedString::from(format!("tab-{index}")))
@@ -3147,6 +3219,30 @@ mod tests {
             window.click("tab-close-1", cx);
         })
         .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| state(shell)), (vec![Some(ids[0]), Some(ids[2])], Some(0), Some(ids[0])));
+        // The one that was closed comes back, beside the one in front.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-shift-t", cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| state(shell)), (vec![Some(ids[0]), Some(ids[1]), Some(ids[2])], Some(1), Some(ids[1])));
+        shell.update(cx, |shell, cx| shell.reopen_tab(cx));
+        assert_eq!(shell.update(cx, |shell, _| shell.tabs.len()), 3, "nothing else was closed");
+        // Dragged onto the last tab, the first takes its place; the one in front stays in front.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(gpui_kit::SharedString::from("tab-0"), gpui_kit::SharedString::from("tab-2"), cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| state(shell)), (vec![Some(ids[1]), Some(ids[2]), Some(ids[0])], Some(0), Some(ids[1])));
+        // All but one closed, then that one moved back to where the test goes on from.
+        shell.update(cx, |shell, cx| shell.close_tabs_but(Some(2), cx));
+        assert_eq!(shell.update(cx, |shell, _| state(shell)), (vec![Some(ids[0])], Some(0), Some(ids[0])));
+        shell.update(cx, |shell, cx| {
+            shell.open_conversation(ids[2], cx);
+            shell.activate_tab(0, cx);
+        });
         assert_eq!(shell.update(cx, |shell, _| state(shell)), (vec![Some(ids[0]), Some(ids[2])], Some(0), Some(ids[0])));
         // Stored, and as they are now: not some earlier arrangement that
         // happened to be written last.

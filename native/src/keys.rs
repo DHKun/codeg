@@ -44,6 +44,7 @@ actions!(
         ZoomReset,
         PreviousPrompt,
         NextPrompt,
+        ReopenTab,
     ]
 );
 
@@ -89,6 +90,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, window),
         KeyBinding::new("ctrl--", ZoomOut, window),
         KeyBinding::new("ctrl-0", ZoomReset, window),
+        KeyBinding::new("ctrl-shift-t", ReopenTab, window),
         KeyBinding::new("alt-up", PreviousPrompt, window),
         KeyBinding::new("alt-down", NextPrompt, window),
         // In a terminal, with Shift as terminal programs have it.

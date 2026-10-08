@@ -160,12 +160,12 @@
 | 3.1 | 打开、新建、克隆文件夹 | `layout/new-folder-dropdown`、`clone-dialog`、`workspace-folder-dialog` | `open_folder`、`create_folder_directory`、`clone_repository`、`add_folder_to_history` | `folder://changed` | 目录选择对话框（S5） | 进行中。侧栏顶上的「打开文件夹」弹出系统的目录选择框，选中的目录加进列表；新建目录、克隆仓库没做 |
 | 3.2 | 文件夹分组、排序、别名、颜色、默认 agent、从工作区移除 | `conversations/sidebar-folder-group-header`、`layout/sidebar-section-order-control` | `list_folder_groups` 等、`apply_sidebar_layout`、`update_folder_alias`、`update_folder_color`、`update_folder_default_agent` | `folder-group://changed`、`folder://changed` | 拖拽排序 | 进行中。文件夹右键菜单：别名、默认智能体、复制路径、在文件管理器中显示、从工作区移除；列表只列在工作区里的文件夹。分组、拖动排序、颜色没做 |
 | 3.3 | 多文件夹工作区（文件夹链接） | `layout/workspace-folder-dialog` | `list_folder_links` 等 6 个 | `folder://links-changed` | — | 未开始 |
-| 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；没有拖动排序、固定、右键菜单；快捷键见 3.9 |
+| 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；拖动排序、右键菜单（关闭、关闭其它、关闭所有）、重新打开关掉的标签；没有固定；快捷键见 3.9 |
 | 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 未开始 |
 | 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 进行中。右侧面板有「变更」「文件」「提交」三项，共用位置；会话详情没做 |
 | 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 未开始 |
-| 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。自定义键位、重开刚关的标签没做 |
+| 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。自定义键位没做 |
 | 3.10 | 标题栏与窗口控制 | `layout/app-title-bar`、`folder-title-bar`、`window-controls` | — | — | 用系统标题栏还是自绘，阶段 2 定 | 未开始 |
 | 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 未开始 |
 | 3.12 | 文件夹命令（一键跑脚本） | `layout/command-dropdown`、`command-manage-dialog` | `list_folder_commands` 等 6 个 | — | 配合终端 | 未开始 |

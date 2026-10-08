@@ -29,11 +29,17 @@ pub struct Tab<V> {
 pub struct TabSet<V> {
     tabs: Vec<Tab<V>>,
     active: Option<usize>,
+    /// The conversations whose tabs were closed, the last closed last: what
+    /// "reopen the closed tab" goes back through.
+    closed: Vec<TabSpec>,
 }
+
+/// How many closed tabs are remembered.
+const CLOSED_KEPT: usize = 20;
 
 impl<V> Default for TabSet<V> {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: None }
+        Self { tabs: Vec::new(), active: None, closed: Vec::new() }
     }
 }
 
@@ -103,6 +109,14 @@ impl<V> TabSet<V> {
             return None;
         }
         let closed = self.tabs.remove(index);
+        // A conversation that never got its row has nothing to come back to.
+        if closed.spec.conversation_id.is_some() {
+            self.closed.retain(|spec| spec.conversation_id != closed.spec.conversation_id);
+            self.closed.push(closed.spec.clone());
+            if self.closed.len() > CLOSED_KEPT {
+                self.closed.remove(0);
+            }
+        }
         self.active = match self.active {
             _ if self.tabs.is_empty() => None,
             Some(active) if active > index => Some(active - 1),
@@ -110,6 +124,33 @@ impl<V> TabSet<V> {
             other => other,
         };
         closed.content
+    }
+
+    /// The tab closed last that is not open again, taken off the record.
+    /// Whether its conversation still exists is for the caller to say.
+    pub fn take_closed(&mut self) -> Option<TabSpec> {
+        while let Some(spec) = self.closed.pop() {
+            if spec.conversation_id.is_some_and(|id| self.of_conversation(id).is_none()) {
+                return Some(spec);
+            }
+        }
+        None
+    }
+
+    /// Put the tab at `from` where the one at `to` is, the ones between
+    /// moving up. The tab in front stays in front wherever it ends up.
+    pub fn move_to(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self.active.map(|active| match active {
+            _ if active == from => to,
+            _ if from < active && active <= to => active - 1,
+            _ if to <= active && active < from => active + 1,
+            _ => active,
+        });
     }
 
     /// A new conversation in tab `index` got its row.
@@ -169,7 +210,7 @@ impl<V> TabSet<V> {
             .collect();
         // Something is in front whenever there is anything at all.
         let active = active.or(if tabs.is_empty() { None } else { Some(0) });
-        Self { tabs, active }
+        Self { tabs, active, closed: Vec::new() }
     }
 }
 
@@ -246,6 +287,51 @@ mod tests {
         assert_eq!(shown(&restored), (vec![Some(10), None, Some(30)], Some(1)));
         assert!(restored.tabs()[2].spec.pinned);
         assert!(restored.tabs().iter().all(|tab| tab.content.is_none()), "content is made when a tab is first shown");
+    }
+
+    #[test]
+    fn a_tab_is_moved_among_the_others_and_the_one_in_front_stays_in_front() {
+        let mut set = TabSet::<&'static str>::default();
+        for id in [10, 20, 30, 40] {
+            set.open(spec(Some(id)));
+        }
+        set.activate(1);
+        // The first to the end: the one in front moves up with the rest.
+        set.move_to(0, 3);
+        assert_eq!(shown(&set), (vec![Some(20), Some(30), Some(40), Some(10)], Some(0)));
+        // The one in front itself.
+        set.move_to(0, 2);
+        assert_eq!(shown(&set), (vec![Some(30), Some(40), Some(20), Some(10)], Some(2)));
+        // One from behind it to before it.
+        set.move_to(3, 0);
+        assert_eq!(shown(&set), (vec![Some(10), Some(30), Some(40), Some(20)], Some(3)));
+        // Nowhere, and from nowhere: nothing happens.
+        set.move_to(1, 1);
+        set.move_to(9, 0);
+        set.move_to(0, 9);
+        assert_eq!(shown(&set), (vec![Some(10), Some(30), Some(40), Some(20)], Some(3)));
+    }
+
+    #[test]
+    fn closed_tabs_come_back_last_closed_first() {
+        let mut set = TabSet::<&'static str>::default();
+        for id in [Some(10), Some(20), None, Some(30)] {
+            set.open(spec(id));
+        }
+        set.close(2); // the one with no conversation yet: nothing to come back to
+        set.close(0);
+        set.close(1);
+        assert_eq!(shown(&set).0, [Some(20)]);
+        assert_eq!(set.take_closed().and_then(|spec| spec.conversation_id), Some(30));
+        // Opened again some other way meanwhile: it is passed over.
+        set.open(spec(Some(10)));
+        assert_eq!(set.take_closed(), None);
+        // Closed twice, it is remembered once.
+        set.close(set.of_conversation(10).unwrap());
+        set.open(spec(Some(10)));
+        set.close(set.of_conversation(10).unwrap());
+        assert_eq!(set.take_closed().and_then(|spec| spec.conversation_id), Some(10));
+        assert_eq!(set.take_closed(), None);
     }
 
     #[test]
