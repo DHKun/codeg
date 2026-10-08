@@ -41,6 +41,10 @@ are never committed. Needs kdotool and spectacle.
   files     the panel of a folder's files, against a scratch folder: the
             tree opened, a source file in the editor, a picture, a file too
             long for the editor
+  agents    the agents part of the settings page: the list as the core
+            reports it for this machine (a screenshot kept out of the
+            repository, since it shows what is installed here). Nothing is
+            installed or removed.
   long      a made-up conversation of 5000 items scrolled for six seconds,
             windowed and maximised: frames per second and how long the slow
             frames take, against the display's refresh rate
@@ -977,6 +981,31 @@ def check_files() -> dict:
     return result
 
 
+def check_agents() -> dict:
+    """The agents part of the settings page. Looks, and presses nothing:
+    installing and removing act on the machine's real agents."""
+    data, folder = REPO / ".native-work" / "agents-data", REPO / ".native-work" / "agents-folder"
+    for scratch in (data, folder):
+        shutil.rmtree(scratch, ignore_errors=True)
+    folder.mkdir(parents=True)
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(folder)], capture_output=True, text=True, timeout=60, check=False)
+    run = Run("agents", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    t0 = time.monotonic()
+    run.link("codeg://dev/settings")
+    listed = run.wait_for("[native] agents listed=", timeout=40)
+    result = {"listed": listed, "list_seconds": round(time.monotonic() - t0, 2),
+              "agents": run.number(r"agents listed=(\d+)"), "installed": run.number(r"agents listed=\d+ installed=(\d+)")}
+    time.sleep(0.6)
+    # What is installed on this machine is the user's business: not into the repository.
+    run.screenshot("agents-settings.png")
+    result["idle_cpu_percent"] = run.cpu_percent(3)
+    result["children"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
+    run.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 #: Checks that measure the real displays, so mean nothing off-screen.
@@ -985,7 +1014,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "claude": check_claude}
+          "files": check_files, "agents": check_agents, "claude": check_claude}
 
 
 def main() -> int:
