@@ -354,6 +354,13 @@ impl FilesView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
+    /// Show a line's file in the desktop's file manager.
+    pub fn reveal(&self, path: &str, cx: &mut App) {
+        if let Some(root) = &self.root {
+            cx.reveal_path(&Path::new(root).join(path));
+        }
+    }
+
     /// Click a line: a directory opens or closes, a file is shown.
     pub fn pick(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(row) = self.rows.iter().find(|row| row.path == path).cloned() else { return };
@@ -439,11 +446,14 @@ impl FilesView {
             (false, format!("{copy} · {}", self.catalog.t("Folder.fileTreeTab.copyRelativePath"))),
             (true, format!("{copy} · {}", self.catalog.t("Folder.fileTreeTab.copyAbsolutePath"))),
         ];
+        let reveal_label =
+            format!("{} · {}", self.catalog.t("Folder.fileTreeTab.openIn"), self.catalog.t("Folder.fileTreeTab.openInFileManager"));
         range
             .filter_map(|index| {
                 let row = self.rows.get(index)?;
                 let path = row.path.clone();
                 let (view, labels, menu_path) = (view.clone(), labels.clone(), row.path.clone());
+                let reveal_label = reveal_label.clone();
                 let mark = match (row.dir, row.opened) {
                     (true, true) => "▾",
                     (true, false) => "▸",
@@ -480,7 +490,10 @@ impl FilesView {
                                     let _ = view.update(cx, |view, cx| view.copy_path(&path, absolute, cx));
                                 }));
                             }
-                            menu
+                            let (view, path) = (view.clone(), menu_path.clone());
+                            menu.separator().item(PopupMenuItem::new(reveal_label.clone()).on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |view, cx| view.reveal(&path, cx));
+                            }))
                         })
                         .into_any_element(),
                 )

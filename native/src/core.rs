@@ -36,6 +36,10 @@ const APPEARANCE_MODE_KEY: &str = "appearance_mode";
 /// build keeps its own in the webview's local storage, as CSS font stacks;
 /// there is nothing of it to read from here.
 const FONTS_KEY: &str = "native_fonts";
+/// The `app_metadata` key of whether desktop notifications are sent. The
+/// Tauri build keeps its notification settings in the webview's local
+/// storage; this is the native shell's own.
+const NOTIFICATIONS_KEY: &str = "native_notifications";
 /// Where the selector choices are kept (see [`SelectorPrefs`]).
 const SELECTOR_PREFS_KEY: &str = "native_selector_prefs";
 
@@ -1085,6 +1089,17 @@ impl Core {
             &settings,
         );
         Ok(())
+    }
+
+    /// Whether desktop notifications are sent: on until switched off.
+    pub async fn notifications_enabled(&self) -> bool {
+        !matches!(app_metadata_service::get_value(&self.state.db.conn, NOTIFICATIONS_KEY).await, Ok(Some(raw)) if raw == "off")
+    }
+
+    pub async fn set_notifications_enabled(&self, enabled: bool) -> Result<(), String> {
+        app_metadata_service::upsert_value(&self.state.db.conn, NOTIFICATIONS_KEY, if enabled { "on" } else { "off" })
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// The fonts the user chose. What cannot be read is no choice.

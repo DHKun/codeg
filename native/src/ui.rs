@@ -68,7 +68,18 @@ pub struct Launch {
     /// Honour `codeg://dev/…` links (see `link.rs`). Off unless the process
     /// was started with `CODEG_NATIVE_DEV=1`.
     pub dev: bool,
+    /// Send desktop notifications. Off unless asked for: a test that opens
+    /// this window must not put notifications on the desktop of whoever
+    /// runs it.
+    pub notify: bool,
+    /// Keep the window's size for the next run, and ask before closing
+    /// with things running. Off unless asked for: tests and smoke runs
+    /// open windows of sizes of their own and close them without ceremony.
+    pub keep_window: bool,
 }
+
+/// What shows a notification: the desktop's, or what a test puts in its place.
+pub type Notifier = Rc<dyn Fn(crate::notify::Notice)>;
 
 enum Status {
     Booting,
@@ -122,6 +133,20 @@ pub struct Shell {
     /// What has the keyboard when nothing inside the window does, so that
     /// the window's keys still work.
     focus: FocusHandle,
+    /// The window's size as last kept for the next run.
+    window_state: crate::window_state::WindowState,
+    /// The window was asked to close with this much still running
+    /// (conversations in a turn, terminals): it asks before it goes.
+    closing_with: Option<(usize, usize)>,
+    /// Shows a notification. `None`: none are shown.
+    notifier: Option<Notifier>,
+    /// Whether the user wants them (the setting).
+    notifications_on: bool,
+    /// Whether the window has the keyboard.
+    window_active: bool,
+    /// Which conversations were waiting on the user when last looked at,
+    /// to tell the moment one starts to.
+    waiting: HashSet<EntityId>,
     /// The tab in front changed: its composer is to get the keyboard once
     /// its view is there. (Left with the view that went out of sight, the
     /// keyboard would be nowhere in the window, and the window's keys dead.)
@@ -216,6 +241,27 @@ impl Shell {
             let _ = this.update_in(cx, |this, window, cx| this.core_booted(booted, window, cx));
         });
         Self::take_keys(window, cx);
+        let window_state = crate::window_state::load(&launch.data_dir);
+        // A click on a notification comes back here as the conversation it was about.
+        let (clicked, clicks) = smol::channel::unbounded::<i32>();
+        let notifier: Option<Notifier> = launch.notify.then(|| {
+            Rc::new(move |notice: crate::notify::Notice| crate::notify::send(notice, clicked.clone())) as Notifier
+        });
+        let on_click = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(conversation) = clicks.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    window.activate_window();
+                    this.open_conversation(conversation, cx);
+                });
+            }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, _| this.window_active = window.is_window_active());
+        std::mem::forget(activation);
+        // Asked to close with things running, the window asks back first.
+        if launch.keep_window {
+            let shell = cx.weak_entity();
+            window.on_window_should_close(cx, move |_, cx| shell.update(cx, |this, cx| this.may_close(cx)).unwrap_or(true));
+        }
         // The system's light or dark setting, until the stored preference is known.
         Theme::sync_system_appearance(Some(window), cx);
         let appearance_watch = cx.observe_window_appearance(window, |this, window, cx| {
@@ -225,7 +271,7 @@ impl Shell {
         });
         std::mem::forget(appearance_watch);
 
-        let mut tasks = vec![boot];
+        let mut tasks = vec![boot, on_click];
         if let Some(seconds) = launch.exit_after {
             tasks.push(cx.spawn(async move |_, cx| {
                 cx.background_executor().timer(Duration::from_secs_f32(seconds)).await;
@@ -254,6 +300,12 @@ impl Shell {
             shell_setting: None,
             tools_setting: None,
             fonts_view: None,
+            window_state,
+            closing_with: None,
+            notifier,
+            notifications_on: true,
+            window_active: true,
+            waiting: HashSet::new(),
             focus: cx.focus_handle(),
             focus_front: false,
             sidebar_hidden: false,
@@ -322,10 +374,14 @@ impl Shell {
         let load = cx.spawn_in(window, async move |this, cx| {
             let task = settings.spawn({
                 let core = settings.clone();
-                async move { (core.language_settings().await, core.appearance().await, core.fonts().await, core.opened_tabs().await) }
+                async move {
+                    let notifications = core.notifications_enabled().await;
+                    (core.language_settings().await, core.appearance().await, core.fonts().await, core.opened_tabs().await, notifications)
+                }
             });
-            if let Ok((language, appearance, chosen, (tabs, version))) = task.await {
+            if let Ok((language, appearance, chosen, (tabs, version), notifications)) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    this.notifications_on = notifications;
                     this.apply_language(language, window, cx);
                     fonts::apply(&chosen, cx);
                     this.apply_appearance(appearance, window, cx);
@@ -424,6 +480,146 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    // ---- closing ------------------------------------------------------------
+
+    /// How much is running that closing would end: conversations in the
+    /// middle of a turn, and terminals.
+    pub fn running(&self, cx: &App) -> (usize, usize) {
+        let turns = self.tabs.tabs().iter().filter_map(|tab| tab.content.as_ref()).filter(|view| view.read(cx).is_busy()).count();
+        (turns, self.terminals.len())
+    }
+
+    /// Whether the window may close now. With nothing running, yes. With
+    /// something running, not yet: it asks, and closes when told to.
+    pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let running = self.running(cx);
+        if running == (0, 0) {
+            return true;
+        }
+        self.closing_with = Some(running);
+        cx.notify();
+        false
+    }
+
+    /// What the window is asking about before it closes, if it is asking.
+    pub fn asks_before_closing(&self) -> Option<(usize, usize)> {
+        self.closing_with
+    }
+
+    /// The answer to that: close after all, or stay.
+    pub fn answer_closing(&mut self, close: bool, cx: &mut Context<Self>) {
+        self.closing_with = None;
+        if close {
+            cx.quit();
+        }
+        cx.notify();
+    }
+
+    fn render_closing(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (turns, terminals) = self.closing_with?;
+        let theme = cx.theme();
+        let mut about = Vec::new();
+        if turns > 0 {
+            about.push(format!("{} × {turns}", self.t("Folder.chat.reasoning.thinking")));
+        }
+        if terminals > 0 {
+            about.push(self.catalog.tf("CloseRequestDialog.runningTerminals", &[("count", terminals.into())]));
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .border_b_1()
+                .border_color(theme.warning)
+                .bg(theme.warning.opacity(0.12))
+                .child(div().flex_none().text_sm().font_weight(FontWeight::MEDIUM).child(self.t("CloseRequestDialog.confirmExitTitle")))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(about.join("  ·  ")))
+                .child(
+                    div().id("closing-stay").test_support().child(
+                        Button::new("closing-stay-button")
+                            .small()
+                            .label(self.t("CloseRequestDialog.cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| this.answer_closing(false, cx))),
+                    ),
+                )
+                .child(
+                    div().id("closing-go").test_support().child(
+                        Button::new("closing-go-button")
+                            .danger()
+                            .small()
+                            .label(self.t("CloseRequestDialog.exit"))
+                            .on_click(cx.listener(|this, _, _, cx| this.answer_closing(true, cx))),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // ---- notifications ------------------------------------------------------
+
+    /// Put what shows notifications in place of the desktop's (for tests).
+    pub fn set_notifier(&mut self, notifier: Option<Notifier>) {
+        self.notifier = notifier;
+    }
+
+    pub fn notifications_on(&self) -> bool {
+        self.notifications_on
+    }
+
+    /// Send desktop notifications, or stop sending them.
+    pub fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.notifications_on = on;
+        if let Some(core) = self.core.clone() {
+            let writer = core.clone();
+            let stored = core.in_order(async move { writer.set_notifications_enabled(on).await });
+            self._tasks.push(cx.background_spawn(async move {
+                if let Ok(Err(error)) = stored.await {
+                    tracing::error!("[native] saving the notification setting failed: {error}");
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// One notification that says they work.
+    pub fn send_test_notification(&mut self) {
+        if let Some(notifier) = &self.notifier {
+            notifier(crate::notify::Notice {
+                conversation: None,
+                title: self.catalog.t("DesktopNotificationSettings.testTitle"),
+                body: self.catalog.t("DesktopNotificationSettings.testBody"),
+            });
+        }
+    }
+
+    /// Tell the user a conversation finished or waits on them, unless they
+    /// are looking at it.
+    fn tell_user(&mut self, view: &Entity<ConversationView>, why: crate::notify::Why, cx: &mut Context<Self>) {
+        let Some(notifier) = self.notifier.clone() else { return };
+        let on_screen = self.page == Page::Conversations && self.front_conversation().as_ref() == Some(view);
+        if !crate::notify::due(self.notifications_on, self.window_active, on_screen) {
+            return;
+        }
+        let (conversation, title, agent) = {
+            let view = view.read(cx);
+            (view.conversation_id(), view.title().to_string(), view.agent().to_string())
+        };
+        let key = match why {
+            crate::notify::Why::Done => "Folder.chat.acpConnections.notificationTurnComplete",
+            crate::notify::Why::Waits => "Folder.chat.acpConnections.notificationQuestion",
+        };
+        // What kind and that it went, never what it said.
+        tracing::info!("[native] notification why={why:?}");
+        notifier(crate::notify::Notice {
+            conversation,
+            title: if title.trim().is_empty() { "Codeg".into() } else { title },
+            body: self.catalog.tf(key, &[("agent", agent.as_str().into())]),
+        });
     }
 
     // ---- the window's keys -------------------------------------------------
@@ -1309,8 +1505,21 @@ impl Shell {
                 }
             }
             // A turn is over: the agent may have changed files.
-            ConversationEvent::Settled => self.sync_side(true, cx),
-            ConversationEvent::Changed => {}
+            ConversationEvent::Settled => {
+                self.sync_side(true, cx);
+                self.tell_user(&view, crate::notify::Why::Done, cx);
+            }
+            ConversationEvent::Changed => {
+                // The moment it starts to wait on the user, not every change while it does.
+                let waits = view.read(cx).needs_attention();
+                let did = self.waiting.contains(&view.entity_id());
+                if waits && !did {
+                    self.waiting.insert(view.entity_id());
+                    self.tell_user(&view, crate::notify::Why::Waits, cx);
+                } else if !waits {
+                    self.waiting.remove(&view.entity_id());
+                }
+            }
             ConversationEvent::Open(id) => self.open_conversation(*id, cx),
         }
         // The tab shows whether its conversation is working or waiting.
@@ -1657,6 +1866,18 @@ impl Shell {
         let now = (window.viewport_size(), window.scale_factor(), window.is_maximized());
         if self.logged_geometry != Some(now) {
             self.logged_geometry = Some(now);
+            // Kept for the next run. (A handful of small writes while the
+            // window is being dragged to size; nothing waits on them.)
+            let seen = self.window_state.seen((f32::from(now.0.width), f32::from(now.0.height)), now.2);
+            if seen != self.window_state && self.launch.keep_window {
+                self.window_state = seen;
+                let data_dir = self.launch.data_dir.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::window_state::save(&data_dir, seen) {
+                        tracing::warn!("[native] the window's size was not kept: {error}");
+                    }
+                });
+            }
             tracing::info!(
                 "[native] viewport={}x{} scale={} maximized={}",
                 f32::from(now.0.width),
@@ -2050,6 +2271,33 @@ impl Shell {
             .child(section(self.t("AppearanceSettings.themeMode")))
             .child(h_flex().gap_2().children(appearance))
             .children(self.fonts_view.clone().map(|view| div().max_w(px(860.)).child(view)))
+            .child(section(self.t("DesktopNotificationSettings.title")))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().id("notifications-toggle").test_support().child(
+                            Button::new("notifications-toggle-button")
+                                .small()
+                                .when(self.notifications_on, |button| button.primary())
+                                .label(self.t(if self.notifications_on {
+                                    "AcpAgentSettings.status.enabled"
+                                } else {
+                                    "AcpAgentSettings.status.disabled"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let on = !this.notifications_on;
+                                    this.set_notifications(on, cx);
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new("notifications-test")
+                            .small()
+                            .label(self.t("DesktopNotificationSettings.sendTest"))
+                            .on_click(cx.listener(|this, _, _, _| this.send_test_notification())),
+                    ),
+            )
             .child(section(self.t("SystemSettings.languageTitle")))
             .child(h_flex().gap_2().flex_wrap().child(follow_system).children(languages))
             .children(self.shell_setting.clone().map(|view| div().pt_2().max_w(px(860.)).child(view)))
@@ -2162,6 +2410,7 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus)
+            .children(self.render_closing(cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_status_bar(cx))
     }
@@ -2308,8 +2557,11 @@ pub fn run(
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         install_emoji_font(cx);
+        // As it was left: its size, and maximised if it was.
+        let kept = if launch.keep_window { crate::window_state::load(&launch.data_dir) } else { Default::default() };
+        let bounds = Bounds::centered(None, size(px(kept.width), px(kept.height)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))),
+            window_bounds: Some(if kept.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
             titlebar: Some(TitlebarOptions { title: Some("Codeg".into()), ..Default::default() }),
             app_id: Some(APP_ID.into()),
             window_min_size: Some(size(px(720.), px(480.))),
@@ -2511,6 +2763,15 @@ mod tests {
             }
         };
         wait_for(cx, &terminal, "$");
+        // Asked to close with a terminal running, the window asks first, and stays when told to.
+        assert!(!shell.update(cx, |shell, cx| shell.may_close(cx)));
+        assert_eq!(shell.update(cx, |shell, _| shell.asks_before_closing()), Some((0, 1)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("closing-stay", cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| shell.asks_before_closing()), None);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let focus = terminal.read(cx).focus_handle();
@@ -2565,6 +2826,8 @@ mod tests {
         .unwrap();
         press(cx, "ctrl-w");
         assert_eq!(shell.update(cx, |shell, _| shell.tabs.len()), tabs_before - 1);
+        // With nothing running any more, the window may simply close.
+        assert!(shell.update(cx, |shell, cx| shell.may_close(cx)));
         drop(terminal);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }

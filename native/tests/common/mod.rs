@@ -47,6 +47,9 @@ impl Sandbox {
         // Whatever the core or an agent keeps under the home directory
         // lands here, not in the developer's own.
         std::env::set_var("HOME", &home);
+        // The language of the machine the tests run on is not theirs to
+        // depend on: what they read off the screen is read in this one.
+        std::env::set_var("LC_ALL", "zh_CN.UTF-8");
         let agent_entry = install_fake_agent(&data).to_str().unwrap().to_string();
         Self { _dir: dir, data, workspace, agent_entry }
     }

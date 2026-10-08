@@ -75,9 +75,48 @@ fn a_conversation_started_in_the_window_is_back_in_its_tab_after_a_restart(cx: &
     until(cx, &shell, "the session", |_, cx| view.read(cx).is_connected());
     assert_eq!(sandbox.agents_running(), 1);
 
+    // What would be notifications are kept here instead of going to the desktop.
+    let told: std::rc::Rc<std::cell::RefCell<Vec<codeg_native::notify::Notice>>> = Default::default();
+    shell.update(cx, |shell, _| {
+        let told = told.clone();
+        shell.set_notifier(Some(std::rc::Rc::new(move |notice| told.borrow_mut().push(notice))));
+    });
+
     // Its first prompt gives it one, and the tab is stored under it.
     view.update(cx, |view, cx| view.submit("which model?".into(), cx));
     until(cx, &shell, "the answer", |_, cx| view.read(cx).transcript().last() == Some(&said("model=fast")));
+    until(cx, &shell, "the turn to end", |_, cx| !view.read(cx).is_busy());
+    assert!(told.borrow().is_empty(), "the user was looking at it: nothing to tell");
+
+    // With something else on screen, the end of its next turn is told, and
+    // so is the moment it starts to wait on the user; once each.
+    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+    view.update(cx, |view, cx| view.submit("写个文件".into(), cx));
+    until(cx, &shell, "the permission request", |_, cx| view.read(cx).needs_attention());
+    until(cx, &shell, "word of it", |_, _| told.borrow().len() == 1);
+    let conversation = view.update(cx, |view, _| view.conversation_id());
+    assert!(conversation.is_some());
+    assert_eq!(
+        told.borrow()[0],
+        codeg_native::notify::Notice { conversation, title: "which model?".into(), body: "Fake agent 正在等你回答".into() }
+    );
+    let allow = view.update(cx, |view, _| view.permission_option("allow")).expect("an option to allow it");
+    view.update(cx, |view, cx| view.answer_permission(allow, cx));
+    until(cx, &shell, "the turn to end", |_, cx| !view.read(cx).is_busy());
+    until(cx, &shell, "word that it is done", |_, _| told.borrow().len() == 2);
+    assert_eq!(told.borrow()[1].body, "Fake agent 已完成响应");
+    // Switched off, nothing is told.
+    shell.update(cx, |shell, cx| shell.set_notifications(false, cx));
+    view.update(cx, |view, cx| view.submit("which model?".into(), cx));
+    until(cx, &shell, "the third answer", |_, cx| !view.read(cx).is_busy() && view.read(cx).transcript().last() == Some(&said("model=fast")));
+    cx.run_until_parked();
+    assert_eq!(told.borrow().len(), 2);
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert!(!runtime.block_on(core.notifications_enabled()), "stored");
+    shell.update(cx, |shell, cx| {
+        shell.set_notifications(true, cx);
+        shell.toggle_settings(cx);
+    });
     until(cx, &shell, "the tab to have its row", |shell, _| shell.open_tabs().first().is_some_and(|tab| tab.is_some()));
     until(cx, &shell, "the tabs to be saved", |shell, _| shell.tabs_are_saved());
     let conversation = shell.update(cx, |shell, _| shell.open_tabs()[0]).unwrap();

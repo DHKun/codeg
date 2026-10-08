@@ -828,6 +828,11 @@ impl ConversationView {
         self.mention.as_ref().is_some_and(|mention| !mention.choices.is_empty())
     }
 
+    /// The agent this conversation is with.
+    pub fn agent(&self) -> AgentType {
+        self.subject.agent
+    }
+
     /// Put the keyboard in the composer.
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |composer, cx| composer.focus(window, cx));

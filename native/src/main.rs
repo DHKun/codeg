@@ -160,6 +160,10 @@ fn main() -> ExitCode {
             exit_after: options.exit_after,
             open: link::conversation_in_args(&args),
             dev,
+            // Not from a run a smoke test drives: its conversations are
+            // nobody's to be told about.
+            notify: !dev,
+            keep_window: !dev,
         },
         runtime.handle().clone(),
         later_launches,

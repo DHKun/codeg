@@ -16,6 +16,9 @@ name = "codeg-native"
 path = "src/main.rs"
 
 [dependencies]
+# Desktop notifications over the session bus (the version the core's own
+# Tauri plugin already has in the lock file).
+notify-rust = "4"
 # The core, as a library, with the Tauri runtime (the default feature) off.
 codeg = { path = "../src-tauri", default-features = false }
 # Pins and re-exports gpui-pre, gpui-base and gpui-component as one stack.
