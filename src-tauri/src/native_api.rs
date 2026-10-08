@@ -64,6 +64,22 @@ pub async fn list_all_conversations(
     .await
 }
 
+/// `commands::folders::git_commit_core`: stage `files` and commit them with
+/// `message`, announcing the commit to whoever follows the folder. Returns
+/// how many files were committed.
+pub async fn git_commit(
+    emitter: &EventEmitter,
+    conn: &DatabaseConnection,
+    folder_id: Option<i32>,
+    path: &str,
+    message: &str,
+    files: &[String],
+) -> Result<usize, crate::app_error::AppCommandError> {
+    crate::commands::folders::git_commit_core(emitter, folder_id, conn, path, message, files)
+        .await
+        .map(|result| result.committed_files)
+}
+
 /// Start a shell in a pseudo-terminal, the way the web handler
 /// `terminal_spawn` does: with the environment that lets git in it find the
 /// accounts stored in Codeg, plus whatever the caller adds in `extra_env`.
