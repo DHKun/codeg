@@ -41,16 +41,16 @@
 | S1 | `fix-path-env` | 抓登录 shell 的环境变量 | 自己实现：清理环境、超时、防重入标记、失败回退（故障一） | 完成。`native/src/guard.rs`，结果在登录会话内缓存 |
 | S2 | `tauri-plugin-single-instance` | 单实例，第二次启动把参数转给已运行的实例 | Unix socket 或 D-Bus 名字 | 完成。`native/src/instance.rs`，`flock` 加 Unix socket |
 | S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 进行中。`codeg://session/<数字>` 和 `codeg://workspace?conversationId=` 能打开对应会话（冷启动和已在运行两种情况都行）；按 agent 自己的会话 id 打开、注册 scheme 还没做 |
-| S4 | `tauri-plugin-window-state` | 记住窗口大小、位置、最大化 | 自己存。Wayland 客户端不能设置自己的位置，位置只能靠 KWin | 未开始 |
+| S4 | `tauri-plugin-window-state` | 记住窗口大小、位置、最大化 | 自己存。Wayland 客户端不能设置自己的位置，位置只能靠 KWin | 进行中。大小和是否最大化存在数据目录的小文件里，下次按它打开。位置由 KWin 管，没存 |
 | S5 | `tauri-plugin-dialog` | 文件和目录选择、确认框 | xdg-desktop-portal FileChooser，弹 KDE 原生对话框 | 进行中。选图片文件和选目录用的是 gpui 的系统对话框（走桌面门户）；保存对话框还没用到 |
-| S6 | `tauri-plugin-opener` | 用系统程序打开文件、目录、链接 | portal OpenURI 或 `xdg-open` | 未开始 |
-| S7 | `tauri-plugin-notification` | 系统通知，含点击回到会话 | `org.freedesktop.Notifications` | 未开始 |
+| S6 | `tauri-plugin-opener` | 用系统程序打开文件、目录、链接 | portal OpenURI 或 `xdg-open` | 进行中。回答里的链接由工具包交给系统打开；文件面板右键「打开于 · 文件管理器」。用默认程序打开、用 VS Code 打开没做 |
+| S7 | `tauri-plugin-notification` | 系统通知，含点击回到会话 | `org.freedesktop.Notifications` | 进行中。一轮结束或开始等用户（权限、提问）时，用户没在看那个会话就发系统通知，点击回到会话；设置页有开关和测试通知。按事件细分、提示音、隐藏内容没做。点击后能否把窗口提到最前取决于 KWin（没有传激活令牌） |
 | S8 | Tauri `tray-icon` | 托盘图标和菜单，关闭时隐藏到托盘 | StatusNotifierItem | 未开始 |
 | S9 | `tauri-plugin-autostart` | 开机自启 | XDG autostart 的 `.desktop` | 未开始 |
 | S10 | `tauri-plugin-global-shortcut` | computer use 的全局停止键 | portal GlobalShortcuts。首次需要用户在系统对话框里确认 | 未开始 |
 | S11 | `keyring`（挂在 `tauri-runtime` 下） | 令牌存进系统密钥环 | Secret Service。需要把 `keyring` 从 `tauri-runtime` 里拆出来 | 未开始 |
 | S12 | `tauri-plugin-updater`、`tauri-plugin-process` | 自动更新与重启 | 另行处理，做之前先问用户 | 未开始 |
-| S13 | `handle_main_close_request` | 关闭主窗口时按设置隐藏、询问或退出；有运行中的终端要确认 | 照搬逻辑 | 未开始 |
+| S13 | `handle_main_close_request` | 关闭主窗口时按设置隐藏、询问或退出；有运行中的终端要确认 | 照搬逻辑 | 进行中。有会话在跑或有终端开着时，关窗先问一句。最小化到托盘和「记住我的选择」没做（托盘还没有） |
 | S14 | `workspace_windows` | 多个工作区窗口，退出时记录、下次启动恢复 | 多窗口 | 未开始 |
 | S15 | `commands/windows.rs` | 设置、提交、合并、stash、推送、导入会话、项目启动器各自的独立窗口 | 多窗口或应用内面板，按「轻快」取舍 | 未开始 |
 | S16 | `shut_down` | 退出时收尾：停终端、停预览服务、记桌宠状态 | 照搬 | 进行中。关窗即退出，退出前关闭全部会话并结束 agent 进程（实测无残留）；「关到托盘」和退出确认没做 |
@@ -165,13 +165,13 @@
 | 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 进行中。右侧面板只有「变更」一项；文件树、Git 日志、会话详情没做 |
 | 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 未开始 |
-| 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 未开始 |
+| 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。自定义键位、重开刚关的标签没做 |
 | 3.10 | 标题栏与窗口控制 | `layout/app-title-bar`、`folder-title-bar`、`window-controls` | — | — | 用系统标题栏还是自绘，阶段 2 定 | 未开始 |
 | 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 未开始 |
 | 3.12 | 文件夹命令（一键跑脚本） | `layout/command-dropdown`、`command-manage-dialog` | `list_folder_commands` 等 6 个 | — | 配合终端 | 未开始 |
-| 3.13 | 用外部程序打开 | `layout/open-in-menu` | `open_in_code`、`open_folder` | — | S6 | 未开始 |
+| 3.13 | 用外部程序打开 | `layout/open-in-menu` | `open_in_code`、`open_folder` | — | S6 | 进行中。文件面板里「打开于 · 文件管理器」。其余没做 |
 | 3.14 | 应用内提示（toast） | `sonner` 的调用处 | — | — | 浮层提示 | 未开始 |
-| 3.15 | 关闭确认框 | `workspace/close-request-dialog` | `resolve_close_request` | `app://close-request` | S13 | 未开始 |
+| 3.15 | 关闭确认框 | `workspace/close-request-dialog` | `resolve_close_request` | `app://close-request` | S13 | 进行中。见 S13 |
 | 3.16 | 深链接打开会话 | `workspace/deep-link-bootstrap` | `take_pending_deep_link`、`focus_conversation` | `workspace://deep-link-pending`、`workspace://focus-conversation` | S3 | 进行中。`codeg://session/<数字>` 和 `codeg://workspace?conversationId=` 打开或切到对应标签；按 agent 自己的会话 id 打开还没做 |
 | 3.17 | 工作区背景图 | `settings/workspace-background-section` | `background_*` 6 个 | — | 图片 | 未开始 |
 
