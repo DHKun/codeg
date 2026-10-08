@@ -161,15 +161,30 @@ pub fn session_base(env: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<
     base
 }
 
-/// The environment an interactive login `shell` builds for this session.
+/// What an interactive login `shell` adds to this session's environment:
+/// the variables its startup files set or change.
 pub fn probe_shell_env(shell: &Path, deadline: Duration) -> Result<BTreeMap<String, String>, ProbeError> {
     // Delimiters, because rc files may print anything before and after.
     const MARK: &str = "__CODEG_ENV__";
     let script = format!("printf '%s' '{MARK}'; command env -0; printf '%s' '{MARK}'");
-    let mut vars =
-        probe_with(Command::new(shell).args(["-ilc", &script]), session_base(std::env::vars_os()), MARK, deadline)?;
-    vars.retain(|key, _| !NEVER_FROM_SHELL.contains(&key.as_str()));
-    Ok(vars)
+    let given = session_base(std::env::vars_os());
+    let vars = probe_with(Command::new(shell).args(["-ilc", &script]), given.clone(), MARK, deadline)?;
+    Ok(shell_additions(&given, vars))
+}
+
+/// `reported` without what the shell was handed and passed on as it was,
+/// and without what is never taken from a shell.
+///
+/// The result is kept for later launches (see [`Cached`]), and the session
+/// it was probed in is not theirs to inherit: a launch on another display
+/// or bus would otherwise leave its display and bus in the cache, for a
+/// later launch that has none of its own to pick up.
+pub fn shell_additions(given: &[(OsString, OsString)], mut reported: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    reported.retain(|key, value| {
+        let handed_on = given.iter().any(|(name, was)| name.to_str() == Some(key.as_str()) && was.to_str() == Some(value.as_str()));
+        !handed_on && !NEVER_FROM_SHELL.contains(&key.as_str())
+    });
+    reported
 }
 
 /// Run `command` as the probe: with `base_env` scrubbed and the marker set,
@@ -252,8 +267,9 @@ struct Cached {
 
 /// Raised whenever what the cache holds changes meaning, so a file written
 /// by an older build is probed again rather than trusted. Version 2: the
-/// probe starts from the session, not from the launch.
-const CACHE_VERSION: u32 = 2;
+/// probe starts from the session, not from the launch. Version 3: only
+/// what the shell adds is kept, not the session it was probed in.
+const CACHE_VERSION: u32 = 3;
 
 fn cache_path() -> Option<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
@@ -525,6 +541,35 @@ mod tests {
         let names: Vec<&str> = base.iter().filter_map(|(key, _)| key.to_str()).collect();
         assert_eq!(names, ["HOME", "LANG", "LC_TIME", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "PATH"]);
         assert_eq!(get(&base, "PATH"), Some(SYSTEM_PATH));
+    }
+
+    #[test]
+    fn the_session_the_probe_ran_in_is_not_kept_for_later_launches() {
+        let given = env(&[
+            ("HOME", "/home/u"),
+            ("WAYLAND_DISPLAY", "wayland-offscreen"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/private-bus"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("LANG", "C.UTF-8"),
+            ("PATH", SYSTEM_PATH),
+        ]);
+        let reported: BTreeMap<String, String> = [
+            ("HOME", "/home/u"),
+            ("WAYLAND_DISPLAY", "wayland-offscreen"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/private-bus"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            // Changed by a startup file: that is the shell's doing.
+            ("LANG", "zh_CN.UTF-8"),
+            ("PATH", "/home/u/.local/bin:/usr/bin:/bin"),
+            ("MISE_SHELL", "zsh"),
+            ("CODEG_DATA_DIR", "/home/u/.local/share/app.codeg"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let kept = shell_additions(&given, reported);
+        assert_eq!(kept.keys().map(String::as_str).collect::<Vec<_>>(), ["LANG", "MISE_SHELL", "PATH"]);
+        assert_eq!(kept["LANG"], "zh_CN.UTF-8");
     }
 
     #[test]
