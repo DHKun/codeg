@@ -64,6 +64,35 @@ pub async fn list_all_conversations(
     .await
 }
 
+/// Rename a conversation, the way the web handler `update_conversation_title`
+/// does: store the title, broadcast the row, and pass the name on to any
+/// chat channel thread bound to it.
+pub async fn rename_conversation(
+    conn: &DatabaseConnection,
+    emitter: &EventEmitter,
+    chat_channel_manager: &ChatChannelManager,
+    conversation_id: i32,
+    title: String,
+) -> Result<(), crate::app_error::AppCommandError> {
+    conversations::update_conversation_title_core(conn, conversation_id, title).await?;
+    conversations::emit_conversation_upsert(emitter, conn, conversation_id).await;
+    conversations::sync_conversation_title_to_channels_core(conn, chat_channel_manager, conversation_id).await;
+    Ok(())
+}
+
+/// Pin or unpin a conversation, the way the web handler
+/// `update_conversation_pinned` does: store it and broadcast the row.
+pub async fn pin_conversation(
+    conn: &DatabaseConnection,
+    emitter: &EventEmitter,
+    conversation_id: i32,
+    pinned: bool,
+) -> Result<(), crate::app_error::AppCommandError> {
+    conversations::update_conversation_pinned_core(conn, conversation_id, pinned).await?;
+    conversations::emit_conversation_upsert(emitter, conn, conversation_id).await;
+    Ok(())
+}
+
 /// `commands::system_settings::load_system_language_settings`.
 pub async fn load_system_language_settings(
     conn: &DatabaseConnection,
