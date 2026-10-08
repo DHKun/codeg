@@ -2458,7 +2458,14 @@ mod tests {
         click(cx, "图.png");
         settle(cx, "the picture", &|panel| matches!(panel.preview(), Preview::Image(_)));
         click(cx, "blob.bin");
-        settle(cx, "the refusal", &|panel| matches!(panel.preview(), Preview::Unavailable(_)));
+        settle(cx, "the refusal", &|panel| matches!(panel.preview(), Preview::Binary));
+        // A file that went away between being listed and being clicked: the core says why.
+        std::fs::remove_file(project.join("blob.bin")).unwrap();
+        click(cx, "README.md");
+        settle(cx, "the text again", &|panel| matches!(panel.preview(), Preview::Code(_)));
+        click(cx, "blob.bin");
+        settle(cx, "the reason", &|panel| matches!(panel.preview(), Preview::Unavailable(_)));
+        std::fs::write(project.join("blob.bin"), [0u8, 1, 2]).unwrap();
         // Drawn with each of them on screen.
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
 

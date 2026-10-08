@@ -178,9 +178,17 @@ pub enum Preview {
     /// Too much for the editor: plain lines, long ones cut.
     Plain(Vec<SharedString>),
     Image(Arc<Image>),
-    /// Why there is nothing to show, in the core's words: too large, not
-    /// text, unreadable.
+    /// Not text and not a picture this build shows.
+    Binary,
+    /// Why there is nothing to show, in the core's words: too large,
+    /// unreadable.
     Unavailable(SharedString),
+}
+
+/// Whether a file that starts with these bytes is something other than
+/// text: the core's own rule, a zero byte near the start.
+pub fn looks_binary(start: &[u8]) -> bool {
+    start.contains(&0)
 }
 
 /// The lines of a file as the preview shows them.
@@ -198,7 +206,19 @@ enum Loaded {
     Code(String),
     Plain(Vec<SharedString>),
     Image(Arc<Image>),
+    Binary,
     Failed(String),
+}
+
+/// What a file is before it is read as text: a picture, or not text at all.
+fn look(full: &Path) -> Option<Loaded> {
+    use std::io::Read as _;
+    if let Some(image) = picture::from_file(full) {
+        return Some(Loaded::Image(image));
+    }
+    let mut start = Vec::new();
+    std::fs::File::open(full).ok()?.take(2048).read_to_end(&mut start).ok()?;
+    looks_binary(&start).then_some(Loaded::Binary)
 }
 
 pub struct FilesView {
@@ -316,6 +336,7 @@ impl FilesView {
                 this.tree.set_children(&dir, entries);
                 this.tree.prune();
                 this.rows = this.tree.rows();
+                tracing::info!("[native] files rows={}", this.rows.len());
                 cx.notify();
             });
         })
@@ -358,9 +379,8 @@ impl FilesView {
                 let core = core.clone();
                 async move {
                     let full = Path::new(&root).join(&path);
-                    let image = tokio::task::spawn_blocking(move || picture::from_file(&full)).await;
-                    if let Ok(Some(image)) = image {
-                        return Loaded::Image(image);
+                    if let Ok(Some(seen)) = tokio::task::spawn_blocking(move || look(&full)).await {
+                        return seen;
                     }
                     match core.file_text(root, path).await {
                         Ok(text) if fits_editor(&text) => Loaded::Code(text),
@@ -389,8 +409,20 @@ impl FilesView {
                             Preview::Plain(lines)
                         }
                         Loaded::Image(image) => Preview::Image(image),
+                        Loaded::Binary => Preview::Binary,
                         Loaded::Failed(why) => Preview::Unavailable(why.into()),
                     };
+                    // What kind and how much, never which file or what is in it.
+                    match &this.preview {
+                        Preview::Code(language) => {
+                            let lines = this.editor.read(cx).value().lines().count();
+                            tracing::info!("[native] file shown kind=code language={language} lines={lines}");
+                        }
+                        Preview::Plain(lines) => tracing::info!("[native] file shown kind=plain lines={}", lines.len()),
+                        Preview::Image(image) => tracing::info!("[native] file shown kind=image bytes={}", image.bytes.len()),
+                        Preview::Binary => tracing::info!("[native] file shown kind=binary"),
+                        _ => tracing::info!("[native] file shown kind=unavailable"),
+                    }
                     cx.notify();
                 });
             });
@@ -431,7 +463,7 @@ impl FilesView {
                         .when(self.selected.as_deref() == Some(row.path.as_str()), |line| line.bg(theme.accent))
                         .hover(|style| style.bg(theme.accent))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(&path, cx)))
-                        .child(div().flex_none().w_3().text_xs().text_color(theme.muted_foreground).child(mark))
+                        .child(div().flex_none().w_4().text_color(theme.muted_foreground).child(mark))
                         .child(
                             div()
                                 .flex_1()
@@ -471,9 +503,10 @@ impl FilesView {
                         .px_2()
                         .whitespace_nowrap()
                         .child(
-                            div()
+                            h_flex()
                                 .flex_none()
                                 .w(px(8. * digits))
+                                .justify_end()
                                 .text_color(theme.muted_foreground)
                                 .child((index + 1).to_string()),
                         )
@@ -524,6 +557,7 @@ impl Render for FilesView {
         let preview = match &self.preview {
             Preview::Nothing => None,
             Preview::Loading => Some(note(t("SystemSettings.loading"), cx)),
+            Preview::Binary => Some(note(t("Folder.diffPreview.binaryFile"), cx)),
             Preview::Unavailable(why) => Some(note(why.clone(), cx)),
             Preview::Image(image) => Some(
                 div()
