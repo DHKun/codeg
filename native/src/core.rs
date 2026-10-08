@@ -718,7 +718,10 @@ impl Core {
         )
         .await
         .map(|outcome| (outcome.accepted, outcome.version))
-        .map_err(|error| error.to_string())
+        .map_err(|error| match &error.detail {
+            Some(detail) => format!("{error}: {detail}"),
+            None => error.to_string(),
+        })
     }
 
     /// Every agent a conversation can be started with: the built-in ones

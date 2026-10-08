@@ -34,7 +34,7 @@ are never committed. Needs kdotool and spectacle.
   long      a made-up conversation of 5000 items scrolled for six seconds,
             windowed and maximised: frames per second and how long the slow
             frames take, against the display's refresh rate
-  claude    (only when named) the same with the real Claude Code: four short
+  claude    (only when named) the same with the real Claude Code: five short
             prompts, which use the subscription. Installs the adapter through
             the app's own install offer if it is missing.
 
@@ -550,7 +550,7 @@ def check_claude() -> dict:
         return {"error": "the setup did not finish", "stderr": setup.stderr[-400:]}
     result: dict = {"agents_before": claude_agents()}
 
-    run = Run("claude", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=600, data=data)
+    run = Run("claude", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=900, data=data)
     run.wait_for("[native] sidebar folders=")
     run.find_window()
     send = lambda text: run.link("codeg://dev/send?text=" + urllib.parse.quote(text))
@@ -561,13 +561,16 @@ def check_claude() -> dict:
         turns += 1
         return run.wait_for_count("[native] turn over", turns, timeout)
 
-    run.link(f"codeg://dev/new?folder={made['folder']}&agent=claude_code")
+    # A new conversation connects at once; if the adapter is missing, the
+    # install is offered instead.
     t0 = time.monotonic()
-    send("Reply with exactly: ok")
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not (run.count("connected as") or run.count("is not installed")):
+    run.link(f"codeg://dev/new?folder={made['folder']}&agent=claude_code")
+    deadline = time.monotonic() + 60
+    # "did not connect" is the conversation's own line. (Not "is not
+    # installed": the toolkit says that about a font on every start.)
+    while time.monotonic() < deadline and not (run.count("connected as") or run.count("did not connect")):
         time.sleep(0.1)
-    if run.count("is not installed"):
+    if run.count("did not connect"):
         time.sleep(0.5)
         run.screenshot("claude-1-not-installed.png", shots)
         t_install = time.monotonic()
@@ -577,6 +580,15 @@ def check_claude() -> dict:
         t0 = time.monotonic()
     result["connected"] = run.wait_for("connected as", 90)
     result["connect_s"] = round(time.monotonic() - t0, 1)
+    # What it lets the user choose, by id.
+    run.wait_for("[native] selectors: ", 30)
+    offered = [l.split("[native] selectors: ")[-1] for l in run.text().splitlines() if "[native] selectors: " in l]
+    result["selectors"] = offered[-1] if offered else None
+    time.sleep(1.0)
+    run.screenshot("claude-1b-selectors.png", shots)
+
+    t0 = time.monotonic()
+    send("Reply with exactly: ok")
     result["first_answer"] = turn_over(120)
     result["first_answer_s"] = round(time.monotonic() - t0, 1)
     time.sleep(0.6)
@@ -594,6 +606,15 @@ def check_claude() -> dict:
     result["file_written"] = (workspace / "a.txt").exists()
     time.sleep(0.6)
     run.screenshot("claude-4-tool-done.png", shots)
+
+    # An image goes with the prompt, and the agent says what it sees.
+    icon = REPO / "src-tauri" / "icons" / "128x128.png"
+    run.link("codeg://dev/attach?path=" + urllib.parse.quote(str(icon), safe=""))
+    time.sleep(0.5)
+    send("What is in this image? One short line.")
+    result["image_turn_over"] = turn_over(120)
+    time.sleep(0.6)
+    run.screenshot("claude-4b-image.png", shots)
 
     send("Count from 1 to 300, one number per line.")
     time.sleep(4)
@@ -615,15 +636,15 @@ def check_claude() -> dict:
     time.sleep(1)
     result["agents_after_close"] = claude_agents()
 
-    # A new launch: the history comes from Claude Code's own session file,
-    # and the next prompt picks the same session up.
-    again = Run("claude-reopen", ["codeg://session/1"], env=dict(os.environ, CODEG_NATIVE_DEV="1"),
-                seconds=240, data=data)
+    # A new launch: the tab comes back, its history comes from Claude
+    # Code's own session file, and the next prompt picks the session up.
+    again = Run("claude-reopen", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=240, data=data)
     result["reopened"] = again.wait_for("[native] conversation 1 turns=")
     line = next((l for l in again.text().splitlines() if "[native] conversation 1 turns=" in l), "")
     result["history"] = line.split("[native] conversation 1 ")[-1]
     again.find_window()
     time.sleep(0.8)
+    result["agents_while_reading"] = claude_agents()
     again.screenshot("claude-7-reopened.png", shots)
     again.link("codeg://dev/send?text=" + urllib.parse.quote("What was the first thing I asked you? One short line."))
     result["resumed"] = again.wait_for("connected as", 90) and again.wait_for_count("[native] turn over", 1, 120)

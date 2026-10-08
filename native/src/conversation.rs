@@ -310,6 +310,8 @@ pub struct ConversationView {
     visible: bool,
     /// What the tab last showed, to tell when it has to be drawn again.
     shown_to_tab: (bool, bool),
+    /// The selectors last written to the log, so that they are only when they change.
+    logged_selectors: Vec<String>,
     _load: Task<()>,
     _pump: Option<Task<()>>,
     _heartbeat: Option<Task<()>>,
@@ -365,6 +367,7 @@ impl ConversationView {
             bench: None,
             visible: true,
             shown_to_tab: (false, false),
+            logged_selectors: Vec::new(),
             _load: load,
             _pump: None,
             _heartbeat: None,
@@ -449,7 +452,11 @@ impl ConversationView {
     /// The agent's selectors, as `(id, value in force)`. The modes, when
     /// the agent has them apart from its other selectors, come as `mode`.
     pub fn selectors(&self) -> Vec<(String, String)> {
-        let mode = self.live.modes.iter().map(|modes| ("mode".to_string(), modes.current_mode_id.clone()));
+        // An agent that lists its mode among its selectors reports its
+        // modes the old way as well: one of the two is enough.
+        let mode_is_a_selector = self.live.config_options.iter().any(|option| option.category.as_deref() == Some("mode"));
+        let modes = self.live.modes.iter().filter(|_| !mode_is_a_selector);
+        let mode = modes.map(|modes| ("mode".to_string(), modes.current_mode_id.clone()));
         let options = self.live.config_options.iter().map(|option| {
             let value = match &option.kind {
                 SessionConfigKindInfo::Select(select) => select.current_value.clone(),
@@ -872,6 +879,12 @@ impl ConversationView {
         }
         if was_active && !self.live.turn_active {
             cx.emit(ConversationEvent::Settled);
+        }
+        // Which selectors the agent offers, by id: not what they are set to.
+        let selectors: Vec<String> = self.selectors().into_iter().map(|(id, _)| id).collect();
+        if selectors != self.logged_selectors {
+            tracing::info!("[native] selectors: {}", selectors.join(", "));
+            self.logged_selectors = selectors;
         }
         self.tell_tab(cx);
         cx.notify();

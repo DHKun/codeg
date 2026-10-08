@@ -50,18 +50,20 @@
 |---|---|
 | `4-changes.png` | 会话右边的「变更」面板：一个改过的文件和一个新文件（各带一个勾），下面是选中文件的 diff，最底下是提交说明和「提交代码」按钮。侧栏顶上是「打开文件夹」，状态栏右边是「变更」「终端」两个开关 |
 
-### 真实的 Claude Code（`smoke.py claude`，四句很短的话，会用订阅额度）
+### 真实的 Claude Code（`smoke.py claude`，几句很短的话，会用订阅额度）
 
-2026-10-07 跑了一次。
+跑过两次：2026-10-07（阶段 3 结束时）和 2026-10-08（阶段 4 做了一批之后）。除了 `claude-1-not-installed.png` 是第一次的（那时本机还没装适配器），其余都是第二次的。
 
 | 图 | 内容 |
 |---|---|
 | `claude-1-not-installed.png` | 本机当时没装 `claude-agent-acp` 适配器：给出安装按钮 |
-| `claude-2-answer.png` | 装好后自动连上并发出留着的那句话，得到回答 |
-| `claude-3-permission.png` | 让它建一个文件：Claude Code 自己的三个权限选项 |
-| `claude-4-tool-done.png` | 允许之后：文件写好 |
+| `claude-1b-selectors.png` | 新建会话后、发话之前：Claude Code 报上来的四个选择器（模式、模型、强度、快速模式） |
+| `claude-2-answer.png` | 「Reply with exactly: ok」的回答 |
+| `claude-3-permission.png` | 让它建一个文件：Claude Code 自己的权限选项 |
+| `claude-4-tool-done.png` | 允许之后：文件写好，工具卡片显示路径和新增的内容 |
+| `claude-4b-image.png` | 附上一张图标问「图里是什么」，它描述了图标的样子 |
 | `claude-5-streaming.png`、`claude-6-stopped.png` | 让它从 1 数到 300，中途停止 |
-| `claude-7-reopened.png` | 关掉重开，历史来自 Claude Code 自己的会话文件 |
+| `claude-7-reopened.png` | 关掉重开：标签自己回来，历史来自 Claude Code 自己的会话文件，没有启动 agent |
 | `claude-8-resumed.png` | 接着问「我第一句问的是什么」，它答得出来：恢复的是同一个会话 |
 
-`claude-1` 到 `claude-6` 和 `claude-8` 是那一次真实运行时截的，之后界面有三处小改动没有重截（重截要再花额度）：用户消息改为原样显示而不按 Markdown 解析；工具输入改为一行一个字段；「未安装」的提示改用界面语言。`claude-7` 是改完之后重截的（只读历史，不启动 agent），`7-not-installed.png` 是改完之后的安装提示。
+`claude-4b`、`claude-5`、`claude-6` 的输入框里有一个「-」，不是程序打的：那几分钟屏幕被我点亮着、窗口在最前面，是那时候键盘上按到的。

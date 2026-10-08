@@ -148,10 +148,12 @@ pub struct Shell {
     _tasks: Vec<Task<()>>,
 }
 
-type Booted = Arc<std::sync::Mutex<Option<Arc<Core>>>>;
+pub type Booted = Arc<std::sync::Mutex<Option<Arc<Core>>>>;
 
 impl Shell {
-    fn new(
+    /// The window's content. Boots the core on `runtime` and puts it in
+    /// `booted` once it is up.
+    pub fn new(
         launch: Launch,
         runtime: tokio::runtime::Handle,
         booted: Booted,
@@ -548,7 +550,15 @@ impl Shell {
         let (items, version) = (self.tabs.to_opened(), self.tabs_version);
         cx.spawn(async move |this, cx| {
             let mut version = version;
-            for _ in 0..2 {
+            // Tried again when the core holds a newer version of the set
+            // (it is taken and the save repeated), and when the database
+            // refuses: a tab for a conversation that was created this
+            // instant can arrive before the row it points at is visible.
+            let mut failure = None;
+            for attempt in 0..6 {
+                if attempt > 0 {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                }
                 let saved = core.spawn({
                     let (core, items) = (core.clone(), items.clone());
                     async move { core.save_tabs(items, version).await }
@@ -556,16 +566,17 @@ impl Shell {
                 match saved.await {
                     Ok(Ok((accepted, current))) => {
                         version = current;
+                        failure = None;
                         if accepted {
                             break;
                         }
                     }
-                    Ok(Err(error)) => {
-                        tracing::warn!("[native] the tabs were not saved: {error}");
-                        break;
-                    }
+                    Ok(Err(error)) => failure = Some(error),
                     Err(_) => break,
                 }
+            }
+            if let Some(error) = failure {
+                tracing::warn!("[native] the tabs were not saved: {error}");
             }
             let _ = this.update(cx, |this, cx| {
                 this.tabs_version = version;
@@ -915,6 +926,32 @@ impl Shell {
             .border_color(cx.theme().border)
             .child(header)
             .child(div().flex_1().min_h_0().children(self.terminals.get(self.front_terminal).cloned()))
+    }
+
+    /// Whether the list and the last run's tabs are in: conversations can be opened.
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// The conversations the tabs are for, in order; `None` for one that
+    /// has not had its first prompt.
+    pub fn open_tabs(&self) -> Vec<Option<i32>> {
+        self.tabs.tabs().iter().map(|tab| tab.spec.conversation_id).collect()
+    }
+
+    /// The view of the conversation in front, once it has one.
+    pub fn front_conversation(&self) -> Option<Entity<ConversationView>> {
+        self.tabs.active_tab()?.content.clone()
+    }
+
+    /// Whether the list has the folder of this id.
+    pub fn has_folder(&self, id: i32) -> bool {
+        self.sidebar.folders.iter().any(|folder| folder.id == id)
+    }
+
+    /// Whether the tab set as it is now has been stored.
+    pub fn tabs_are_saved(&self) -> bool {
+        !self.saving_tabs && !self.save_tabs_again
     }
 
     /// The conversation in front, if it has a row yet.
