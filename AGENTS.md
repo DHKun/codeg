@@ -139,6 +139,7 @@ cargo build --release --example fake_agent_setup --bin codeg-native   # 产物�
 docs/native/tools/check-core.sh --all      # 核心（无 Tauri）、上游桌面构建、原生端，一起检查
 python3 docs/native/tools/smoke.py         # 真机冒烟：启动防护、单实例、启动时间、Wayland、最大化、空闲、一次完整对话（假 agent）
 python3 docs/native/tools/smoke.py claude  # 真实的 Claude Code，四句短话，会用订阅额度，只在需要时跑
+python3 docs/native/tools/smoke.py --offscreen files changes   # 同样的真窗口检查，但开在不上屏的第二个 KWin 里：不弹窗、不抢键盘
 ```
 
 - 跑真会话的测试用假 agent（`native/tests/fake_agent.py`）。不要让测试依赖本机装了哪些真 agent。
