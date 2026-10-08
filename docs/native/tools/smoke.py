@@ -422,6 +422,12 @@ def check_session() -> dict:
     time.sleep(0.5)
     run.screenshot("5c-tools.png", shots)
 
+    # Code blocks in two languages, coloured, each with its copy button.
+    send("show some code")
+    result["code_turn_over"] = run.wait_for_count("[native] turn over", 5)
+    time.sleep(0.8)
+    run.screenshot("5d-code.png", shots)
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()

@@ -112,10 +112,10 @@
 | 1.4 | 斜杠命令、专家命令 | `chat/composer/composer-commands`、`experts-command-menu` | `acp_list_agent_skills`、`experts_list` | — | 弹出菜单 | 未开始 |
 | 1.5 | 附件和图片：选择、拖入、粘贴、缩略图 | `chat/composer/use-composer-attachments`、`composer-image-thumbnails`、`clipboard-actions` | `create_chat_dir`、`read_file_base64` | — | 剪贴板读图，拖放，图片解码 | 未开始 |
 | 1.6 | 发送、排队、中止 | `chat/message-input`、`message-queue-display` | `acp_prompt`、`acp_cancel` | `acp://event` | — | 进行中。发送和中止已做；回合进行中不能再发（没有排队） |
-| 1.7 | 流式 Markdown | `message/live-transcript-view`、`ai-elements/message` | — | `acp://event` | 增量 Markdown，节流 | 进行中。流式增量解析（只解析新增部分）；用户消息按原文显示。表格、公式等见 1.8、1.9 |
-| 1.8 | 代码块高亮与复制 | `ai-elements/code-block` | — | — | 语法高亮 | 未开始 |
+| 1.7 | 流式 Markdown | `message/live-transcript-view`、`ai-elements/message` | — | `acp://event` | 增量 Markdown，节流 | 进行中。流式增量解析（只解析新增部分），文字可选中复制；用户消息按原文显示。公式等见 1.9 |
+| 1.8 | 代码块高亮与复制 | `ai-elements/code-block` | — | — | 语法高亮 | 进行中。17 种常用语言着色，每个代码块有复制按钮；其余语言不着色；没有行号、没有折叠长代码块 |
 | 1.9 | 数学公式、mermaid 图 | `ai-elements/mermaid-block` | — | — | 先显示源码，后补渲染 | 未开始 |
-| 1.10 | 推理过程折叠 | `ai-elements/reasoning` | — | `acp://event` | — | 进行中。思考过程显示前 8 行，不能展开 |
+| 1.10 | 推理过程折叠 | `ai-elements/reasoning` | — | `acp://event` | — | 完成。进行时显示最新几行，结束后折成一行，点击展开；没有显示思考用时（核心的事件里没有这个时长） |
 | 1.11 | 工具调用卡片，按工具种类分样式 | `message/tool-call-block`、`agent-tool-call`、`lib/adapters/` | — | `acp://event` | 适配层要在 Rust 重写 | 进行中。命令、读文件、改文件、搜索、抓取各有样式，其余按字段全部显示；点标题行展开。待办列表、子 agent、提问等还没有专门的卡片，没有图标 |
 | 1.12 | 工具输出里的 diff、终端输出、搜索结果、JSON 树、文件树 | `ai-elements/terminal`、`json-tree`、`file-tree`、`message/search-results-output` | — | — | diff 视图，等宽文本 | 进行中。改文件显示逐行对比（上下文加删改，无行内对比、无高亮）；命令和搜索的输出按等宽文字显示并截断；没有 JSON 树、文件树、ANSI 颜色 |
 | 1.13 | 权限确认 | `chat/permission-dialog` | `acp_respond_permission` | `acp://event` | — | 进行中。显示 agent 给的全部选项并回传所选；选项附带的说明（`_meta.permission`）没显示，排队的多个请求一次只显示一个 |
