@@ -175,8 +175,13 @@ pub enum Selector {
 /// What the sidebar shows.
 #[derive(Default, Clone)]
 pub struct Sidebar {
+    /// Every folder there is a row for: what a conversation's folder is
+    /// looked up in, whether or not the list shows it.
     pub folders: Vec<FolderDetail>,
     pub conversations: Vec<DbConversationSummary>,
+    /// The folders that are not on the list: taken off it by the user, or
+    /// only ever known because an agent was handed work there.
+    pub closed: std::collections::HashSet<i32>,
 }
 
 /// The outcome of importing the agents' own session files.
@@ -472,7 +477,19 @@ impl Core {
         )
         .await
         .map_err(|error| error.to_string())?;
-        Ok(Sidebar { folders, conversations })
+        let open: std::collections::HashSet<i32> = codeg_lib::commands::folders::list_open_folder_details_core(&state.db)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|folder| folder.id)
+            .collect();
+        // Chat folders are never "open"; whether they show is the list's business.
+        let closed = folders
+            .iter()
+            .filter(|folder| folder.kind == codeg_lib::db::entities::folder::FolderKind::Regular && !open.contains(&folder.id))
+            .map(|folder| folder.id)
+            .collect();
+        Ok(Sidebar { folders, conversations, closed })
     }
 
     /// The turns of a stored conversation, parsed from the agent's own
@@ -955,6 +972,35 @@ impl Core {
     pub async fn rename_conversation(&self, id: i32, title: String) -> Result<(), String> {
         let state = &self.state;
         native_api::rename_conversation(&state.db.conn, &state.emitter, &state.chat_channel_manager, id, title)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Say where a conversation stands: `completed`, `pending_review`, ….
+    pub async fn set_conversation_status(&self, id: i32, status: &str) -> Result<(), String> {
+        codeg_lib::commands::conversations::update_conversation_status_core(&self.state.db.conn, id, status.to_string())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The name a folder goes by in the list, beside its own; `None` or
+    /// an empty one takes it away.
+    pub async fn set_folder_alias(&self, id: i32, alias: Option<String>) -> Result<(), String> {
+        codeg_lib::commands::folders::update_folder_alias_core(&self.state.db, id, alias).await.map(drop).map_err(|error| error.to_string())
+    }
+
+    /// The agent a new conversation in the folder starts with.
+    pub async fn set_folder_default_agent(&self, id: i32, agent: Option<AgentType>) -> Result<(), String> {
+        codeg_lib::commands::folders::update_folder_default_agent_core(&self.state.emitter, &self.state.db, id, agent)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Take a folder off the list. Its conversations are kept, and are back
+    /// when the folder is opened again; the tabs stored for it are not.
+    pub async fn remove_folder(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::folders::remove_folder_from_workspace_core(&self.state.emitter, &self.state.db, id)
             .await
             .map_err(|error| error.to_string())
     }

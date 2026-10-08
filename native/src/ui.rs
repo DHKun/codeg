@@ -190,6 +190,8 @@ pub struct Shell {
     renaming_since: Instant,
     /// The conversation whose row asks whether it is really to be deleted.
     deleting: Option<i32>,
+    /// The folder whose row is a box to type its alias into.
+    aliasing: Option<(i32, Entity<InputState>)>,
     /// The panels that can stand beside the conversation, made when first
     /// asked for, and which of them is shown: what changed in its folder,
     /// or the files of its folder.
@@ -327,6 +329,7 @@ impl Shell {
             renaming: None,
             renaming_since: Instant::now(),
             deleting: None,
+            aliasing: None,
             changes: None,
             files: None,
             log: None,
@@ -657,7 +660,8 @@ impl Shell {
     /// opened last when none is.
     pub fn new_conversation_here(&mut self, cx: &mut Context<Self>) {
         let front = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
-        let recent = self.sidebar.folders.iter().filter(|folder| folder.kind != FolderKind::Chat).max_by_key(|folder| folder.last_opened_at);
+        let on_the_list = |folder: &&codeg_lib::models::folder::FolderDetail| folder.kind != FolderKind::Chat && !self.sidebar.closed.contains(&folder.id);
+        let recent = self.sidebar.folders.iter().filter(on_the_list).max_by_key(|folder| folder.last_opened_at);
         if let Some(folder) = front.or(recent.map(|folder| folder.id)) {
             self.new_conversation(folder, None, cx);
         }
@@ -809,7 +813,12 @@ impl Shell {
     /// The conversations the list holds: all but those of agents that were
     /// handed work, which are reached from the tool call that started them.
     pub fn listed_conversations(&self) -> Vec<i32> {
-        self.sidebar.conversations.iter().filter(|conversation| conversation.parent_id.is_none()).map(|conversation| conversation.id).collect()
+        self.sidebar
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.parent_id.is_none() && !self.sidebar.closed.contains(&conversation.folder_id))
+            .map(|conversation| conversation.id)
+            .collect()
     }
 
     pub fn fonts_view(&self) -> Option<Entity<FontsView>> {
@@ -1148,8 +1157,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Run a change to the stored conversations. The list follows through
-    /// the core's own events; only a failure needs saying here.
+    /// Run a change to what is stored, and read the list again after it:
+    /// not every change is told by an event of the core's.
     fn change<F>(&mut self, cx: &mut Context<Self>, call: impl FnOnce(Arc<Core>) -> F + Send + 'static)
     where
         F: std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -1158,11 +1167,14 @@ impl Shell {
         let done = core.spawn(call(core.clone()));
         cx.spawn(async move |this, cx| {
             let failure = match done.await {
-                Ok(Ok(())) => return,
+                Ok(Ok(())) => {
+                    let _ = this.update(cx, |this, cx| this.reload_sidebar(cx));
+                    return;
+                }
                 Ok(Err(error)) => error,
                 Err(error) => error.to_string(),
             };
-            tracing::warn!("[native] a change to a conversation failed: {failure}");
+            tracing::warn!("[native] a change to what is stored failed: {failure}");
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(failure.into());
                 cx.notify();
@@ -1172,6 +1184,76 @@ impl Shell {
     }
 
     // ---- folders -----------------------------------------------------------
+
+    /// Turn a folder's row into a box holding its alias, to type another
+    /// into. Enter keeps it (an empty one takes the alias away); leaving
+    /// the box does not.
+    pub fn begin_alias(&mut self, folder: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self.sidebar.folders.iter().find(|detail| detail.id == folder) else { return };
+        let (alias, placeholder) = (detail.alias.clone().unwrap_or_default(), self.t("Folder.sidebar.folderHeaderMenu.setAliasPlaceholder"));
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(alias).placeholder(placeholder));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.subscribe(&input, move |this, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let alias = input.read(cx).value().to_string();
+                this.set_alias(folder, alias, cx);
+            }
+            // As with a conversation's title: not in the first moments,
+            // while the menu hands the focus about as it closes.
+            InputEvent::Blur => {
+                let settled = this.renaming_since.elapsed() > Duration::from_millis(300);
+                if settled && this.aliasing.as_ref().is_some_and(|(aliased, _)| *aliased == folder) {
+                    this.aliasing = None;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        self.aliasing = Some((folder, input));
+        self.renaming_since = Instant::now();
+        cx.notify();
+    }
+
+    /// Give a folder an alias, or with an empty one take it away.
+    pub fn set_alias(&mut self, folder: i32, alias: String, cx: &mut Context<Self>) {
+        self.aliasing = None;
+        let alias = Some(alias.trim().to_string()).filter(|alias| !alias.is_empty());
+        self.change(cx, move |core| async move { core.set_folder_alias(folder, alias).await });
+        cx.notify();
+    }
+
+    /// The agent new conversations in the folder start with; `None` leaves
+    /// it to the default.
+    pub fn set_default_agent(&mut self, folder: i32, agent: Option<AgentType>, cx: &mut Context<Self>) {
+        self.change(cx, move |core| async move { core.set_folder_default_agent(folder, agent).await });
+    }
+
+    /// Take a folder off the list, and its tabs with it. Its conversations
+    /// are kept: they are back when the folder is opened again. Not while
+    /// one of them is working, which closing its tab would cut off.
+    pub fn remove_folder(&mut self, folder: i32, cx: &mut Context<Self>) {
+        let of_folder: Vec<usize> =
+            self.tabs.tabs().iter().enumerate().filter(|(_, tab)| tab.spec.folder_id == folder).map(|(index, _)| index).collect();
+        let busy = of_folder.iter().any(|index| self.tabs.tabs()[*index].content.as_ref().is_some_and(|view| view.read(cx).is_busy()));
+        if busy {
+            self.notice = Some(self.t("Folder.chat.messageList.forkBusy"));
+            cx.notify();
+            return;
+        }
+        for index in of_folder.into_iter().rev() {
+            self.tabs.close(index);
+        }
+        self.tabs_changed(cx);
+        self.change(cx, move |core| async move { core.remove_folder(folder).await });
+        cx.notify();
+    }
+
+    /// Say that a conversation is done with, or that it is not after all.
+    pub fn set_conversation_done(&mut self, id: i32, done: bool, cx: &mut Context<Self>) {
+        let status = if done { "completed" } else { "pending_review" };
+        self.change(cx, move |core| async move { core.set_conversation_status(id, status).await });
+    }
 
     /// Ask for a directory and add it to the folders.
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -1995,8 +2077,33 @@ impl Shell {
     fn folder_row(&self, index: usize, folder: usize, conversations: usize, cx: &mut Context<Self>) -> AnyElement {
         let detail = &self.sidebar.folders[folder];
         let id = detail.id;
-        let name: SharedString = detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into();
+        // With an alias, the alias and then its own name.
+        let name: SharedString = match &detail.alias {
+            Some(alias) => format!("{alias} [{}]", detail.name).into(),
+            None => detail.name.clone().into(),
+        };
         let collapsed = self.collapsed.contains(&id);
+        // Being given an alias: the row is a box to type it in.
+        if let Some((_, input)) = self.aliasing.as_ref().filter(|(aliased, _)| *aliased == id) {
+            return h_flex()
+                .h(rems(ROW_HEIGHT / 16.))
+                .w_full()
+                .px_3()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+                .into_any_element();
+        }
+        let (path, default_agent) = (detail.path.clone(), detail.default_agent_type);
+        let labels = [
+            self.t("Folder.conversationCard.newConversation"),
+            self.t("Folder.sidebar.folderHeaderMenu.setAlias"),
+            self.t("Folder.sidebar.folderHeaderMenu.setDefaultAgent"),
+            self.t("Folder.sidebar.folderHeaderMenu.defaultAgentNone"),
+            self.t("Folder.fileTreeTab.copyPath"),
+            format!("{} · {}", self.t("Folder.fileTreeTab.openIn"), self.t("Folder.fileTreeTab.openInFileManager")).into(),
+            self.t("Folder.sidebar.folderHeaderMenu.removeFromWorkspace"),
+        ];
+        let (shell, agents) = (cx.entity().downgrade(), self.choices.clone());
         let toggle = h_flex()
             .id(("folder", index))
             .flex_1()
@@ -2015,6 +2122,7 @@ impl Shell {
             .child(div().w_3().text_xs().text_color(cx.theme().muted_foreground).child(if collapsed { "▸" } else { "▾" }))
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name));
         h_flex()
+            .id(("folder-row", index))
             .h(rems(ROW_HEIGHT / 16.))
             .w_full()
             .pl_3()
@@ -2022,6 +2130,43 @@ impl Shell {
             .gap_2()
             .items_center()
             .hover(|style| style.bg(cx.theme().accent))
+            .context_menu(move |menu, window, cx| {
+                let [new, alias, default, none, copy, reveal, remove] = labels.clone();
+                let on = |act: fn(&mut Shell, i32, &mut Context<Shell>)| {
+                    let shell = shell.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let _ = shell.update(cx, |this, cx| act(this, id, cx));
+                    }
+                };
+                let (to_alias, to_agents, agents, path, shown) = (shell.clone(), shell.clone(), agents.clone(), path.clone(), path.clone());
+                menu.item(PopupMenuItem::new(new).on_click(on(|this, id, cx| this.new_conversation(id, None, cx))))
+                    .item(PopupMenuItem::new(alias).on_click(move |_, window, cx| {
+                        // Once the menu has closed: it takes the focus back as it goes.
+                        let shell = to_alias.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |this, cx| this.begin_alias(id, window, cx));
+                        });
+                    }))
+                    .submenu(default, window, cx, move |mut menu, _, _| {
+                        let choose = |agent: Option<AgentType>| {
+                            let shell = to_agents.clone();
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = shell.update(cx, |this, cx| this.set_default_agent(id, agent, cx));
+                            }
+                        };
+                        menu = menu.item(PopupMenuItem::new(none.clone()).checked(default_agent.is_none()).on_click(choose(None)));
+                        for agent in &agents {
+                            let item = PopupMenuItem::new(agent.to_string()).checked(default_agent == Some(*agent));
+                            menu = menu.item(item.on_click(choose(Some(*agent))));
+                        }
+                        menu
+                    })
+                    .separator()
+                    .item(PopupMenuItem::new(copy).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))))
+                    .item(PopupMenuItem::new(reveal).on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&shown))))
+                    .separator()
+                    .item(PopupMenuItem::new(remove).on_click(on(|this, id, cx| this.remove_folder(id, cx))))
+            })
             .child(toggle)
             .child(div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(conversations.to_string()))
             .child(
@@ -2089,10 +2234,12 @@ impl Shell {
         }
 
         let pinned = summary.pinned_at.is_some();
-        let (rename, pin, delete) = (
+        let done = summary.status.as_str() == "completed";
+        let (rename, pin, delete, mark) = (
             self.t("Folder.conversationCard.rename"),
             self.t(if pinned { "Folder.conversationCard.unpin" } else { "Folder.conversationCard.pin" }),
             self.t("Folder.conversationCard.delete"),
+            self.t(if done { "Folder.conversationCard.reopen" } else { "Folder.conversationCard.markCompleted" }),
         );
         let shell = cx.entity().downgrade();
         row.cursor_pointer()
@@ -2106,7 +2253,7 @@ impl Shell {
                     .child(short_time(summary.updated_at)),
             )
             .context_menu(move |menu, _, _| {
-                let (to_rename, to_pin, to_delete) = (shell.clone(), shell.clone(), shell.clone());
+                let (to_rename, to_pin, to_delete, to_mark) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
                 menu.item(PopupMenuItem::new(rename.clone()).on_click(move |_, window, cx| {
                     // Once the menu has closed: it takes the focus back as it goes.
                     let shell = to_rename.clone();
@@ -2116,6 +2263,9 @@ impl Shell {
                 }))
                 .item(PopupMenuItem::new(pin.clone()).on_click(move |_, _, cx| {
                     let _ = to_pin.update(cx, |this, cx| this.pin_conversation(id, !pinned, cx));
+                }))
+                .item(PopupMenuItem::new(mark.clone()).on_click(move |_, _, cx| {
+                    let _ = to_mark.update(cx, |this, cx| this.set_conversation_done(id, !done, cx));
                 }))
                 .separator()
                 .item(PopupMenuItem::new(delete.clone()).on_click(move |_, _, cx| {
@@ -2528,8 +2678,12 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str) -> Vec<Row>
         query.is_empty() || sidebar.conversations[*index].title.as_deref().unwrap_or_default().to_lowercase().contains(&query)
     };
     // The conversation of an agent that was handed work belongs to the
-    // tool call that started it, not to the list.
-    let listed = |index: &usize| sidebar.conversations[*index].parent_id.is_none();
+    // tool call that started it, not to the list; and what is in a folder
+    // taken off the list is off it too.
+    let listed = |index: &usize| {
+        let conversation = &sidebar.conversations[*index];
+        conversation.parent_id.is_none() && !sidebar.closed.contains(&conversation.folder_id)
+    };
     let mut pinned: Vec<usize> = (0..sidebar.conversations.len())
         .filter(listed)
         .filter(|index| sidebar.conversations[*index].pinned_at.is_some())
@@ -2553,6 +2707,9 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str) -> Vec<Row>
     }
     for folder in folders {
         let id = sidebar.folders[folder].id;
+        if sidebar.closed.contains(&id) {
+            continue;
+        }
         let mut conversations = by_folder.remove(&id).unwrap_or_default();
         let hidden = if query.is_empty() { sidebar.folders[folder].kind == FolderKind::Chat } else { true };
         if conversations.is_empty() && hidden {
@@ -3752,6 +3909,83 @@ mod tests {
         until(cx, &shell, "the deletion", |shell| shell.sidebar.conversations.len() == 1);
         assert!(shell.update(cx, |shell, _| shell.tabs.is_empty()));
         assert_eq!(shell.update(cx, |shell, _| title_of(shell, ids[1])).as_deref(), Some("乙"));
+
+        // Marked as done, and not after all.
+        let status_of = |shell: &Shell, id: i32| shell.sidebar.conversations.iter().find(|row| row.id == id).map(|row| row.status.to_string());
+        shell.update(cx, |shell, cx| shell.set_conversation_done(ids[1], true, cx));
+        until(cx, &shell, "the mark", |shell| status_of(shell, ids[1]).as_deref() == Some("completed"));
+        shell.update(cx, |shell, cx| shell.set_conversation_done(ids[1], false, cx));
+        until(cx, &shell, "the mark to go", |shell| status_of(shell, ids[1]).as_deref() == Some("pending_review"));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// A folder's own actions: an alias typed into its row, the agent new
+    /// conversations in it start with, and taking it off the list, which
+    /// closes its tabs and keeps its conversations.
+    #[gpui_kit::test]
+    fn a_folder_is_given_an_alias_and_a_default_agent_and_taken_off_the_list(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let (one, other) = (dir.path().join("one"), dir.path().join("other"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let (folders, kept) = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let mut folders = Vec::new();
+            for path in [&one, &other] {
+                folders.push(folder_service::add_folder(conn, path.to_str().unwrap()).await.unwrap().id);
+            }
+            let kept = conversation_service::create(conn, folders[0], AgentType::ClaudeCode, Some("留着".into()), None).await.unwrap().id;
+            (folders, kept)
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the folders", |shell| shell.sidebar.folders.len() == 2 && shell.sidebar.conversations.len() == 1);
+        let folder = |shell: &Shell, id: i32| shell.sidebar.folders.iter().find(|detail| detail.id == id).cloned();
+
+        // An alias typed into the row; an empty one takes it away again.
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.begin_alias(folders[0], window, cx));
+            window.render_frame(cx);
+            window.input("主仓库", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the alias", |shell| folder(shell, folders[0]).and_then(|detail| detail.alias).as_deref() == Some("主仓库"));
+        shell.update(cx, |shell, cx| shell.set_alias(folders[0], "  ".into(), cx));
+        until(cx, &shell, "the alias to go", |shell| folder(shell, folders[0]).is_some_and(|detail| detail.alias.is_none()));
+
+        // The agent a new conversation in it starts with.
+        shell.update(cx, |shell, cx| shell.set_default_agent(folders[0], Some(AgentType::Codex), cx));
+        until(cx, &shell, "the default agent", |shell| folder(shell, folders[0]).and_then(|detail| detail.default_agent_type) == Some(AgentType::Codex));
+        shell.update(cx, |shell, cx| {
+            shell.new_conversation(folders[0], None, cx);
+            shell.new_conversation(folders[1], None, cx);
+        });
+        assert_eq!(
+            shell.update(cx, |shell, _| shell.tabs.tabs().iter().map(|tab| (tab.spec.folder_id, tab.spec.agent)).collect::<Vec<_>>()),
+            [(folders[0], AgentType::Codex), (folders[1], AgentType::ClaudeCode)]
+        );
+
+        // Taken off the list: its tab goes, the other folder's stays, and
+        // its conversation is still stored.
+        shell.update(cx, |shell, cx| shell.remove_folder(folders[0], cx));
+        until(cx, &shell, "the folder to go", |shell| shell.sidebar.closed.contains(&folders[0]));
+        assert!(
+            shell.update(cx, |shell, _| shell.rows.iter().all(|row| !matches!(row, Row::Folder { folder, .. } if shell.sidebar.folders[*folder].id == folders[0]))),
+            "no row for it"
+        );
+        assert!(shell.update(cx, |shell, _| shell.listed_conversations().is_empty()), "nor for what is in it");
+        assert_eq!(shell.update(cx, |shell, _| shell.tabs.tabs().iter().map(|tab| tab.spec.folder_id).collect::<Vec<_>>()), [folders[1]]);
+        let stored = runtime.block_on(conversation_service::list_by_folder(&core.state.db.conn, folders[0], None, None, None, None)).unwrap();
+        assert_eq!(stored.iter().map(|row| row.id).collect::<Vec<_>>(), [kept]);
+        // Opened again, it is back with what it had.
+        shell.update(cx, |shell, cx| shell.open_folder(one.clone(), cx));
+        until(cx, &shell, "the folder back", |shell| !shell.sidebar.closed.contains(&folders[0]) && shell.listed_conversations() == [kept]);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
