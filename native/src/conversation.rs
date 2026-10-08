@@ -159,6 +159,9 @@ pub enum ConversationEvent {
     Linked(i32),
     /// The turn that was running is over.
     Settled,
+    /// What a tab shows of the conversation changed: whether a turn is
+    /// running, whether it waits for the user, its title.
+    Changed,
 }
 
 /// Where the view's own session stands, as far as the view drives it. Once
@@ -301,6 +304,12 @@ pub struct ConversationView {
     /// The tool cards the user opened to see all of, by place in the list.
     opened: HashSet<usize>,
     bench: Option<Bench>,
+    /// Whether this is the conversation in front. One that is not keeps its
+    /// session only while a turn runs; an idle one is left for the core to
+    /// close, and reopened by the next prompt.
+    visible: bool,
+    /// What the tab last showed, to tell when it has to be drawn again.
+    shown_to_tab: (bool, bool),
     _load: Task<()>,
     _pump: Option<Task<()>>,
     _heartbeat: Option<Task<()>>,
@@ -354,6 +363,8 @@ impl ConversationView {
             failure: None,
             opened: HashSet::new(),
             bench: None,
+            visible: true,
+            shown_to_tab: (false, false),
             _load: load,
             _pump: None,
             _heartbeat: None,
@@ -408,8 +419,20 @@ impl ConversationView {
     pub fn set_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         if self.subject.title != title {
             self.subject.title = title;
+            cx.emit(ConversationEvent::Changed);
             cx.notify();
         }
+    }
+
+    /// Whether this conversation is the one in front.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    /// Whether the conversation waits for the user: a permission to give,
+    /// an install to accept.
+    pub fn needs_attention(&self) -> bool {
+        self.live.permission.is_some() || matches!(self.phase, Phase::NotInstalled(_))
     }
 
     /// Everything on screen, oldest first.
@@ -451,7 +474,7 @@ impl ConversationView {
         self.catalog.t(key).into()
     }
 
-    fn title(&self) -> SharedString {
+    pub fn title(&self) -> SharedString {
         match self.subject.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
             Some(title) => title.to_string().into(),
             None if self.subject.conversation_id.is_none() => self.t("Folder.sidebar.newConversation"),
@@ -511,6 +534,7 @@ impl ConversationView {
                 self.connect(cx);
             }
         }
+        self.tell_tab(cx);
         cx.notify();
         true
     }
@@ -700,6 +724,7 @@ impl ConversationView {
                                 this.returned = this.queued.take();
                             }
                         }
+                        this.tell_tab(cx);
                         cx.notify();
                     }
                 }
@@ -732,11 +757,18 @@ impl ConversationView {
         let core = self.core.clone();
         self._heartbeat = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(HEARTBEAT).await;
+            // Kept alive while in front or working; otherwise left to idle
+            // out, and reopened by the next prompt.
+            match this.read_with(cx, |this, _| this.visible || this.is_busy()) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
+            }
             let alive = core.spawn({
                 let (core, id) = (core.clone(), id.clone());
                 async move { core.touch(&id).await }
             });
-            if !alive.await.unwrap_or(false) || this.upgrade().is_none() {
+            if !alive.await.unwrap_or(false) {
                 break;
             }
         }));
@@ -841,7 +873,16 @@ impl ConversationView {
         if was_active && !self.live.turn_active {
             cx.emit(ConversationEvent::Settled);
         }
+        self.tell_tab(cx);
         cx.notify();
+    }
+
+    /// Let the tab know when what it shows of this conversation changed.
+    fn tell_tab(&mut self, cx: &mut Context<Self>) {
+        let now = (self.is_busy(), self.needs_attention());
+        if std::mem::replace(&mut self.shown_to_tab, now) != now {
+            cx.emit(ConversationEvent::Changed);
+        }
     }
 
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
@@ -932,6 +973,7 @@ impl ConversationView {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         // Not sent yet: there is nothing to stop but the intention.
         if self.queued.take().is_some() {
+            self.tell_tab(cx);
             cx.notify();
         }
         let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
@@ -989,6 +1031,7 @@ impl ConversationView {
     /// Install the agent's adapter, then carry on with what was being sent.
     fn install(&mut self, cx: &mut Context<Self>) {
         self.phase = Phase::Installing;
+        self.tell_tab(cx);
         let core = self.core.clone();
         let agent = self.subject.agent;
         cx.spawn(async move |this, cx| {
@@ -1010,6 +1053,7 @@ impl ConversationView {
                     this.phase = Phase::Idle;
                     this.returned = this.queued.take();
                     this.failure = Some(error.into());
+                    this.tell_tab(cx);
                     cx.notify();
                 }
             });

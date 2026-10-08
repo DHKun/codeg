@@ -24,7 +24,8 @@
 | `5f-image.png` | 图片随「看图」发出去，显示在用户消息里；假 agent 回答它收到了一张 PNG |
 | `6-reopened.png` | 关掉窗口重新启动，从历史里打开同一个会话。没有启动 agent 进程 |
 | `6b-connected.png` | 点「连接」之后：不发话也连上了，模型选择器是上次选的 Smart |
-| `7-not-installed.png` | 选了一个哪里都没装的 agent：话先留着，给出安装按钮 |
+| `7-not-installed.png` | 在第二个标签里选了一个哪里都没装的 agent：话先留着，给出安装按钮 |
+| `7b-tabs.png` | 切回第一个标签。第二个标签上的黄点表示它在等你处理 |
 
 `6-reopened.png` 里最后一个工具卡片可能没有打勾、少一句收尾的话。这是核心记录自定义 agent 历史时的已知行为，不是界面的问题，见 `CORE_PATCHES.md`「观察到的核心行为」。
 

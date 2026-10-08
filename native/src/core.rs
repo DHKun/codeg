@@ -22,6 +22,7 @@ use codeg_lib::acp::{EventEnvelope, LiveSessionSnapshot};
 use codeg_lib::app_state::AppState;
 use codeg_lib::db::service::app_metadata_service;
 use codeg_lib::models::conversation::{ScanSessionStatus, SelectedSessionKey};
+use codeg_lib::models::folder::OpenedTab;
 use codeg_lib::models::system::SystemLanguageSettings;
 use codeg_lib::models::{AgentType, DbConversationSummary, FolderDetail};
 use codeg_lib::native_api::{self, ConversationFilter};
@@ -462,6 +463,33 @@ impl Core {
             .respond_permission(connection_id, request_id, option_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// The tabs left open by the last run, and the version of that set.
+    pub async fn opened_tabs(&self) -> (Vec<OpenedTab>, i64) {
+        match codeg_lib::commands::conversations::list_opened_tabs_core(&self.state.db.conn).await {
+            Ok(snapshot) => (snapshot.items, snapshot.version),
+            Err(error) => {
+                tracing::warn!("[native] the stored tabs could not be read: {error}");
+                (Vec::new(), 0)
+            }
+        }
+    }
+
+    /// Store the tab set, if `version` is still the stored set's. Returns
+    /// whether it was stored, and the version the set has now.
+    pub async fn save_tabs(&self, tabs: Vec<OpenedTab>, version: i64) -> Result<(bool, i64), String> {
+        let state = &self.state;
+        codeg_lib::commands::conversations::save_opened_tabs_core(
+            &state.db.conn,
+            &state.emitter,
+            tabs,
+            version,
+            "native".to_string(),
+        )
+        .await
+        .map(|outcome| (outcome.accepted, outcome.version))
+        .map_err(|error| error.to_string())
     }
 
     /// Every agent a conversation can be started with: the built-in ones

@@ -143,7 +143,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
 | 2.1 | 侧栏会话列表，按文件夹和分组聚合 | `conversations/sidebar-conversation-list`、`sidebar-conversation-grouping` | `get_sidebar_data`、`list_all_conversations` | `conversation://changed`、`conversations://bulk-changed` | 虚拟列表 | 进行中。按文件夹聚合，空文件夹也显示；没有分组、置顶区、聊天区 |
-| 2.2 | 运行状态点、悬停详情 | `conversations/conversation-status-dot`、`sidebar-conversation-hover-details` | — | `conversation://changed` | 悬浮卡片 | 进行中。状态点三种颜色；没有悬停详情 |
+| 2.2 | 运行状态点、悬停详情 | `conversations/conversation-status-dot`、`sidebar-conversation-hover-details` | — | `conversation://changed` | 悬浮卡片 | 进行中。侧栏状态点三种颜色；标签上有「进行中」「等你处理」的圆点；没有悬停详情 |
 | 2.3 | 搜索会话 | `conversations/search-command-dialog` | `list_conversations` | — | 命令面板式弹窗 | 未开始 |
 | 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 进行中。能一键导入全部可导入的会话；没有勾选界面 |
 | 2.5 | 查看各 agent 的历史会话（15 个解析器） | `message/session-viewer-host` | `get_conversation`、`get_folder_conversation` | — | — | 进行中。Claude Code 和自定义 agent 的历史已在界面里看过；其余解析器走的是同一条路，还没逐个在界面上核对 |
@@ -160,7 +160,7 @@
 | 3.1 | 打开、新建、克隆文件夹 | `layout/new-folder-dropdown`、`clone-dialog`、`workspace-folder-dialog` | `open_folder`、`create_folder_directory`、`clone_repository`、`add_folder_to_history` | `folder://changed` | 目录选择对话框（S5） | 未开始 |
 | 3.2 | 文件夹分组、排序、别名、颜色、默认 agent | `conversations/sidebar-folder-group-header`、`layout/sidebar-section-order-control` | `list_folder_groups` 等、`apply_sidebar_layout`、`update_folder_alias`、`update_folder_color`、`update_folder_default_agent` | `folder-group://changed`、`folder://changed` | 拖拽排序 | 未开始 |
 | 3.3 | 多文件夹工作区（文件夹链接） | `layout/workspace-folder-dialog` | `list_folder_links` 等 6 个 | `folder://links-changed` | — | 未开始 |
-| 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 未开始 |
+| 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；没有拖动排序、固定、右键菜单、快捷键 |
 | 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 未开始 |
 | 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 未开始 |
 | 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
@@ -172,7 +172,7 @@
 | 3.13 | 用外部程序打开 | `layout/open-in-menu` | `open_in_code`、`open_folder` | — | S6 | 未开始 |
 | 3.14 | 应用内提示（toast） | `sonner` 的调用处 | — | — | 浮层提示 | 未开始 |
 | 3.15 | 关闭确认框 | `workspace/close-request-dialog` | `resolve_close_request` | `app://close-request` | S13 | 未开始 |
-| 3.16 | 深链接打开会话 | `workspace/deep-link-bootstrap` | `take_pending_deep_link`、`focus_conversation` | `workspace://deep-link-pending`、`workspace://focus-conversation` | S3 | 未开始 |
+| 3.16 | 深链接打开会话 | `workspace/deep-link-bootstrap` | `take_pending_deep_link`、`focus_conversation` | `workspace://deep-link-pending`、`workspace://focus-conversation` | S3 | 进行中。`codeg://session/<数字>` 和 `codeg://workspace?conversationId=` 打开或切到对应标签；按 agent 自己的会话 id 打开还没做 |
 | 3.17 | 工作区背景图 | `settings/workspace-background-section` | `background_*` 6 个 | — | 图片 | 未开始 |
 
 ## 4. 终端

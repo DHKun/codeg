@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use codeg_lib::models::system::{AppLocale, LanguageMode, SystemLanguageSettings};
 use codeg_lib::db::entities::folder::FolderKind;
+use codeg_lib::models::folder::OpenedTab;
 use codeg_lib::models::{AgentType, DbConversationSummary};
 use codeg_lib::web::event_bridge::WebEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -23,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
+use crate::tabs::{TabSet, TabSpec};
 use crate::core::{Appearance, Core, ImportSummary, Sidebar};
 use crate::i18n::{Catalog, Locale};
 use crate::link::DevCommand;
@@ -83,15 +85,28 @@ pub struct Shell {
     sidebar: Sidebar,
     rows: Vec<Row>,
     collapsed: HashSet<i32>,
-    selected: Option<i32>,
-    /// The open conversation's view.
-    conversation: Option<Entity<ConversationView>>,
-    /// Views that were switched away from in the middle of a turn. They
-    /// keep their session until the turn is over, or they are opened again.
-    background: Vec<Entity<ConversationView>>,
-    /// What to show next. Making its view takes the window, which the
-    /// callers that ask for a conversation do not all have.
-    wanted: Option<Subject>,
+    /// The open conversations. A tab's view is made when the tab is first
+    /// in front, which takes the window: not every caller that opens a tab
+    /// has it, so that happens right after, through `window`.
+    tabs: TabSet<Entity<ConversationView>>,
+    /// The version of the stored tab set this instance last saw. Saving is
+    /// compare-and-set on it, since the core also edits the set (a deleted
+    /// conversation loses its tab).
+    tabs_version: i64,
+    /// The tabs of the last run, until the sidebar has loaded: their titles
+    /// and folders come from it.
+    restore: Option<Vec<OpenedTab>>,
+    sidebar_loaded: bool,
+    /// Both the sidebar and the last run's tabs are in: conversations can
+    /// be opened. Until then a request to open one is kept.
+    started: bool,
+    /// A tab whose close button was pressed while a turn runs in it. The
+    /// button asks again; a second press closes.
+    closing: Option<usize>,
+    /// One save of the tab set at a time, so that an older set can never be
+    /// stored after a newer one; a change made meanwhile is saved next.
+    saving_tabs: bool,
+    save_tabs_again: bool,
     window: AnyWindowHandle,
     /// A conversation asked for before the sidebar had loaded.
     pending_open: Option<i32>,
@@ -153,10 +168,14 @@ impl Shell {
             sidebar: Sidebar::default(),
             rows: Vec::new(),
             collapsed: HashSet::new(),
-            selected: None,
-            conversation: None,
-            background: Vec::new(),
-            wanted: None,
+            tabs: TabSet::default(),
+            tabs_version: 0,
+            restore: None,
+            sidebar_loaded: false,
+            started: false,
+            closing: None,
+            saving_tabs: false,
+            save_tabs_again: false,
             window: window.window_handle(),
             pending_open,
             scroll: UniformListScrollHandle::new(),
@@ -198,12 +217,15 @@ impl Shell {
         let load = cx.spawn_in(window, async move |this, cx| {
             let task = settings.spawn({
                 let core = settings.clone();
-                async move { (core.language_settings().await, core.appearance().await) }
+                async move { (core.language_settings().await, core.appearance().await, core.opened_tabs().await) }
             });
-            if let Ok((language, appearance)) = task.await {
+            if let Ok((language, appearance, (tabs, version))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.apply_language(language, window, cx);
                     this.apply_appearance(appearance, window, cx);
+                    this.tabs_version = version;
+                    this.restore = Some(tabs);
+                    this.start(cx);
                 });
             }
         });
@@ -300,92 +322,220 @@ impl Shell {
         self._tasks.push(task);
     }
 
-    /// Show conversation `id`. Before the list has loaded the request is
-    /// kept and honoured when it does.
+    /// Show conversation `id`, in its tab if it has one, else in a new one.
+    /// Before the list has loaded the request is kept and honoured when it
+    /// does.
     pub fn open_conversation(&mut self, id: i32, cx: &mut Context<Self>) {
-        let summary = self.sidebar.conversations.iter().find(|conversation| conversation.id == id).cloned();
-        let (Some(summary), true) = (summary, self.core.is_some()) else {
+        let summary = self.sidebar.conversations.iter().find(|conversation| conversation.id == id);
+        let (Some(summary), true) = (summary, self.started) else {
             self.pending_open = Some(id);
             return;
         };
         self.pending_open = None;
-        self.selected = Some(id);
         self.page = Page::Conversations;
-        if self.conversation.as_ref().is_some_and(|view| view.read(cx).conversation_id() == Some(id)) {
-            cx.notify();
-            return;
-        }
-        // Where the conversation ran: its own record of that, or its folder.
-        let folder = self.sidebar.folders.iter().find(|folder| folder.id == summary.folder_id);
-        let working_dir = summary.origin_cwd.clone().or_else(|| folder.map(|folder| folder.path.clone()));
-        self.wanted = Some(Subject {
-            conversation_id: Some(id),
+        self.tabs.open(TabSpec {
             folder_id: summary.folder_id,
-            working_dir,
+            conversation_id: Some(id),
             agent: summary.agent_type,
-            external_id: summary.external_id,
-            title: summary.title,
-            branch: summary.git_branch,
+            pinned: false,
         });
-        self.show_soon(cx);
+        self.tabs_changed(cx);
     }
 
     /// Start a conversation in `folder` that exists once its first prompt
     /// is sent. `agent` defaults to the folder's own, then to Claude Code.
     pub fn new_conversation(&mut self, folder: i32, agent: Option<AgentType>, cx: &mut Context<Self>) {
-        let Some(detail) = self.sidebar.folders.iter().find(|detail| detail.id == folder) else { return };
-        self.selected = None;
+        let Some(detail) = self.sidebar.folders.iter().find(|detail| detail.id == folder).filter(|_| self.started) else {
+            return;
+        };
         self.page = Page::Conversations;
-        self.wanted = Some(Subject {
-            conversation_id: None,
+        self.tabs.open(TabSpec {
             folder_id: folder,
-            working_dir: Some(detail.path.clone()),
+            conversation_id: None,
             agent: agent.or(detail.default_agent_type).unwrap_or(AgentType::ClaudeCode),
-            external_id: None,
-            title: None,
-            branch: detail.git_branch.clone(),
+            pinned: false,
         });
-        self.show_soon(cx);
+        self.tabs_changed(cx);
     }
 
-    /// Make the wanted conversation's view as soon as this update is over.
+    pub fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.page = Page::Conversations;
+        self.tabs.activate(index);
+        self.tabs_changed(cx);
+    }
+
+    /// Close a tab, and with it its session. A tab with a turn running
+    /// asks first: the first call only arms it, the second closes.
+    pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let busy = self.tabs.tabs().get(index).and_then(|tab| tab.content.as_ref()).is_some_and(|view| view.read(cx).is_busy());
+        if busy && self.closing != Some(index) {
+            self.closing = Some(index);
+            cx.notify();
+            return;
+        }
+        // Dropped here: the view closes its session as it goes.
+        self.tabs.close(index);
+        self.tabs_changed(cx);
+    }
+
+    /// After the set of tabs or the one in front changed: give the front
+    /// tab its view, tell every view whether it is in front, and store the
+    /// set.
+    fn tabs_changed(&mut self, cx: &mut Context<Self>) {
+        self.closing = None;
+        self.fill_front_tab_soon(cx);
+        self.save_tabs(cx);
+        cx.notify();
+    }
+
+    /// Make the front tab's view as soon as this update is over.
     ///
     /// Not left to the next frame: a window that is covered by another gets
     /// no frames, and a new conversation has a session to open whether or
     /// not anyone can see it yet.
-    fn show_soon(&mut self, cx: &mut Context<Self>) {
+    fn fill_front_tab_soon(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         cx.spawn(async move |this, cx| {
             let _ = window.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.show_wanted(window, cx));
+                let _ = this.update(cx, |this, cx| this.fill_front_tab(window, cx));
             });
         })
         .detach();
-        cx.notify();
     }
 
-    /// Put the wanted conversation on screen. The view it replaces is closed
-    /// with its session, unless a turn is running in it: then it carries on
-    /// out of sight.
-    fn show_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(subject), Some(core)) = (self.wanted.take(), self.core.clone()) else { return };
-        if let Some(leaving) = self.conversation.take() {
-            if leaving.read(cx).is_busy() {
-                self.background.push(leaving);
+    fn fill_front_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(front), Some(core)) = (self.tabs.active(), self.core.clone()) else { return };
+        if self.tabs.tabs()[front].content.is_none() {
+            cx.notify();
+            let spec = self.tabs.tabs()[front].spec.clone();
+            let Some(subject) = self.subject_of(&spec) else {
+                // Its conversation or folder is gone.
+                self.tabs.close(front);
+                self.tabs_changed(cx);
+                return;
+            };
+            let choices = if subject.conversation_id.is_none() { core.agents() } else { Vec::new() };
+            let catalog = self.catalog.clone();
+            let view = cx.new(|cx| ConversationView::new(core, subject, catalog, choices, window, cx));
+            cx.subscribe(&view, Self::on_conversation_event).detach();
+            if let Some(tab) = self.tabs.get_mut(front) {
+                tab.content = Some(view);
             }
         }
-        let running = subject
-            .conversation_id
-            .and_then(|id| self.background.iter().position(|view| view.read(cx).conversation_id() == Some(id)));
-        if let Some(at) = running {
-            self.conversation = Some(self.background.remove(at));
+        for (index, tab) in self.tabs.tabs().iter().enumerate() {
+            if let Some(view) = &tab.content {
+                view.update(cx, |view, _| view.set_visible(index == front));
+            }
+        }
+    }
+
+    /// What a tab's view is to be about, from what the sidebar knows.
+    fn subject_of(&self, spec: &TabSpec) -> Option<Subject> {
+        let folder = self.sidebar.folders.iter().find(|folder| folder.id == spec.folder_id);
+        match spec.conversation_id {
+            Some(id) => {
+                let summary = self.sidebar.conversations.iter().find(|conversation| conversation.id == id)?;
+                Some(Subject {
+                    conversation_id: Some(id),
+                    folder_id: summary.folder_id,
+                    // Where the conversation ran: its own record of that, or its folder.
+                    working_dir: summary.origin_cwd.clone().or_else(|| folder.map(|folder| folder.path.clone())),
+                    agent: summary.agent_type,
+                    external_id: summary.external_id.clone(),
+                    title: summary.title.clone(),
+                    branch: summary.git_branch.clone(),
+                })
+            }
+            None => {
+                let folder = folder?;
+                Some(Subject {
+                    conversation_id: None,
+                    folder_id: folder.id,
+                    working_dir: Some(folder.path.clone()),
+                    agent: spec.agent,
+                    external_id: None,
+                    title: None,
+                    branch: folder.git_branch.clone(),
+                })
+            }
+        }
+    }
+
+    /// Once both the sidebar and the tabs of the last run have loaded:
+    /// bring those tabs back, then open what was asked for in the meantime.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if self.started || !self.sidebar_loaded {
             return;
         }
-        let choices = if subject.conversation_id.is_none() { core.agents() } else { Vec::new() };
-        let catalog = self.catalog.clone();
-        let view = cx.new(|cx| ConversationView::new(core, subject, catalog, choices, window, cx));
-        cx.subscribe(&view, Self::on_conversation_event).detach();
-        self.conversation = Some(view);
+        let Some(stored) = self.restore.take() else { return };
+        self.started = true;
+        self.tabs = TabSet::from_opened(stored);
+        self.drop_tabs_of_gone_conversations();
+        tracing::info!("[native] restored {} tab(s)", self.tabs.len());
+        match self.pending_open {
+            Some(id) => self.open_conversation(id, cx),
+            None => {
+                self.fill_front_tab_soon(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn drop_tabs_of_gone_conversations(&mut self) -> bool {
+        let known: HashSet<i32> = self.sidebar.conversations.iter().map(|conversation| conversation.id).collect();
+        !self.tabs.retain_conversations(|id| known.contains(&id)).is_empty()
+    }
+
+    /// Store the tab set. The core refuses a save made against an older
+    /// version of the set than it holds; then its version is taken and the
+    /// save made again, once.
+    fn save_tabs(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        // Not before the last run's tabs are back: that would store an empty set over them.
+        if !self.started {
+            return;
+        }
+        if self.saving_tabs {
+            self.save_tabs_again = true;
+            return;
+        }
+        self.saving_tabs = true;
+        let (items, version) = (self.tabs.to_opened(), self.tabs_version);
+        cx.spawn(async move |this, cx| {
+            let mut version = version;
+            for _ in 0..2 {
+                let saved = core.spawn({
+                    let (core, items) = (core.clone(), items.clone());
+                    async move { core.save_tabs(items, version).await }
+                });
+                match saved.await {
+                    Ok(Ok((accepted, current))) => {
+                        version = current;
+                        if accepted {
+                            break;
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!("[native] the tabs were not saved: {error}");
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.tabs_version = version;
+                this.saving_tabs = false;
+                if std::mem::take(&mut this.save_tabs_again) {
+                    this.save_tabs(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The conversation in front, if it has a row yet.
+    fn selected(&self) -> Option<i32> {
+        self.tabs.active_tab()?.spec.conversation_id
     }
 
     fn on_conversation_event(
@@ -394,16 +544,17 @@ impl Shell {
         event: &ConversationEvent,
         cx: &mut Context<Self>,
     ) {
-        let visible = self.conversation.as_ref() == Some(&view);
         match event {
-            ConversationEvent::Linked(id) if visible => {
-                self.selected = Some(*id);
-                cx.notify();
+            ConversationEvent::Linked(id) => {
+                if let Some(index) = self.tabs.of_content(&view) {
+                    self.tabs.link(index, *id);
+                    self.save_tabs(cx);
+                }
             }
-            ConversationEvent::Linked(_) => {}
-            // Out of sight and done: nothing keeps its session open now.
-            ConversationEvent::Settled => self.background.retain(|kept| kept != &view),
+            ConversationEvent::Settled | ConversationEvent::Changed => {}
         }
+        // The tab shows whether its conversation is working or waiting.
+        cx.notify();
     }
 
     /// What a smoke test asked for, done the way the buttons do it.
@@ -422,6 +573,8 @@ impl Shell {
             DevCommand::Select { .. } => "select",
             DevCommand::Attach(_) => "attach",
             DevCommand::Bench { .. } => "bench",
+            DevCommand::Tab(_) => "tab",
+            DevCommand::CloseTab(_) => "close-tab",
         });
         match command {
             DevCommand::New { folder, agent } => {
@@ -443,6 +596,8 @@ impl Shell {
             DevCommand::Bench { messages, seconds } => {
                 self.with_conversation(cx, |view, cx| view.bench(messages, seconds, cx))
             }
+            DevCommand::Tab(index) => self.activate_tab(index, cx),
+            DevCommand::CloseTab(index) => self.close_tab(index, cx),
             DevCommand::Select { id, value } => self.with_conversation(cx, |view, cx| {
                 let selector = view.selector_for(id, value);
                 view.choose(selector, cx);
@@ -455,21 +610,30 @@ impl Shell {
         cx: &mut Context<Self>,
         act: impl FnOnce(&mut ConversationView, &mut Context<ConversationView>),
     ) {
-        if let Some(view) = &self.conversation {
+        if let Some(view) = self.tabs.active_tab().and_then(|tab| tab.content.clone()) {
             view.update(cx, act);
         }
     }
 
     fn set_sidebar(&mut self, sidebar: Sidebar, cx: &mut Context<Self>) {
         self.sidebar = sidebar;
+        self.sidebar_loaded = true;
         self.rebuild_rows();
-        if let Some(id) = self.pending_open {
-            self.open_conversation(id, cx);
+        if !self.started {
+            self.start(cx);
+        } else {
+            if let Some(id) = self.pending_open {
+                self.open_conversation(id, cx);
+            }
+            // A conversation deleted elsewhere loses its tab.
+            if self.drop_tabs_of_gone_conversations() {
+                self.tabs_changed(cx);
+            }
         }
         // A conversation started here gets its title once its row exists.
-        if let Some(view) = &self.conversation {
-            let id = view.read(cx).conversation_id();
-            if let Some(row) = self.sidebar.conversations.iter().find(|row| Some(row.id) == id) {
+        for tab in self.tabs.tabs() {
+            let (Some(view), Some(id)) = (&tab.content, tab.spec.conversation_id) else { continue };
+            if let Some(row) = self.sidebar.conversations.iter().find(|row| row.id == id) {
                 let title = row.title.clone();
                 view.update(cx, |view, cx| view.set_title(title, cx));
             }
@@ -546,7 +710,7 @@ impl Shell {
         self.language = settings;
         if locale != self.catalog.locale() {
             self.catalog = Rc::new(Catalog::load(locale));
-            for view in self.conversation.iter().chain(&self.background) {
+            for view in self.tabs.tabs().iter().filter_map(|tab| tab.content.clone()) {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, window, cx));
             }
@@ -674,7 +838,7 @@ impl Shell {
     fn conversation_row(&self, index: usize, conversation: usize, cx: &mut Context<Self>) -> AnyElement {
         let summary = &self.sidebar.conversations[conversation];
         let id = summary.id;
-        let selected = self.selected == Some(id);
+        let selected = self.selected() == Some(id);
         let dot = match summary.status.as_str() {
             "in_progress" => cx.theme().primary,
             "pending_review" => cx.theme().warning,
@@ -760,10 +924,97 @@ impl Shell {
         v_flex().size_full().bg(cx.theme().sidebar).child(header).child(body).child(footer)
     }
 
+    /// The tabs' titles and states, read out of the views that exist.
+    fn tab_labels(&self, cx: &mut Context<Self>) -> Vec<(SharedString, bool, bool)> {
+        self.tabs
+            .tabs()
+            .iter()
+            .map(|tab| match &tab.content {
+                Some(view) => {
+                    let view = view.read(cx);
+                    (view.title(), view.is_busy(), view.needs_attention())
+                }
+                // Not looked at since it was restored: nothing runs in it.
+                None => {
+                    let summary = tab
+                        .spec
+                        .conversation_id
+                        .and_then(|id| self.sidebar.conversations.iter().find(|conversation| conversation.id == id));
+                    let title = match summary {
+                        Some(summary) => self.title_of(summary),
+                        None => self.t("Folder.sidebar.newConversation"),
+                    };
+                    (title, false, false)
+                }
+            })
+            .collect()
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let front = self.tabs.active();
+        let labels = self.tab_labels(cx);
+        let tabs = labels.into_iter().enumerate().map(|(index, (title, busy, asking))| {
+            let is_front = front == Some(index);
+            let dot = match (asking, busy) {
+                (true, _) => Some(cx.theme().warning),
+                (false, true) => Some(cx.theme().primary),
+                (false, false) => None,
+            };
+            let armed = self.closing == Some(index);
+            h_flex()
+                .flex_none()
+                .max_w(px(220.))
+                .h_full()
+                .pl_3()
+                .pr_1()
+                .gap_2()
+                .items_center()
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .when(is_front, |tab| tab.bg(cx.theme().background))
+                .when(!is_front, |tab| tab.text_color(cx.theme().muted_foreground))
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("tab-{index}")))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.activate_tab(index, cx)))
+                        .children(dot.map(|color| div().flex_none().size_2().rounded_full().bg(color)))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().child(title)),
+                )
+                .child(
+                    div().id(SharedString::from(format!("tab-close-{index}"))).test_support().flex_none().child(
+                        Button::new(("tab-close", index))
+                            .ghost()
+                            .xsmall()
+                            // A turn is running in it: pressed once, it asks.
+                            .label(if armed { self.t("Folder.chat.asyncTasks.stop") } else { "×".into() })
+                            .when(armed, |button| button.danger())
+                            .on_click(cx.listener(move |this, _, _, cx| this.close_tab(index, cx))),
+                    ),
+                )
+        });
+        h_flex()
+            .id("tab-bar")
+            .flex_none()
+            .h_9()
+            .w_full()
+            .overflow_x_scroll()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children(tabs)
+    }
+
     fn render_conversation(&self, cx: &mut Context<Self>) -> AnyElement {
-        match &self.conversation {
-            Some(view) => view.clone().into_any_element(),
-            None => v_flex()
+        let front = self.tabs.active_tab().and_then(|tab| tab.content.clone());
+        if self.tabs.is_empty() {
+            return v_flex()
                 .size_full()
                 .items_center()
                 .justify_center()
@@ -778,8 +1029,13 @@ impl Shell {
                             &[("count", self.sidebar.conversations.len().into())],
                         )),
                 )
-                .into_any_element(),
+                .into_any_element();
         }
+        v_flex()
+            .size_full()
+            .child(self.render_tab_bar(cx))
+            .child(div().flex_1().min_h_0().children(front))
+            .into_any_element()
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -862,7 +1118,6 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.on_frame(window);
-        self.show_wanted(window, cx);
         let page = match self.page {
             Page::Conversations => self.render_conversation(cx),
             Page::Settings => self.render_settings(cx),
@@ -1047,11 +1302,124 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{flatten, Row};
+    use super::{flatten, Booted, Launch, Row, Shell};
     use crate::core::Core;
     use codeg_lib::db::service::{conversation_service, folder_service};
     use codeg_lib::models::AgentType;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
     use std::collections::HashSet;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// Let the shell and its core (on real threads, in real time) both make
+    /// progress until `done` holds.
+    fn until(cx: &mut TestAppContext, shell: &Entity<Shell>, what: &str, done: impl Fn(&Shell) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(60));
+            cx.run_until_parked();
+            if shell.update(cx, |shell, _| done(shell)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "waiting for {what}: still not there after ten seconds");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open_shell(cx: &mut TestAppContext, data: &Path, runtime: &tokio::runtime::Runtime) -> (AnyWindowHandle, Entity<Shell>) {
+        let launch = Launch { data_dir: data.to_path_buf(), ..Default::default() };
+        let runtime = runtime.handle().clone();
+        cx.update(|cx| {
+            let bounds = Bounds { origin: Point::default(), size: size(px(1200.), px(800.)) };
+            gpui_kit::open_window(
+                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+                cx,
+                move |window, cx| cx.new(|cx| Shell::new(launch, runtime, Booted::default(), window, cx)),
+            )
+            .expect("open the test window")
+        })
+    }
+
+    /// Tabs through the window itself: opened from the list, brought
+    /// forward and closed by their own buttons, and back after a restart.
+    /// Only stored conversations are opened, so no agent is started.
+    #[gpui_kit::test]
+    fn tabs_open_switch_close_and_come_back_after_a_restart(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+
+        let (window, shell) = open_shell(cx, &data, &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        assert!(shell.update(cx, |shell, _| shell.tabs.is_empty()));
+
+        // Three conversations, made through the shell's own core.
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, dir.path().to_str().unwrap()).await.unwrap().id;
+            let mut ids = Vec::new();
+            for title in ["甲", "乙", "丙"] {
+                let row = conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None);
+                ids.push(row.await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 3);
+
+        for id in &ids {
+            shell.update(cx, |shell, cx| shell.open_conversation(*id, cx));
+            // Each gets its view as it comes to the front.
+            until(cx, &shell, "the tab's view", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+        }
+        let state = |shell: &Shell| {
+            let open: Vec<Option<i32>> = shell.tabs.tabs().iter().map(|tab| tab.spec.conversation_id).collect();
+            (open, shell.tabs.active(), shell.selected())
+        };
+        assert_eq!(shell.update(cx, |shell, _| state(shell)), (ids.iter().copied().map(Some).collect(), Some(2), Some(ids[2])));
+        // Asking for one that is open brings its tab forward; no fourth tab.
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        assert_eq!(shell.update(cx, |shell, _| (shell.tabs.len(), shell.tabs.active())), (3, Some(1)));
+
+        // The tabs' own buttons: the first to the front, the second closed.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("tab-0", cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| (shell.tabs.active(), shell.selected())), (Some(0), Some(ids[0])));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("tab-close-1", cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| state(shell)), (vec![Some(ids[0]), Some(ids[2])], Some(0), Some(ids[0])));
+        // Stored, and as they are now: not some earlier arrangement that
+        // happened to be written last.
+        until(cx, &shell, "the tabs to be saved", |shell| !shell.saving_tabs && !shell.save_tabs_again);
+        let (stored, _) = runtime.block_on(core.opened_tabs());
+        assert_eq!(
+            stored.iter().map(|tab| (tab.conversation_id, tab.is_active)).collect::<Vec<_>>(),
+            [(Some(ids[0]), true), (Some(ids[2]), false)]
+        );
+
+        // A restart: the same data, a new shell.
+        drop(core);
+        drop(shell);
+        cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        let (_window, shell) = open_shell(cx, &data, &runtime);
+        until(cx, &shell, "the second shell to start", |shell| shell.started);
+        assert_eq!(shell.update(cx, |shell, _| state(shell)), (vec![Some(ids[0]), Some(ids[2])], Some(0), Some(ids[0])));
+        // Only the tab in front has been given its view.
+        until(cx, &shell, "the front tab's view", |shell| shell.tabs.tabs()[0].content.is_some());
+        assert!(shell.update(cx, |shell, _| shell.tabs.tabs()[1].content.is_none()));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
 
     /// Built through the core itself, so the fixture is whatever the real
     /// tables and queries produce.

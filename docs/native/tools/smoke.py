@@ -467,7 +467,14 @@ def check_session() -> dict:
     result["install_offered"] = run.wait_for("did not connect")
     time.sleep(0.5)
     run.screenshot("7-not-installed.png", shots)
-    result["agents_with_offer_standing"] = fake_agents()
+    # That was a second tab. The first conversation is still open behind
+    # it, with its session, until it has sat idle for a minute.
+    result["agents_with_first_tab_behind"] = fake_agents()
+    run.link("codeg://dev/tab?index=0")
+    time.sleep(0.6)
+    run.screenshot("7b-tabs.png", shots)
+    run.link("codeg://dev/close-tab?index=1")
+    time.sleep(0.6)
 
     # Close the window the way a user does: the agent must go with it.
     run.kdo("windowclose")
@@ -483,6 +490,8 @@ def check_session() -> dict:
     again = Run("session-reopen", ["codeg://session/1"], env=dict(os.environ, CODEG_NATIVE_DEV="1"),
                 seconds=20, data=SESSION_DATA)
     result["reopened"] = again.wait_for("[native] conversation 1 turns=")
+    restored = re.search(r"\[native\] restored (\d+) tab", again.text())
+    result["tabs_restored"] = int(restored[1]) if restored else None
     again.find_window()
     time.sleep(0.8)
     again.screenshot("6-reopened.png", shots)

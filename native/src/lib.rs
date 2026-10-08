@@ -12,5 +12,6 @@ pub mod instance;
 pub mod link;
 pub mod live;
 pub mod picture;
+pub mod tabs;
 pub mod tool;
 pub mod ui;
