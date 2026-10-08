@@ -187,6 +187,15 @@ pub fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     (starts_a_word && !query.chars().any(char::is_whitespace)).then_some((at, query))
 }
 
+/// The `/name` being typed, when the text is nothing but that so far: what
+/// follows the `/`, up to the cursor. A command is the first word of a
+/// prompt, so a `/` later in the text, or one already followed by white
+/// space, is not being typed as one.
+pub fn command_at(text: &str, cursor: usize) -> Option<&str> {
+    let typed = text.get(..cursor)?.strip_prefix('/')?;
+    (!typed.chars().any(char::is_whitespace)).then_some(typed)
+}
+
 /// The files of a folder that `query` may mean, best first: a name that
 /// begins with it, a name that has it inside, then a path that has it
 /// inside; shorter paths before longer among equals. Letter case does not
@@ -217,7 +226,7 @@ pub fn matching<'a>(paths: &'a [String], query: &str, limit: usize) -> Vec<&'a s
 
 #[cfg(test)]
 mod tests {
-    use super::{file_uri, matching, mention_at, path_of, split_references, FileRef};
+    use super::{command_at, file_uri, matching, mention_at, path_of, split_references, FileRef};
     use codeg_lib::acp::types::PromptInputBlock;
     use std::path::Path;
 
@@ -271,6 +280,16 @@ mod tests {
         assert_eq!(mention_at("a@b.com", 7), None, "an address is no mention");
         assert_eq!(mention_at("没有", 6), None);
         assert_eq!(mention_at("@文", 2), None, "a cursor inside a character is no place");
+    }
+
+    #[test]
+    fn a_command_is_being_typed_while_the_text_is_one_word_after_a_slash() {
+        assert_eq!(command_at("/", 1), Some(""));
+        assert_eq!(command_at("/comp", 5), Some("comp"));
+        assert_eq!(command_at("/compact now", 5), Some("comp"), "only up to the cursor");
+        assert_eq!(command_at("/compact now", 12), None, "its argument is being typed, not its name");
+        assert_eq!(command_at("see /compact", 12), None, "not the first word");
+        assert_eq!(command_at("", 0), None);
     }
 
     #[test]

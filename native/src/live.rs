@@ -69,6 +69,39 @@ pub enum DelegationOutcome {
     Failed(SharedString),
 }
 
+/// One step of the plan an agent keeps while it works (its to-do list).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub text: SharedString,
+    pub state: StepState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepState {
+    Waiting,
+    Running,
+    Done,
+}
+
+/// A command the agent offers, typed as `/name`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
+    /// What it expects after its name, when it says.
+    pub hint: Option<String>,
+}
+
+/// Something the session had to say that is neither an answer nor an
+/// error that ends the turn: a retry under way, a setting the agent would
+/// not take, a session that could not be loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub text: SharedString,
+    /// Something went wrong, as against something merely being said.
+    pub grave: bool,
+}
+
 #[derive(Default)]
 pub struct Live {
     pub status: Option<ConnectionStatus>,
@@ -83,6 +116,14 @@ pub struct Live {
     pub takes_notes: bool,
     /// What was handed to other agents, by the id of the tool call that did it.
     delegations: HashMap<String, Delegation>,
+    /// The agent's plan, as it last gave it. Empty when it keeps none.
+    pub plan: Vec<Step>,
+    /// The commands the agent offers.
+    pub commands: Vec<Command>,
+    /// How much of the model's context is in use: `(used, of)`, in tokens.
+    pub usage: Option<(u64, u64)>,
+    /// The last thing the session had to say on the side.
+    pub notice: Option<Notice>,
     /// A prompt is in flight: between sending it and the turn completing.
     pub turn_active: bool,
     pub error: Option<String>,
@@ -160,6 +201,8 @@ impl Live {
             .map(|item| Note { id: item.id.clone(), text: item.text.clone().into(), read: item.status == FeedbackStatus::Delivered })
             .collect();
         live.takes_notes = snapshot.feedback_tool_available;
+        live.commands = snapshot.available_commands.iter().map(Command::of).collect();
+        live.usage = snapshot.usage.as_ref().map(|usage| (usage.used, usage.size));
         live
     }
 
@@ -212,6 +255,8 @@ impl Live {
         self.question = fresh.question;
         self.notes = fresh.notes;
         self.takes_notes = fresh.takes_notes;
+        self.commands = fresh.commands;
+        self.usage = fresh.usage.or(self.usage);
         self.turn_active = fresh.turn_active;
         self.conversation_id = fresh.conversation_id.or(self.conversation_id);
         self.session_id = fresh.session_id.or(self.session_id.take());
@@ -244,6 +289,7 @@ impl Live {
             AcpEvent::UserMessage { blocks, .. } => {
                 self.push_user(blocks);
                 self.error = None;
+                self.notice = None;
                 // The notes were for the turn before this one.
                 self.notes.clear();
             }
@@ -285,6 +331,50 @@ impl Live {
                 });
                 delegation.outcome = Some(outcome);
                 self.touch_tool(parent_tool_use_id);
+            }
+            AcpEvent::PlanUpdate { entries } => {
+                self.plan = entries
+                    .iter()
+                    .map(|entry| Step {
+                        text: entry.content.clone().into(),
+                        state: match entry.status.as_str() {
+                            "completed" => StepState::Done,
+                            "in_progress" => StepState::Running,
+                            _ => StepState::Waiting,
+                        },
+                    })
+                    .collect();
+            }
+            AcpEvent::AvailableCommands { commands } => self.commands = commands.iter().map(Command::of).collect(),
+            AcpEvent::UsageUpdate { used, size } => self.usage = Some((*used, *size)),
+            AcpEvent::TurnRetrying { message, attempt, max_retries, .. } => {
+                let count = match (attempt, max_retries) {
+                    (Some(attempt), Some(most)) => format!(" ({attempt}/{most})"),
+                    (Some(attempt), None) => format!(" ({attempt})"),
+                    _ => String::new(),
+                };
+                self.notice = Some(Notice { text: format!("{message}{count}").into(), grave: false });
+            }
+            AcpEvent::SessionNotice { notice } => {
+                let text = match notice.description.as_deref().filter(|more| !more.is_empty()) {
+                    Some(more) => format!("{}: {more}", notice.title),
+                    None => notice.title.clone(),
+                };
+                self.notice = Some(Notice { text: text.into(), grave: notice.severity == "error" });
+            }
+            AcpEvent::SessionFailure { record } => {
+                let text = match record.details.as_deref().filter(|more| !more.is_empty()) {
+                    Some(more) => format!("{}: {more}", record.title),
+                    None => record.title.clone(),
+                };
+                self.notice = Some(Notice { text: text.into(), grave: true });
+            }
+            AcpEvent::SessionLoadFailed { message, .. } => {
+                self.notice = Some(Notice { text: message.clone().into(), grave: true });
+            }
+            // A setting was asked for and the agent took another.
+            AcpEvent::ConfigOptionRejected { option_name, requested, actual, .. } => {
+                self.notice = Some(Notice { text: format!("{option_name}: {requested} → {actual}").into(), grave: false });
             }
             AcpEvent::FeedbackConsumed { ids, .. } => {
                 for note in self.notes.iter_mut().filter(|note| ids.contains(&note.id)) {
@@ -472,6 +562,25 @@ pub fn selected_name(option: &SessionConfigOptionInfo) -> String {
             .map_or_else(|| select.current_value.clone(), |choice| choice.name.clone()),
         SessionConfigKindInfo::Boolean(flag) => if flag.current_value { "✓" } else { "✗" }.to_string(),
     }
+}
+
+impl Command {
+    fn of(command: &codeg_lib::acp::types::AvailableCommandInfo) -> Command {
+        Command { name: command.name.clone(), description: command.description.clone(), hint: command.input_hint.clone() }
+    }
+}
+
+/// The commands `typed` may mean, of those an agent offers: those whose
+/// name begins with it, then those that have it inside, each in the
+/// agent's order. `typed` is what follows the `/`.
+pub fn commands_matching<'a>(commands: &'a [Command], typed: &str, limit: usize) -> Vec<&'a Command> {
+    let typed = typed.to_lowercase();
+    let begins = commands.iter().filter(|command| command.name.to_lowercase().starts_with(&typed));
+    let has = commands.iter().filter(|command| {
+        let name = command.name.to_lowercase();
+        !name.starts_with(&typed) && name.contains(&typed)
+    });
+    begins.chain(has).take(limit).collect()
 }
 
 /// What to call the tool in the permission prompt.
@@ -690,6 +799,61 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_the_commands_the_context_and_what_is_said_on_the_side_are_kept() {
+        use super::{commands_matching, StepState};
+        use codeg_lib::acp::types::{AvailableCommandInfo, PlanEntryInfo};
+        let mut live = Live::default();
+        let step = |content: &str, status: &str| PlanEntryInfo { content: content.into(), priority: "medium".into(), status: status.into() };
+        assert!(live.apply(&AcpEvent::PlanUpdate {
+            entries: vec![step("读代码", "completed"), step("改代码", "in_progress"), step("跑测试", "pending"), step("别的", "某种新状态")],
+        }));
+        assert_eq!(
+            live.plan.iter().map(|step| (step.text.as_ref(), step.state)).collect::<Vec<_>>(),
+            [("读代码", StepState::Done), ("改代码", StepState::Running), ("跑测试", StepState::Waiting), ("别的", StepState::Waiting)]
+        );
+        // The plan is replaced whole each time the agent gives it.
+        live.apply(&AcpEvent::PlanUpdate { entries: vec![step("只剩一步", "pending")] });
+        assert_eq!(live.plan.len(), 1);
+
+        let command = |name: &str, description: &str| AvailableCommandInfo { name: name.into(), description: description.into(), input_hint: None };
+        live.apply(&AcpEvent::AvailableCommands {
+            commands: vec![command("compact", "压缩"), command("review", "审查"), command("pr-comments", "评论"), command("recap", "回顾")],
+        });
+        let names = |typed: &str| commands_matching(&live.commands, typed, 10).into_iter().map(|command| command.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(""), ["compact", "review", "pr-comments", "recap"], "nothing typed: all, in the agent's order");
+        assert_eq!(names("RE"), ["review", "recap"], "those that begin with it");
+        assert_eq!(names("c"), ["compact", "pr-comments", "recap"], "then those that have it inside");
+        assert!(names("zzz").is_empty());
+
+        live.apply(&AcpEvent::UsageUpdate { used: 50_000, size: 200_000 });
+        assert_eq!(live.usage, Some((50_000, 200_000)));
+
+        // A retry under way is said, with which attempt it is; the next prompt clears it.
+        live.apply(&AcpEvent::TurnRetrying {
+            message: "API overloaded".into(),
+            error_status: Some(529),
+            attempt: Some(2),
+            max_retries: Some(10),
+            retry_delay_ms: Some(2000),
+        });
+        assert_eq!(live.notice.as_ref().map(|notice| (notice.text.as_ref(), notice.grave)), Some(("API overloaded (2/10)", false)));
+        live.apply(&AcpEvent::ConfigOptionRejected {
+            config_id: "model".into(),
+            option_name: "Model".into(),
+            requested: "Opus".into(),
+            actual: "Sonnet".into(),
+            requested_value: "opus".into(),
+            actual_value: "sonnet".into(),
+        });
+        assert_eq!(live.notice.as_ref().map(|notice| notice.text.as_ref()), Some("Model: Opus → Sonnet"));
+        live.apply(&AcpEvent::SessionLoadFailed { session_id: "s".into(), message: "session file is gone".into(), code: "not_found".into() });
+        assert_eq!(live.notice.as_ref().map(|notice| (notice.text.as_ref(), notice.grave)), Some(("session file is gone", true)));
+        live.apply(&AcpEvent::UserMessage { message_id: "m".into(), blocks: vec![] });
+        assert_eq!(live.notice, None);
+        assert_eq!(live.plan.len(), 1, "the plan stays until the agent changes it");
+    }
+
+    #[test]
     fn an_error_ends_the_turn_and_is_kept_for_display() {
         let mut live = Live::default();
         live.apply(&AcpEvent::UserMessage { message_id: "m".into(), blocks: vec![] });
@@ -703,6 +867,6 @@ mod tests {
         assert!(!live.turn_active);
         assert_eq!(live.error.as_deref(), Some("agent exited"));
         // Events the view does not show report "nothing changed".
-        assert!(!live.apply(&AcpEvent::UsageUpdate { used: 1, size: 2 }));
+        assert!(!live.apply(&AcpEvent::ForkSupported { supported: true }));
     }
 }

@@ -213,14 +213,19 @@ struct Outgoing {
 /// How many files an `@` offers at once.
 const MENTION_CHOICES: usize = 8;
 
-/// The files offered for the `@name` being typed.
+/// What is offered for the `@name` or `/name` being typed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Mention {
-    /// Where the `@` is in the composer's text, and where the cursor is.
+    /// Where the `@` or `/` is in the composer's text, and where the cursor is.
     at: usize,
     cursor: usize,
-    /// Paths from the conversation's folder, best first.
+    /// Files: paths from the conversation's folder, best first. Commands:
+    /// their names, as the agent offers them.
     choices: Vec<String>,
+    /// For commands, what each does. Empty for files.
+    about: Vec<String>,
+    /// Whether these are the agent's commands rather than files.
+    commands: bool,
     /// The one Enter takes.
     chosen: usize,
 }
@@ -350,6 +355,8 @@ pub struct ConversationView {
     asking: Option<Asking>,
     /// The connection it has been asked of whether its agent takes notes.
     notes_asked_of: Option<String>,
+    /// The plan's steps are shown, not only how far it is.
+    plan_opened: bool,
     /// How much handed-on work was last logged: all of it, and what has ended.
     logged_handed_on: (usize, usize),
     /// The tool cards the user opened to see all of, by place in the list.
@@ -427,6 +434,7 @@ impl ConversationView {
             failure: None,
             asking: None,
             notes_asked_of: None,
+            plan_opened: false,
             logged_handed_on: (0, 0),
             opened: HashSet::new(),
             bench: None,
@@ -761,6 +769,21 @@ impl ConversationView {
             let composer = self.composer.read(cx);
             (composer.value().to_string(), composer.cursor())
         };
+        // A command of the agent's, when the text so far is `/` and a word.
+        if let Some(typed) = attach::command_at(&text, cursor).filter(|_| !self.live.commands.is_empty()) {
+            let found = crate::live::commands_matching(&self.live.commands, typed, MENTION_CHOICES);
+            let chosen = self.mention.as_ref().map_or(0, |mention| mention.chosen).min(found.len().saturating_sub(1));
+            self.mention = Some(Mention {
+                at: 0,
+                cursor,
+                choices: found.iter().map(|command| command.name.clone()).collect(),
+                about: found.iter().map(|command| command.description.clone()).collect(),
+                commands: true,
+                chosen,
+            });
+            cx.notify();
+            return;
+        }
         let Some((at, query)) = attach::mention_at(&text, cursor) else {
             if self.mention.take().is_some() {
                 cx.notify();
@@ -773,7 +796,7 @@ impl ConversationView {
             None => Vec::new(),
         };
         let chosen = self.mention.as_ref().map_or(0, |mention| mention.chosen).min(choices.len().saturating_sub(1));
-        self.mention = Some(Mention { at, cursor, choices, chosen });
+        self.mention = Some(Mention { at, cursor, choices, about: Vec::new(), commands: false, chosen });
         cx.notify();
     }
 
@@ -829,9 +852,15 @@ impl ConversationView {
     /// typed of its name becomes its path, so the sentence still reads.
     pub fn pick_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mention) = self.mention.take() else { return };
-        let (Some(path), Some(root)) = (mention.choices.get(index), self.subject.working_dir.clone()) else { return };
-        self.attach_file(FileRef::of(&std::path::Path::new(&root).join(path.trim_end_matches('/'))));
-        let written = format!("@{path} ");
+        let Some(choice) = mention.choices.get(index) else { return };
+        let written = if mention.commands {
+            // A command: its name is written out, ready for what it takes.
+            format!("/{choice} ")
+        } else {
+            let Some(root) = self.subject.working_dir.clone() else { return };
+            self.attach_file(FileRef::of(&std::path::Path::new(&root).join(choice.trim_end_matches('/'))));
+            format!("@{choice} ")
+        };
         self.composer.update(cx, |composer, cx| {
             composer.set_selected_range(mention.at..mention.cursor, cx);
             composer.replace(written, window, cx);
@@ -1789,22 +1818,22 @@ impl ConversationView {
         let mention = self.mention.as_ref()?;
         let theme = cx.theme();
         if mention.choices.is_empty() {
-            // Nothing to offer yet, or nothing like it: said only once the folder has been read.
-            return self.folder_files.is_some().then(|| {
-                div()
-                    .p_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(self.t("Folder.sidebar.noConversationsFound"))
-                    .into_any_element()
-            });
+            // Nothing like it. For files, said only once the folder has been read.
+            let said = match mention.commands {
+                true => Some("Folder.chat.messageInput.slashSearchEmpty"),
+                false => self.folder_files.is_some().then_some("Folder.sidebar.noConversationsFound"),
+            };
+            return said.map(|key| div().p_2().text_xs().text_color(theme.muted_foreground).child(self.t(key)).into_any_element());
         }
         let rows = mention.choices.iter().enumerate().map(|(index, path)| {
-            let (folder, name) = match path.trim_end_matches('/').rsplit_once('/') {
-                Some((folder, name)) => (Some(folder.to_string()), name.to_string()),
-                None => (None, path.trim_end_matches('/').to_string()),
+            // A file: its name, then the folder it is in. A command: its
+            // name after a slash, then what it does.
+            let (folder, name) = match (mention.commands, path.trim_end_matches('/').rsplit_once('/')) {
+                (true, _) => (mention.about.get(index).filter(|about| !about.is_empty()).cloned(), format!("/{path}")),
+                (false, Some((folder, name))) => (Some(folder.to_string()), name.to_string()),
+                (false, None) => (None, path.trim_end_matches('/').to_string()),
             };
-            let name = if path.ends_with('/') { format!("{name}/") } else { name };
+            let name = if !mention.commands && path.ends_with('/') { format!("{name}/") } else { name };
             h_flex()
                 .id(("mention", index))
                 .test_support()
@@ -1983,6 +2012,98 @@ impl ConversationView {
             })
             .children(said.map(|said| div().text_sm().child(clip(&said, 8))))
             .into_any_element()
+    }
+
+    /// The agent's plan: its steps, and how far it is through them.
+    pub fn plan(&self) -> Vec<(String, crate::live::StepState)> {
+        self.live.plan.iter().map(|step| (step.text.to_string(), step.state)).collect()
+    }
+
+    /// The commands the agent offers, by name.
+    pub fn commands(&self) -> Vec<String> {
+        self.live.commands.iter().map(|command| command.name.clone()).collect()
+    }
+
+    /// How much of the model's context is in use, as a share of a hundred.
+    pub fn context_used(&self) -> Option<u32> {
+        let (used, of) = self.live.usage.filter(|(_, of)| *of > 0)?;
+        Some(((used as f64 / of as f64) * 100.0).round().min(100.0) as u32)
+    }
+
+    /// What the session last had to say on the side.
+    pub fn side_notice(&self) -> Option<String> {
+        self.live.notice.as_ref().map(|notice| notice.text.to_string())
+    }
+
+    /// The plan the agent keeps, above the composer: one line while folded
+    /// (how far it is, and the step it is on), its steps when opened.
+    fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::live::StepState;
+        if self.live.plan.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let done = self.live.plan.iter().filter(|step| step.state == StepState::Done).count();
+        let on = self.live.plan.iter().find(|step| step.state == StepState::Running).or_else(|| {
+            self.live.plan.iter().find(|step| step.state == StepState::Waiting)
+        });
+        let header = h_flex()
+            .id("plan-header")
+            .test_support()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.plan_opened = !this.plan_opened;
+                cx.notify();
+            }))
+            .child(div().flex_none().text_xs().text_color(muted).child(if self.plan_opened { "▾" } else { "▸" }))
+            .child(div().flex_none().text_sm().font_weight(FontWeight::MEDIUM).child(self.t("Folder.chat.agentPlanOverlay.title")))
+            .child(div().flex_none().text_xs().text_color(muted).child(format!("{done}/{}", self.live.plan.len())))
+            .when(!self.plan_opened, |line| {
+                line.children(on.map(|step| div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(step.text.clone())))
+            });
+        let steps = self.plan_opened.then(|| {
+            v_flex().gap_0p5().children(self.live.plan.iter().map(|step| {
+                let (mark, colour) = match step.state {
+                    StepState::Done => ("✓", theme.success),
+                    StepState::Running => ("●", theme.primary),
+                    StepState::Waiting => ("○", muted),
+                };
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().flex_none().w_4().text_xs().text_color(colour).child(mark))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .when(step.state == StepState::Done, |text| text.text_color(muted))
+                            .child(step.text.clone()),
+                    )
+            }))
+        });
+        Some(
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(header)
+                .children(steps)
+                .into_any_element(),
+        )
+    }
+
+    /// What the session had to say on the side, above the composer.
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.live.notice.as_ref()?;
+        let theme = cx.theme();
+        let colour = if notice.grave { theme.danger } else { theme.muted_foreground };
+        Some(div().px_1().text_xs().text_color(colour).child(clip(&notice.text, 4)).into_any_element())
     }
 
     /// What the user said while the agent worked, and whether it has looked.
@@ -2195,7 +2316,15 @@ impl ConversationView {
             (_, Some(ConnectionStatus::Error)) => "Folder.chat.connectionLifecycle.errors.connectionFailed",
             (_, Some(ConnectionStatus::Disconnected)) | (_, None) => "Folder.statusBar.connection.disconnected",
         };
-        (self.t(key), theme.muted_foreground)
+        // With how full the model's context is, once the agent has said.
+        let line: SharedString = match self.context_used() {
+            Some(share) => {
+                let used = self.catalog.tf("Folder.chat.contentParts.agentProgressContext", &[("pct", share.into())]);
+                format!("{} · {used}", self.t(key)).into()
+            }
+            None => self.t(key),
+        };
+        (line, theme.muted_foreground)
     }
 
     fn render_composer(&self, question: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2238,7 +2367,9 @@ impl ConversationView {
             .children(self.render_install(cx))
             .children(self.render_permission(cx))
             .children(question)
+            .children(self.render_plan(cx))
             .children(self.render_notes(cx))
+            .children(self.render_notice(cx))
             .when(!self.attachments.is_empty(), |column| {
                 column.child(h_flex().gap_2().flex_wrap().children(self.attachments.iter().enumerate().map(
                     |(index, image)| {

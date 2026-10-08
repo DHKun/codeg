@@ -28,6 +28,11 @@ A prompt containing "反馈" works on, looking through the same server's
 `check_user_feedback` every so often the way an agent does between steps,
 until the user has left a note; it then says what the note was.
 
+Every session is told two commands (`/compact`, `/review`); a prompt that
+starts with a slash is answered with the command and what followed it. A
+prompt containing "计划" works through a plan of three steps, reporting
+each as it goes, and how full its context is.
+
 A prompt containing "委托" hands a question ("which model?") to another
 agent through `delegate_to_agent` (to this same scripted agent, under the
 name the server lists it by), waits for it with `get_delegation_status`,
@@ -96,6 +101,13 @@ def companion(session):
     return mcp_clients[session]
 
 
+def offer_commands(session):
+    update(session, {"sessionUpdate": "available_commands_update", "availableCommands": [
+        {"name": "compact", "description": "压缩上下文"},
+        {"name": "review", "description": "审查改动", "input": {"hint": "要审查什么"}},
+    ]})
+
+
 def said_by(result):
     """The text of an MCP tool's result, or of its error."""
     if "error" in result:
@@ -149,6 +161,29 @@ def run_prompt(request_id, params):
         named = "、".join(block.get("name", "") for block in links)
         there = sum(1 for block in links if os.path.exists(urllib.parse.unquote(block.get("uri", "")[len("file://"):])))
         text(session, f"收到 {len(links)} 个文件：{named}（{there} 个读得到）")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if said.startswith("/"):
+        name, _, rest = said[1:].partition(" ")
+        text(session, f"命令：{name}；后面是：{rest.strip() or '（没有）'}")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "计划" in said:
+        steps = ["读一遍代码", "改 main.rs", "跑测试"]
+        for doing in range(len(steps) + 1):
+            entries = [{"content": step, "priority": "medium",
+                        "status": "completed" if at < doing else "in_progress" if at == doing else "pending"}
+                       for at, step in enumerate(steps)]
+            update(session, {"sessionUpdate": "plan", "entries": entries})
+            update(session, {"sessionUpdate": "usage_update", "used": 40000 + 20000 * doing, "size": 200000})
+            if cancelled.is_set():
+                send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "cancelled"}})
+                return
+            # Long enough on the second step to be seen there.
+            time.sleep(0.6 if doing == 1 and "慢" in said else 0.05)
+        text(session, "按计划做完了。")
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
@@ -353,6 +388,7 @@ def main():
             session = f"fake-session-{os.getpid()}-{sessions}"
             mcp_servers[session] = params.get("mcpServers") or []
             send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": session, "configOptions": config_options()}})
+            offer_commands(session)
         elif method == "session/set_config_option":
             config[params["configId"]] = params["value"]
             send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})
@@ -362,6 +398,7 @@ def main():
             update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "旧问题"}})
             text(session, "旧回答")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})
+            offer_commands(session)
         elif method == "session/prompt":
             threading.Thread(target=run_prompt, args=(request_id, params), daemon=True).start()
         elif method == "session/cancel":

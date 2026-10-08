@@ -196,6 +196,41 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     assert_eq!(view.update(cx, |view, _| view.attachment_count()), 0, "sent, so no longer waiting");
     until(cx, &view, "the image turn to be over", |view| !view.is_busy());
 
+    // The agent's own commands are offered on a slash, and one is taken
+    // with Enter like a file is; what it takes is typed after it.
+    until(cx, &view, "the agent's commands", |view| view.commands() == ["compact", "review"]);
+    drive(cx, window, |window, cx| {
+        window.click("composer", cx);
+        window.input("/re", cx);
+    });
+    assert_eq!(view.update(cx, |view, _| view.mention_choices()), Some((vec!["review".to_string()], 0)));
+    let sent_before = view.update(cx, |view, _| view.transcript().len());
+    drive(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(view.update(cx, |view, _| view.transcript().len()), sent_before, "Enter took the command; nothing was sent");
+    assert_eq!(view.update(cx, |view, _| view.mention_choices()), None);
+    drive(cx, window, |window, cx| {
+        window.input("src 目录", cx);
+        window.press("enter", cx);
+    });
+    until(cx, &view, "the agent to run the command", |view| view.transcript().last() == Some(&said("命令：review；后面是：src 目录")));
+    until(cx, &view, "the command's turn to be over", |view| !view.is_busy());
+
+    // An agent that keeps a plan: its steps and how far it is, and how
+    // full its context is, as it says.
+    use codeg_native::live::StepState;
+    assert!(view.update(cx, |view, _| view.plan().is_empty() && view.context_used().is_none()));
+    view.update(cx, |view, cx| view.submit("按计划慢慢来".into(), cx));
+    until(cx, &view, "the second step to be under way", |view| {
+        view.plan().iter().map(|(_, state)| *state).collect::<Vec<_>>() == [StepState::Done, StepState::Running, StepState::Waiting]
+    });
+    assert_eq!(view.update(cx, |view, _| view.context_used()), Some(30));
+    drive(cx, window, |window, cx| window.click("plan-header", cx));
+    drive(cx, window, |_, _| {});
+    until(cx, &view, "the plan to be done", |view| view.plan().iter().all(|(_, state)| *state == StepState::Done));
+    assert_eq!(view.update(cx, |view, _| view.plan().len()), 3);
+    until(cx, &view, "the planned turn to be over", |view| !view.is_busy());
+    assert_eq!(view.update(cx, |view, _| view.context_used()), Some(50));
+
     // Files of the folder go along as links to them. Typing `@` and the
     // start of a name offers the folder's files; Enter takes the one chosen
     // instead of sending.
