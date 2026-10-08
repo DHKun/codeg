@@ -17,17 +17,15 @@
 | `phase4/5-files-picture.png` | 点了一张图片：直接显示 |
 | `phase4/5-files-plain.png` | 点了 40000 行的日志：超出编辑器的量，退回带行号的纯文本列表 |
 | `phase4/5-files-refused.png` | 点了二进制文件：一句「二进制文件 — 不显示内容」 |
-| `phase4/6-fonts-settings.png` | 设置页：字体一节（界面 18、编辑器 Source Code Pro 16、终端 16），下面是语言、默认终端、agent 列表的开头。「界面」那行下面的「未安装」是冒烟故意递了一个不存在的字体名留下的 |
 | `phase4/6-fonts-in-use.png` | 同一次运行回到会话页：整个界面按 18 放大，右边的代码是 Source Code Pro 16，下面的终端是 16，汉字和英文的列对得上 |
 | `phase4/6-fonts-restarted.png` | 关掉重开：还没按任何东西，界面已经是 18 |
 | `phase4/7-question.png` | 假 agent 经伴生程序提问：输入框上方的卡片，第一题（单选），题号 1/2 |
 | `phase4/7-question-several.png` | 第二题（多选）勾了两项，下面是「提交」；卡片上方是那次工具调用 |
 | `phase4/7-question-answered.png` | 答完之后：卡片消失，agent 回了一句「回答：…」，里面是选的那几项 |
-| `phase4/8-tools-settings.png` | 设置页的「会话内工具」：委派关着，实时反馈刚打开，提问和会话信息默认开 |
 | `phase4/8-note.png` | 给干活中的 agent 留言：输入框上方的「实时反馈」里是那句话，标着「已收到」；agent 的回复里也有它 |
 | `phase4/9-delegation.png` | 委托：`delegate_to_agent` 那次工具调用下面多一张子 agent 的卡片（谁在做、完成用时、任务、它最后说的话、「查看会话」）；侧栏仍是三条，子会话不在列表里 |
 
-设置页的几张图（`6-fonts-settings.png`、`8-tools-settings.png`）底部能看到 agent 列表的头几行，也就是这台机器上哪几个 agent 装了、什么版本。完整的那张（`agents-settings.png`）没有进仓库。
+设置页的截图一张都不进仓库（用户 2026-10-08 的决定）：页面下半是 agent 列表，能看出这台机器上装了哪些 agent、什么版本。冒烟把它们存在 `.native-work/raw/native/`（`fonts-settings.png`、`tools-settings.png`、`agents-settings.png`）。
 
 2026-10-08 加了字体设置之后又跑了一遍（`guard instance session terminal changes files fonts agents`），这里的图都是这一遍的。
 

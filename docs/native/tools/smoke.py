@@ -1072,7 +1072,9 @@ def check_ask() -> dict:
     time.sleep(0.8)
     run.link("codeg://dev/tools?group=feedback")
     time.sleep(0.6)
-    run.screenshot("8-tools-settings.png", shots)
+    # The settings page lists what is installed on this machine: its
+    # screenshots stay out of the repository.
+    run.screenshot("tools-settings.png")
     run.link("codeg://dev/settings")
     sessions = run.count("connected as")
     run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['agent']}")
@@ -1150,7 +1152,8 @@ def check_fonts() -> dict:
     run.link("codeg://dev/font?slot=interface&family=" + quote("No Such Family 4711"))
     time.sleep(1.0)
     result["unknown_family_refused"] = run.count("[native] fonts ") == applied and run.proc.poll() is None
-    run.screenshot("6-fonts-settings.png", shots)
+    # Out of the repository, like every screenshot of the settings page.
+    run.screenshot("fonts-settings.png")
     run.link("codeg://dev/settings")
     run.link("codeg://dev/files")
     run.wait_for("[native] files rows=", timeout=8)
