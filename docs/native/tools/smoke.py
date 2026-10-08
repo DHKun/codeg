@@ -41,6 +41,9 @@ are never committed. Needs kdotool and spectacle.
   files     the panel of a folder's files, against a scratch folder: the
             tree opened, a source file in the editor, a picture, a file too
             long for the editor
+  fonts     the fonts part of the settings page: an installed family and
+            sizes chosen, a family that is not installed refused without a
+            crash, and the choice still in force after a restart
   agents    the agents part of the settings page: the list as the core
             reports it for this machine (a screenshot kept out of the
             repository, since it shows what is installed here). Nothing is
@@ -1006,6 +1009,72 @@ def check_agents() -> dict:
     return result
 
 
+def check_fonts() -> dict:
+    """Fonts chosen on the settings page, seen in code, in the terminal
+    and after a restart."""
+    data, folder = REPO / ".native-work" / "fonts-data", REPO / ".native-work" / "fonts-folder"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, folder):
+        shutil.rmtree(scratch, ignore_errors=True)
+    folder.mkdir(parents=True)
+    (folder / "main.rs").write_text(
+        "//! 字号和字体跟着设置走。\n\nfn main() {\n    let greeting = \"你好, fonts\";\n"
+        "    for round in 0..3 {\n        println!(\"{round}: {greeting} -> != >= 0O1lI\");\n    }\n}\n")
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(folder)], capture_output=True, text=True, timeout=60, check=False)
+    # A monospace family this machine has, other than the one code starts in.
+    have = {line.split(",")[0].strip() for line in sh(["fc-list", ":spacing=mono", "family"]).splitlines()}
+    family = next((name for name in ("JetBrains Mono", "Fira Code", "Source Code Pro", "Cascadia Code",
+                                     "DejaVu Sans Mono", "Liberation Mono") if name in have), None)
+    env = dict(os.environ, CODEG_NATIVE_DEV="1", PS1="$ ")
+    quote = lambda text: urllib.parse.quote(text, safe="")
+
+    run = Run("fonts", env=env, seconds=60, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    run.link("codeg://dev/new?folder=1&agent=custom:codeg-missing-agent")
+    time.sleep(0.6)
+    run.link("codeg://dev/settings")
+    time.sleep(1.0)
+    result: dict = {"family": family}
+
+    def choose(link: str, expect: str) -> bool:
+        before = run.count(expect)
+        run.link(link)
+        return run.wait_for_count(expect, before + 1, timeout=8)
+
+    result["interface_size"] = choose("codeg://dev/font?slot=interface&size=18", "[native] fonts interface=18px/default")
+    result["terminal_size"] = choose("codeg://dev/font?slot=terminal&size=16", "terminal=16px/default")
+    if family:
+        result["editor_family"] = choose(f"codeg://dev/font?slot=editor&family={quote(family)}&size=16", "editor=16px/chosen")
+    # A family that is not installed: nothing is applied, and the window lives.
+    applied = run.count("[native] fonts ")
+    run.link("codeg://dev/font?slot=interface&family=" + quote("No Such Family 4711"))
+    time.sleep(1.0)
+    result["unknown_family_refused"] = run.count("[native] fonts ") == applied and run.proc.poll() is None
+    run.screenshot("6-fonts-settings.png", shots)
+    run.link("codeg://dev/settings")
+    run.link("codeg://dev/files")
+    run.wait_for("[native] files rows=", timeout=8)
+    run.link("codeg://dev/file?path=main.rs")
+    run.wait_for("[native] file shown kind=code", timeout=8)
+    run.link("codeg://dev/terminal?shell=" + quote("/bin/sh"))
+    time.sleep(1.0)
+    run.link("codeg://dev/type?text=" + quote("echo 字体 fonts 0O1lI\r"))
+    time.sleep(1.0)
+    run.screenshot("6-fonts-in-use.png", shots)
+    run.stop()
+
+    # Started again: the choice is in force before anything is pressed.
+    again = Run("fonts-again", env=env, seconds=30, data=data)
+    wanted = "[native] fonts interface=18px/default editor=16px/" + ("chosen" if family else "default") + " terminal=16px/default"
+    result["restored_after_restart"] = again.wait_for(wanted, timeout=10)
+    again.find_window()
+    time.sleep(1.0)
+    again.screenshot("6-fonts-restarted.png", shots)
+    again.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 #: Checks that measure the real displays, so mean nothing off-screen.
@@ -1014,7 +1083,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "agents": check_agents, "claude": check_claude}
+          "files": check_files, "fonts": check_fonts, "agents": check_agents, "claude": check_claude}
 
 
 def main() -> int:
