@@ -283,6 +283,36 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     drive(cx, window, |_, _| {});
     until(cx, &view, "the files turn to be over", |view| !view.is_busy());
 
+    // What the user said are the places the transcript can be jumped to,
+    // from one to the next or straight to any.
+    let places = view.update(cx, |view, _| view.prompts());
+    assert!(places.len() >= 5, "{places:?}");
+    assert_eq!(places[0].1.as_ref(), "写个文件");
+    assert!(places.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    view.update(cx, |view, cx| view.jump_to(places[2].0, cx));
+    drive(cx, window, |_, _| {});
+    assert_eq!(view.update(cx, |view, _| view.top_item()), places[2].0);
+    assert_eq!(view.update(cx, |view, cx| view.jump(-1, cx)), Some(places[1].0));
+    drive(cx, window, |_, _| {});
+    assert_eq!(view.update(cx, |view, _| view.top_item()), places[1].0);
+    assert_eq!(view.update(cx, |view, cx| view.jump(1, cx)), Some(places[2].0));
+    view.update(cx, |view, cx| view.jump_to(places[0].0, cx));
+    assert_eq!(view.update(cx, |view, cx| view.jump(-1, cx)), None, "nothing was said before the first");
+
+    // A long message is shown cut until it is asked for in full; and the
+    // time its turn took is kept.
+    let long = (1..=30).map(|line| format!("第 {line} 行，问 model")).collect::<Vec<_>>().join("\n");
+    view.update(cx, |view, cx| view.submit(long, cx));
+    until(cx, &view, "the long message's turn", |view| !view.is_busy() && view.prompts().len() == places.len() + 1);
+    assert!(view.update(cx, |view, _| view.last_turn_took()).is_some());
+    let (at, line) = view.update(cx, |view, _| view.prompts().last().cloned()).unwrap();
+    assert_eq!(line.as_ref(), "第 1 行，问 model", "named by its first line");
+    assert!(!view.update(cx, |view, _| view.is_opened(at)));
+    drive(cx, window, |window, cx| window.click(("message-more", at), cx));
+    assert!(view.update(cx, |view, _| view.is_opened(at)));
+    drive(cx, window, |window, cx| window.click(("message-more", at), cx));
+    assert!(!view.update(cx, |view, _| view.is_opened(at)));
+
     // Work left running behind a turn is listed over the transcript, and
     // outlives the turn. One stops when asked to; one will not be stopped,
     // and that is said. Word of a task never announced makes no row.

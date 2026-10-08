@@ -53,6 +53,74 @@ pub enum Item {
     /// the card's business.
     Tool { name: SharedString, input: Option<ToolInput>, output: Option<SharedString>, failed: bool, done: bool },
     System { text: SharedString },
+    /// Under a reply read from the store: what it cost.
+    Stats(Stats),
+}
+
+/// What a reply cost, as the agent's own record of it says: every part an
+/// agent may or may not keep.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub model: Option<SharedString>,
+    pub took_ms: Option<u64>,
+    /// Tokens: read, written, read from the cache, written to it.
+    pub tokens: Option<[u64; 4]>,
+    pub ended: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Stats {
+    /// Add what one more stored turn of the reply says.
+    fn add(&mut self, turn: &MessageTurn) {
+        if let Some(model) = turn.model.as_deref().filter(|model| !model.trim().is_empty()) {
+            self.model = Some(model.to_string().into());
+        }
+        if let Some(took) = turn.duration_ms.filter(|took| *took > 0) {
+            self.took_ms = Some(self.took_ms.unwrap_or(0) + took);
+        }
+        if let Some(usage) = &turn.usage {
+            let said = [usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens];
+            // All zeroes is an agent that does not say, not a reply that cost nothing.
+            if said.iter().any(|count| *count > 0) {
+                let sum = self.tokens.get_or_insert([0; 4]);
+                for (total, count) in sum.iter_mut().zip(said) {
+                    *total += count;
+                }
+            }
+        }
+        self.ended = turn.completed_at.or(self.ended);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.model.is_none() && self.took_ms.is_none() && self.tokens.is_none()
+    }
+}
+
+/// A count of tokens, short: `950`, `1.2k`, `34k`, `1.2M`.
+pub fn short_count(count: u64) -> String {
+    let scaled = |value: f64, unit: &str| match value < 10.0 {
+        // One decimal while it says something; `1.0k` is `1k`.
+        true => format!("{}{unit}", (value * 10.0).round() / 10.0),
+        false => format!("{}{unit}", value.round()),
+    };
+    match count {
+        0..=999 => count.to_string(),
+        1_000..=999_999 => scaled(count as f64 / 1e3, "k"),
+        _ => scaled(count as f64 / 1e6, "M"),
+    }
+}
+
+/// A length of time in the catalog's words, with no more than two units:
+/// `5 秒`, `1 分钟 5 秒`, `2 小时 3 分钟`.
+pub fn how_long(catalog: &Catalog, seconds: u64) -> String {
+    let unit = |key: &str, value: u64| catalog.tf(&format!("Folder.chat.liveTurnStats.{key}"), &[("value", crate::i18n::Arg::Number(value as f64))]);
+    let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    match (hours, minutes) {
+        (0, 0) => unit("elapsedSeconds", rest),
+        (0, _) if rest == 0 => unit("elapsedMinutes", minutes),
+        (0, _) => format!("{} {}", unit("elapsedMinutes", minutes), unit("elapsedSeconds", rest)),
+        (_, 0) => unit("elapsedHours", hours),
+        _ => format!("{} {}", unit("elapsedHours", hours), unit("elapsedMinutes", minutes)),
+    }
 }
 
 /// The stored turn that the `nth` answer reading `markdown` belongs to,
@@ -73,7 +141,27 @@ pub fn turn_of_answer(turns: &[MessageTurn], markdown: &str, nth: usize) -> Opti
 pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
+    // A reply is every assistant turn up to the user's next words: what it
+    // cost is added up over them and shown once, under the last of it.
+    let mut reply = Stats::default();
+    let close = |reply: &mut Stats, items: &mut Vec<Item>| {
+        let stats = std::mem::take(reply);
+        if !stats.is_empty() {
+            items.push(Item::Stats(stats));
+        }
+    };
     for turn in turns {
+        let speaks = turn.blocks.iter().any(|block| match block {
+            ContentBlock::Text { text } => !text.trim().is_empty(),
+            ContentBlock::Image { .. } => true,
+            _ => false,
+        });
+        match turn.role {
+            TurnRole::Assistant => reply.add(turn),
+            // A user turn that only carries tool results is part of the reply.
+            TurnRole::User if speaks => close(&mut reply, &mut items),
+            _ => {}
+        }
         let mut images: Vec<Arc<Image>> = Vec::new();
         let mut texts: Vec<&str> = Vec::new();
         for block in &turn.blocks {
@@ -134,7 +222,23 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
             }
         }
     }
+    close(&mut reply, &mut items);
     items
+}
+
+/// A user message longer than this is shown cut, with the way to see all of it.
+const LONG_MESSAGE_LINES: usize = 12;
+const LONG_MESSAGE_CHARS: usize = 1500;
+
+/// `text` cut to what a long message shows before it is opened, or `None`
+/// when it is short enough to show whole.
+pub fn cut_long_message(text: &str) -> Option<String> {
+    let lines = text.lines().count();
+    if lines <= LONG_MESSAGE_LINES && text.chars().count() <= LONG_MESSAGE_CHARS {
+        return None;
+    }
+    let kept: String = text.lines().take(LONG_MESSAGE_LINES).collect::<Vec<_>>().join("\n");
+    Some(kept.chars().take(LONG_MESSAGE_CHARS).collect::<String>() + "…")
 }
 
 /// The first `lines` lines of `text`, with a mark where the rest was cut.
@@ -381,6 +485,11 @@ pub struct ConversationView {
     /// The background tasks the agent has been asked to stop and has not
     /// answered about yet.
     stopping: HashSet<String>,
+    /// When the turn that is running began, and how long the last one took.
+    turn_began: Option<Instant>,
+    last_took: Option<Duration>,
+    /// Redraws once a second while a turn runs, for the time it has taken.
+    _clock: Option<Task<()>>,
     /// How much handed-on work was last logged: all of it, and what has ended.
     logged_handed_on: (usize, usize),
     /// The tool cards the user opened to see all of, by place in the list.
@@ -462,6 +571,9 @@ impl ConversationView {
             forking: false,
             fork_wanted: None,
             stopping: HashSet::new(),
+            turn_began: None,
+            last_took: None,
+            _clock: None,
             logged_handed_on: (0, 0),
             opened: HashSet::new(),
             bench: None,
@@ -570,6 +682,56 @@ impl ConversationView {
     /// Whether the view has a session open with its agent.
     pub fn is_connected(&self) -> bool {
         self.connection.is_some() && self.live.status == Some(ConnectionStatus::Connected)
+    }
+
+    /// What the user said, each with its place in the transcript: the
+    /// places the transcript can be jumped to.
+    pub fn prompts(&self) -> Vec<(usize, SharedString)> {
+        self.history
+            .iter()
+            .chain(&self.live.items)
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                Item::User { text, images } => {
+                    let (typed, files) = attach::split_references(text);
+                    let line = typed.lines().find(|line| !line.trim().is_empty()).map(|line| line.trim().chars().take(60).collect::<String>());
+                    // A message of nothing but pictures or files is named by them.
+                    let line = line.or_else(|| files.first().map(|file| file.name.clone())).unwrap_or_else(|| "🖼".repeat(images.len().clamp(1, 3)));
+                    Some((index, line.into()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How long the last turn took, once one has ended in this view.
+    pub fn last_turn_took(&self) -> Option<Duration> {
+        self.last_took
+    }
+
+    /// The item at the top of what is on screen.
+    pub fn top_item(&self) -> usize {
+        self.list.logical_scroll_top().item_ix
+    }
+
+    /// Bring the item at `index` to the top of the transcript.
+    pub fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
+        cx.notify();
+    }
+
+    /// To the user's message before what is on screen (`by` below zero) or
+    /// the one after it. Returns where it went, if there was one to go to.
+    pub fn jump(&mut self, by: isize, cx: &mut Context<Self>) -> Option<usize> {
+        let top = self.list.logical_scroll_top();
+        let places = self.prompts();
+        let to = match by < 0 {
+            // Part-way into a message, its own start comes first.
+            true => places.iter().rev().map(|(index, _)| *index).find(|index| *index < top.item_ix || (*index == top.item_ix && top.offset_in_item > px(0.))),
+            false => places.iter().map(|(index, _)| *index).find(|index| *index > top.item_ix),
+        }?;
+        self.jump_to(to, cx);
+        Some(to)
     }
 
     /// What the agent has running behind its turns: `(its id, its name)`.
@@ -1259,7 +1421,14 @@ impl ConversationView {
         for incoming in batch {
             match incoming {
                 Incoming::Event(envelope) => {
+                    let active = self.live.turn_active;
                     self.live.apply(&envelope.payload);
+                    // A turn began with this event (a quick one may also
+                    // end before the batch does).
+                    if self.live.turn_active && !active {
+                        self.turn_began = Some(Instant::now());
+                        self.last_took = None;
+                    }
                     was_active |= self.live.turn_active;
                 }
                 Incoming::Lagged => {
@@ -1325,7 +1494,21 @@ impl ConversationView {
                 }
             }
         }
+        if self.live.turn_active && self._clock.is_none() {
+            // Nothing else draws the view while the agent works in silence,
+            // and the time the turn has taken is on screen.
+            self._clock = Some(cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }));
+        }
+        if !self.live.turn_active {
+            self._clock = None;
+        }
         if was_active && !self.live.turn_active {
+            self.last_took = self.turn_began.take().map(|began| began.elapsed()).or(self.last_took);
             cx.emit(ConversationEvent::Settled);
             // The agent may have made or removed files: the next `@` looks again.
             self.folder_files_asked = false;
@@ -1712,9 +1895,42 @@ impl ConversationView {
                         bubble.child(h_flex().gap_2().flex_wrap().children(files.into_iter().map(|file| file_chip(&file, theme))))
                     })
                     // What the user typed, as typed: line breaks kept,
-                    // Markdown syntax not interpreted.
-                    .when(!typed.is_empty(), |bubble| bubble.child(div().child(typed)))
+                    // Markdown syntax not interpreted. A long one is cut
+                    // until it is asked for in full.
+                    .when(!typed.is_empty(), |bubble| match cut_long_message(&typed) {
+                        None => bubble.child(div().child(typed)),
+                        Some(cut) => {
+                            let opened = self.opened.contains(&index);
+                            let label = if opened { "Folder.chat.messageList.showLess" } else { "Folder.chat.messageList.showMore" };
+                            bubble.child(div().child(if opened { typed } else { cut })).child(
+                                div().id(("message-more", index)).test_support().child(
+                                    Button::new(("message-more-button", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(self.t(label))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
+                                ),
+                            )
+                        }
+                    })
                     .into_any_element()
+            }
+            Item::Stats(stats) => {
+                let mut said: Vec<String> = stats.model.iter().map(|model| model.to_string()).collect();
+                if let Some(took) = stats.took_ms {
+                    let took = how_long(&self.catalog, took.div_ceil(1000));
+                    said.push(self.catalog.tf("Folder.chat.messageList.workedFor", &[("duration", took.as_str().into())]));
+                }
+                if let Some(tokens) = stats.tokens {
+                    let names = ["tokenInput", "tokenOutput", "tokenCacheRead", "tokenCacheWrite"];
+                    said.extend(names.iter().zip(tokens).filter(|(_, count)| *count > 0).map(|(name, count)| {
+                        format!("{} {}", self.catalog.t(&format!("Folder.chat.messageList.{name}")), short_count(count))
+                    }));
+                }
+                if let Some(ended) = stats.ended {
+                    said.push(ended.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string());
+                }
+                div().text_xs().text_color(theme.muted_foreground).child(said.join(" · ")).into_any_element()
             }
             Item::Assistant { markdown } => {
                 let view = match streaming {
@@ -2042,6 +2258,25 @@ impl ConversationView {
             .children(self.subject.branch.clone().map(|branch| {
                 div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(branch)
             }))
+            // The user's messages, to jump to: worth it once there are a few.
+            .when(self.prompts().len() > 1, |header| {
+                let places = self.prompts();
+                let label = self.catalog.tf("Folder.chat.messageNav.collapsedSummary", &[("count", crate::i18n::Arg::Number(places.len() as f64))]);
+                let this = cx.entity().downgrade();
+                header.child(
+                    div().id("message-nav").test_support().flex_none().child(
+                        Button::new("message-nav-button").ghost().xsmall().label(label).dropdown_menu(move |mut menu, _, _| {
+                            for (ordinal, (index, line)) in places.iter().enumerate() {
+                                let (this, index) = (this.clone(), *index);
+                                menu = menu.item(PopupMenuItem::new(format!("{}. {line}", ordinal + 1)).on_click(move |_, _, cx| {
+                                    let _ = this.update(cx, |this, cx| this.jump_to(index, cx));
+                                }));
+                            }
+                            menu.max_h(px(420.)).scrollable(true)
+                        }),
+                    ),
+                )
+            })
             // Only where the agent can do it; greyed while a turn runs.
             .when(self.forks(), |header| {
                 header.child(
@@ -2619,15 +2854,21 @@ impl ConversationView {
             (_, Some(ConnectionStatus::Error)) => "Folder.chat.connectionLifecycle.errors.connectionFailed",
             (_, Some(ConnectionStatus::Disconnected)) | (_, None) => "Folder.statusBar.connection.disconnected",
         };
-        // With how full the model's context is, once the agent has said.
-        let line: SharedString = match self.context_used() {
-            Some(share) => {
-                let used = self.catalog.tf("Folder.chat.contentParts.agentProgressContext", &[("pct", share.into())]);
-                format!("{} · {used}", self.t(key)).into()
+        // With how long the turn has taken (or the last one took), and how
+        // full the model's context is, once the agent has said.
+        let mut line = vec![self.catalog.t(key)];
+        match (self.turn_began, self.last_took) {
+            (Some(began), _) => line.push(how_long(&self.catalog, began.elapsed().as_secs())),
+            (None, Some(took)) => {
+                let took = how_long(&self.catalog, took.as_secs());
+                line.push(self.catalog.tf("Folder.chat.messageList.workedFor", &[("duration", took.as_str().into())]));
             }
-            None => self.t(key),
-        };
-        (line, theme.muted_foreground)
+            (None, None) => {}
+        }
+        if let Some(share) = self.context_used() {
+            line.push(self.catalog.tf("Folder.chat.contentParts.agentProgressContext", &[("pct", share.into())]));
+        }
+        (line.join(" · ").into(), theme.muted_foreground)
     }
 
     fn render_composer(&self, question: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2848,6 +3089,79 @@ mod tests {
 
     fn text(value: &str) -> ContentBlock {
         ContentBlock::Text { text: value.into() }
+    }
+
+    #[test]
+    fn what_a_reply_cost_is_added_up_and_shown_once_under_it() {
+        use super::{Stats, short_count};
+        use codeg_lib::models::message::TurnUsage;
+        let ended = chrono::Utc::now();
+        let costing = |blocks, model: Option<&str>, took, usage: [u64; 4]| MessageTurn {
+            model: model.map(str::to_string),
+            duration_ms: took,
+            usage: Some(TurnUsage {
+                input_tokens: usage[0],
+                output_tokens: usage[1],
+                cache_read_input_tokens: usage[2],
+                cache_creation_input_tokens: usage[3],
+            }),
+            ..turn(TurnRole::Assistant, blocks)
+        };
+        let call = ContentBlock::ToolUse { tool_use_id: Some("c".into()), tool_name: "Bash".into(), input_preview: None, status: None, meta: None };
+        let result = ContentBlock::ToolResult {
+            tool_use_id: Some("c".into()),
+            output_preview: Some("ok".into()),
+            is_error: false,
+            agent_stats: None,
+            images: vec![],
+        };
+        let turns = [
+            turn(TurnRole::User, vec![text("跑一下")]),
+            costing(vec![text("我来跑。"), call], Some("opus"), Some(2000), [100, 20, 3000, 0]),
+            // Only the tool's result: still the same reply.
+            turn(TurnRole::User, vec![result]),
+            MessageTurn { completed_at: Some(ended), ..costing(vec![text("跑完了。")], None, Some(1500), [150, 30, 0, 40]) },
+            turn(TurnRole::User, vec![text("再来")]),
+            // An agent that says nothing of what it cost: no line under it.
+            costing(vec![text("好。")], None, None, [0; 4]),
+        ];
+        let items = items_from_turns(&turns);
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                Item::User { .. } => "user",
+                Item::Assistant { .. } => "answer",
+                Item::Tool { .. } => "tool",
+                Item::Stats(_) => "stats",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "answer", "tool", "answer", "stats", "user", "answer"]);
+        assert_eq!(
+            items[4],
+            Item::Stats(Stats { model: Some("opus".into()), took_ms: Some(3500), tokens: Some([250, 50, 3000, 40]), ended: Some(ended) })
+        );
+        assert_eq!([0, 950, 1000, 1234, 34_500, 999_999, 1_200_000].map(short_count), ["0", "950", "1k", "1.2k", "35k", "1000k", "1.2M"]);
+    }
+
+    #[test]
+    fn a_length_of_time_is_said_in_two_units_at_most() {
+        let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
+        let said = [5, 65, 120, 3725, 7200].map(|seconds| super::how_long(&catalog, seconds));
+        assert_eq!(said, ["5 秒", "1 分钟 5 秒", "2 分钟", "1 小时 2 分钟", "2 小时"]);
+    }
+
+    #[test]
+    fn a_long_message_is_cut_and_a_short_one_is_not() {
+        use super::cut_long_message;
+        assert_eq!(cut_long_message("一行\n两行"), None);
+        let many = (1..=30).map(|line| format!("第 {line} 行")).collect::<Vec<_>>().join("\n");
+        let cut = cut_long_message(&many).expect("cut");
+        assert_eq!(cut.lines().count(), 12);
+        assert!(cut.ends_with("第 12 行…"), "{cut}");
+        // One endless line is cut by its length.
+        let endless = "长".repeat(4000);
+        assert_eq!(cut_long_message(&endless).map(|cut| cut.chars().count()), Some(1501));
     }
 
     #[test]

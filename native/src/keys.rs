@@ -42,6 +42,8 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        PreviousPrompt,
+        NextPrompt,
     ]
 );
 
@@ -50,7 +52,7 @@ pub const TERMINAL: &str = "CodegTerminal";
 
 /// The chords a shell or a program in it uses, which the window gives up
 /// while a terminal has the keyboard.
-const LEFT_TO_THE_SHELL: [&str; 6] = ["ctrl-k", "ctrl-b", "ctrl-e", "ctrl-t", "ctrl-o", "ctrl-w"];
+const LEFT_TO_THE_SHELL: [&str; 8] = ["ctrl-k", "ctrl-b", "ctrl-e", "ctrl-t", "ctrl-o", "ctrl-w", "alt-up", "alt-down"];
 
 struct Bound;
 impl Global for Bound {}
@@ -87,6 +89,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, window),
         KeyBinding::new("ctrl--", ZoomOut, window),
         KeyBinding::new("ctrl-0", ZoomReset, window),
+        KeyBinding::new("alt-up", PreviousPrompt, window),
+        KeyBinding::new("alt-down", NextPrompt, window),
         // In a terminal, with Shift as terminal programs have it.
         KeyBinding::new("ctrl-shift-t", NewTerminal, Some(TERMINAL)),
         KeyBinding::new("ctrl-shift-w", CloseTerminal, Some(TERMINAL)),

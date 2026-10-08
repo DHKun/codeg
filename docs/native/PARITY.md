@@ -124,7 +124,7 @@
 | 1.16 | 模型、模式、会话配置项切换 | `chat/model-option-picker`、`mode-selector`、`session-config-selector` | `acp_set_mode`、`acp_set_config_option`、`acp_describe_agent_options` | `acp://event` | 下拉选择 | 进行中。agent 报上来的模式和配置项各有一个下拉或开关，选择按 agent 记住并在下次连接时应用；选项的说明文字没显示，没有搜索，没有「推荐值」提示 |
 | 1.17 | agent 选择器 | `chat/agent-selector` | `acp_list_agents`、`acp_get_agent_status` | `app://acp-agents-updated` | — | 进行中。新会话的空白页上列出全部 agent 供选，换 agent 会重新连接；没有图标、没有安装状态、不记上次的选择 |
 | 1.18 | 5000 条消息的长会话 | `message/virtualized-message-thread`、`message-list-view` | `get_folder_conversation_turns`（分页） | — | 虚拟列表 | 完成（按现有的条目种类）。5000 条、每秒 6000 像素滚动：窗口化 168 帧每秒，最大化 173 帧每秒（显示器 170 Hz），最大化时约 5% 的帧错过一次刷新；进程自己的内存 52 MB。以后加了新的条目种类要用 `smoke.py long` 重测 |
-| 1.19 | 消息导航、用户消息折叠、回合统计 | `message/conversation-message-nav`、`collapsible-user-message`、`turn-stats`、`live-turn-stats` | `turn_timings` | — | — | 未开始 |
+| 1.19 | 消息导航、用户消息折叠、回合统计 | `message/conversation-message-nav`、`collapsible-user-message`、`turn-stats`、`live-turn-stats` | `turn_timings` | — | — | 完成。回复下面的统计行（模型、耗时、token、时间）、进行中和刚结束那一轮的用时、标题栏的消息导航和 Alt+↑/↓、长消息折叠。导航里每句话改了哪些文件、输出速度没做 |
 | 1.20 | 上下文用量、压缩卡片 | `chat/composer-context-usage`、`message/context-compaction-card` | — | `acp://event` | — | 进行中。输入框下面那行显示「上下文 N%」。压缩卡片没做 |
 | 1.21 | 运行中反馈（中途给 agent 留言） | `chat/feedback-dialog`、`feedback-notes-display` | `submit_session_feedback`、`get_feedback_settings` | `feedback-settings://changed` | — | 完成。见第 7 组旁的说明：agent 拿到看留言的工具时，干活期间发出去的话成为留言，显示在输入框上方并标明是否已读。带图片的留言、一轮结束后没读到的留言改发为消息没做 |
 | 1.22 | 分叉会话 | `chat/` | `acp_fork` | — | — | 完成。标题栏的「分叉会话」（从末尾）和回复上右键的「从此处分叉」；没连上的会话先连再分。从中间分只对着假 agent 验证了「定位不了就不分」，没在真 agent 上分过 |

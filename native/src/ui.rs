@@ -745,6 +745,12 @@ impl Shell {
         on::<keys::ZoomIn>(cx, |this, _, cx| this.zoom(Some(1.), cx));
         on::<keys::ZoomOut>(cx, |this, _, cx| this.zoom(Some(-1.), cx));
         on::<keys::ZoomReset>(cx, |this, _, cx| this.zoom(None, cx));
+        on::<keys::PreviousPrompt>(cx, |this, _, cx| this.with_conversation(cx, |view, cx| {
+            view.jump(-1, cx);
+        }));
+        on::<keys::NextPrompt>(cx, |this, _, cx| this.with_conversation(cx, |view, cx| {
+            view.jump(1, cx);
+        }));
     }
 
     /// The whole interface larger or smaller, or back to its own size.
