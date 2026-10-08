@@ -150,7 +150,7 @@
 | 2.6 | 重命名、置顶、改状态、删除 | `conversations/conversation-manage-dialog` | `update_conversation_title`、`update_conversation_pinned`、`update_conversation_status`、`delete_conversation` | `conversation://changed` | — | 进行中。重命名（行内输入框）、置顶、删除（先确认）都在右键菜单里；改状态、批量操作没做 |
 | 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 未开始 |
 | 2.8 | 会话详情面板 | `conversations/conversation-detail-panel`、`session-details-content` | `acp_get_session_snapshot_by_conversation` | — | — | 未开始 |
-| 2.9 | 子会话（委托产生的） | `message/sub-agent-session-dialog`、`subagent-session-button` | `list_child_conversations` | — | — | 未开始 |
+| 2.9 | 子会话（委托产生的） | `message/sub-agent-session-dialog`、`subagent-session-button` | `list_child_conversations` | — | — | 进行中。子会话不进列表，从父会话里子 agent 的卡片打开成普通标签页。侧栏里展开子会话的做法没做 |
 | 2.10 | 无文件夹的纯聊天会话 | `chat/` | `create_chat_conversation`、`create_chat_dir` | — | — | 未开始 |
 
 ## 3. 工作区与布局
@@ -234,7 +234,7 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 7.1 | `@` 多个 agent 并行开工，子智能体卡片实时填充 | `message/delegation-*`、`collab-agent-card`、`delegated-sub-thread`、`chat/sub-agent-overlay` | `acp/delegation/`（经 `codeg-mcp`） | `acp://event` | — | 未开始 |
+| 7.1 | `@` 多个 agent 并行开工，子智能体卡片实时填充 | `message/delegation-*`、`collab-agent-card`、`delegated-sub-thread`、`chat/sub-agent-overlay` | `acp/delegation/`（经 `codeg-mcp`） | `acp://event` | — | 进行中。子 agent 的卡片（谁、状态、任务、结果）挂在那次工具调用下面，实时更新；能点开子会话。`@` 提及、子 agent 的输出实时内嵌、取消与恢复、重启后从历史重建卡片没做 |
 | 7.2 | codeg-mcp 服务状态与重启 | `layout/status-bar-mcp` | `get_codeg_mcp_service_status`、`start_codeg_mcp_service` | — | — | 进行中。伴生程序随构建放在可执行文件旁边，监听随启动拉起；状态显示和手动重启没做 |
 | 7.3 | 待办任务看板与列表 | `tasks/tasks-page`、`board-columns`、`task-list` | `work_task_list`、`work_task_reorder` | `task://changed` | 看板，拖拽 | 未开始 |
 | 7.4 | 任务的新建、编辑、定时、模板、目录级设置 | `tasks/task-editor-dialog`、`task-schedule-dialog`、`task-settings-dialog` | `work_task_create`、`work_task_schedule`、`work_task_template_*`、`work_task_settings_*` | `task://changed` | — | 未开始 |

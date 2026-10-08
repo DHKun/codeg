@@ -25,6 +25,7 @@
 | `phase4/7-question-answered.png` | 答完之后：卡片消失，agent 回了一句「回答：…」，里面是选的那几项 |
 | `phase4/8-tools-settings.png` | 设置页的「会话内工具」：委派关着，实时反馈刚打开，提问和会话信息默认开 |
 | `phase4/8-note.png` | 给干活中的 agent 留言：输入框上方的「实时反馈」里是那句话，标着「已收到」；agent 的回复里也有它 |
+| `phase4/9-delegation.png` | 委托：`delegate_to_agent` 那次工具调用下面多一张子 agent 的卡片（谁在做、完成用时、任务、它最后说的话、「查看会话」）；侧栏仍是三条，子会话不在列表里 |
 
 设置页的几张图（`6-fonts-settings.png`、`8-tools-settings.png`）底部能看到 agent 列表的头几行，也就是这台机器上哪几个 agent 装了、什么版本。完整的那张（`agents-settings.png`）没有进仓库。
 
