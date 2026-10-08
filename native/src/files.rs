@@ -1,0 +1,663 @@
+//! The files of a folder: a tree that opens one directory at a time, and
+//! under it what is in the file that was picked.
+//!
+//! For looking at what is there and what an agent wrote. The tree asks the
+//! core for one directory when that directory is opened, so a large
+//! repository costs what is looked at and no more.
+//!
+//! A text file is shown in the toolkit's code editor, set to read only:
+//! coloured by its language, numbered, and its text can be selected,
+//! copied and searched. A file that is too much for the editor (very long,
+//! or with a line that is) is shown as plain lines instead. Editing is not
+//! here.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::core::Core;
+use crate::i18n::Catalog;
+use crate::picture;
+
+const ROW_HEIGHT: f32 = 24.0;
+const LINE_HEIGHT: f32 = 18.0;
+/// What is shown of one line. A file with everything on one line (a
+/// minified script) would otherwise be laid out whole for one row.
+const LINE_CHARS: usize = 2000;
+/// What the editor is given at most. The toolkit says it is good for about
+/// fifty thousand lines; what is over these is shown as plain lines.
+const EDITOR_BYTES: usize = 1024 * 1024;
+const EDITOR_LINES: usize = 30_000;
+
+/// The language a file is coloured as, by the end of its name. Only the
+/// languages this build carries a grammar for; anything else is plain text.
+pub fn language_of(path: &str) -> &'static str {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    match name.rsplit_once('.').map(|(_, end)| end).unwrap_or(name.as_str()) {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "json" | "jsonc" => "json",
+        "md" | "mdx" | "markdown" => "markdown",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "sh" | "bash" | "zsh" => "bash",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
+        "css" | "scss" => "css",
+        "html" | "htm" => "html",
+        "go" => "go",
+        "java" => "java",
+        "sql" => "sql",
+        "diff" | "patch" => "diff",
+        _ => "text",
+    }
+}
+
+/// Whether the editor takes this text, or it is shown as plain lines.
+pub fn fits_editor(text: &str) -> bool {
+    text.len() <= EDITOR_BYTES
+        && text.lines().count() <= EDITOR_LINES
+        && text.lines().all(|line| line.len() <= LINE_CHARS || line.chars().count() <= LINE_CHARS)
+}
+
+/// One thing in a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+}
+
+/// One line of the tree as shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub depth: usize,
+    pub name: String,
+    /// From the folder's root, `/`-separated.
+    pub path: String,
+    pub dir: bool,
+    pub opened: bool,
+}
+
+/// Which directories are known and which are open. Paths are relative to
+/// the folder's root; the root itself is the empty path.
+#[derive(Default)]
+pub struct Tree {
+    children: HashMap<String, Vec<Entry>>,
+    opened: HashSet<String>,
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+impl Tree {
+    /// What is in `dir`: directories first, then files, each by name
+    /// without regard to case.
+    pub fn set_children(&mut self, dir: &str, mut entries: Vec<Entry>) {
+        entries.sort_by_key(|entry| (!entry.dir, entry.name.to_lowercase()));
+        self.children.insert(dir.to_string(), entries);
+    }
+
+    pub fn is_loaded(&self, dir: &str) -> bool {
+        self.children.contains_key(dir)
+    }
+
+    /// Open a closed directory or close an open one. Returns whether it is
+    /// open now.
+    pub fn toggle(&mut self, dir: &str) -> bool {
+        if self.opened.remove(dir) {
+            false
+        } else {
+            self.opened.insert(dir.to_string());
+            true
+        }
+    }
+
+    /// The directories whose content is on screen: the root and every open
+    /// directory under open directories. These are what a refresh re-reads.
+    pub fn shown_dirs(&self) -> Vec<String> {
+        let mut dirs = vec![String::new()];
+        dirs.extend(self.rows().into_iter().filter(|row| row.dir && row.opened).map(|row| row.path));
+        dirs
+    }
+
+    /// The tree as lines, top to bottom.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        self.push_rows("", 0, &mut rows);
+        rows
+    }
+
+    fn push_rows(&self, dir: &str, depth: usize, rows: &mut Vec<Row>) {
+        for entry in self.children.get(dir).into_iter().flatten() {
+            let path = join(dir, &entry.name);
+            let opened = entry.dir && self.opened.contains(&path);
+            rows.push(Row { depth, name: entry.name.clone(), path: path.clone(), dir: entry.dir, opened });
+            if opened {
+                self.push_rows(&path, depth + 1, rows);
+            }
+        }
+    }
+
+    /// Forget directories that are no longer there (their parent was read
+    /// again and does not list them).
+    fn prune(&mut self) {
+        let listed: HashSet<String> = std::iter::once(String::new())
+            .chain(self.children.iter().flat_map(|(dir, entries)| {
+                entries.iter().filter(|entry| entry.dir).map(move |entry| join(dir, &entry.name))
+            }))
+            .collect();
+        self.children.retain(|dir, _| listed.contains(dir));
+        self.opened.retain(|dir| listed.contains(dir));
+    }
+}
+
+/// What is shown of the file that was picked.
+#[derive(Clone)]
+pub enum Preview {
+    Nothing,
+    Loading,
+    /// In the editor, coloured as this language.
+    Code(&'static str),
+    /// Too much for the editor: plain lines, long ones cut.
+    Plain(Vec<SharedString>),
+    Image(Arc<Image>),
+    /// Why there is nothing to show, in the core's words: too large, not
+    /// text, unreadable.
+    Unavailable(SharedString),
+}
+
+/// The lines of a file as the preview shows them.
+pub fn lines_of(text: &str) -> Vec<SharedString> {
+    text.lines()
+        .map(|line| match line.char_indices().nth(LINE_CHARS) {
+            Some((end, _)) => format!("{}…", &line[..end]).into(),
+            None => line.to_string().into(),
+        })
+        .collect()
+}
+
+/// A file as it came off the disk, before it is put on screen.
+enum Loaded {
+    Code(String),
+    Plain(Vec<SharedString>),
+    Image(Arc<Image>),
+    Failed(String),
+}
+
+pub struct FilesView {
+    core: Arc<Core>,
+    catalog: Rc<Catalog>,
+    /// The window, for giving the editor its text when no frame is being
+    /// drawn (a file comes off the disk whenever it comes).
+    window: AnyWindowHandle,
+    editor: Entity<EditorState>,
+    root: Option<String>,
+    tree: Tree,
+    rows: Vec<Row>,
+    selected: Option<String>,
+    preview: Preview,
+    /// Counts the previews asked for, so that one that comes back after a
+    /// later one was asked for is dropped.
+    asked: u64,
+    /// Bumped when the folder changes, so that directory listings that were
+    /// asked of the old one are dropped.
+    generation: u64,
+    tree_scroll: UniformListScrollHandle,
+    preview_scroll: UniformListScrollHandle,
+}
+
+impl FilesView {
+    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            core,
+            catalog,
+            window: window.window_handle(),
+            editor: cx.new(|cx| EditorState::new(window, cx).line_number(true).soft_wrap(false)),
+            root: None,
+            tree: Tree::default(),
+            rows: Vec::new(),
+            selected: None,
+            preview: Preview::Nothing,
+            asked: 0,
+            generation: 0,
+            tree_scroll: UniformListScrollHandle::new(),
+            preview_scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
+        self.catalog = catalog;
+        cx.notify();
+    }
+
+    pub fn root(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    pub fn preview(&self) -> &Preview {
+        &self.preview
+    }
+
+    /// The text of the file that is shown, as shown: the editor's, or the
+    /// plain lines. `None` while there is no text on screen.
+    pub fn shown_text(&self, cx: &App) -> Option<String> {
+        match &self.preview {
+            Preview::Code(_) => Some(self.editor.read(cx).value().to_string()),
+            Preview::Plain(lines) => Some(lines.join("\n")),
+            _ => None,
+        }
+    }
+
+    /// Look at another folder (or none).
+    pub fn set_root(&mut self, root: Option<String>, cx: &mut Context<Self>) {
+        if self.root != root {
+            self.root = root;
+            self.generation += 1;
+            self.tree = Tree::default();
+            self.rows.clear();
+            self.selected = None;
+            self.preview = Preview::Nothing;
+            self.load(String::new(), cx);
+            cx.notify();
+        }
+    }
+
+    /// Read again every directory that is on screen: files an agent made
+    /// appear, files it removed go.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        for dir in self.tree.shown_dirs() {
+            self.load(dir, cx);
+        }
+    }
+
+    fn load(&mut self, dir: String, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let (core, generation) = (self.core.clone(), self.generation);
+        cx.spawn(async move |this, cx| {
+            let listed = core.spawn({
+                let (core, dir) = (core.clone(), dir.clone());
+                async move { core.directory(Path::new(&root).join(&dir).to_string_lossy().into_owned()).await }
+            });
+            let entries = match listed.await {
+                Ok(Ok(entries)) => entries,
+                // A directory that cannot be read is shown empty.
+                _ => Vec::new(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let entries = entries.into_iter().map(|(name, dir)| Entry { name, dir }).collect();
+                this.tree.set_children(&dir, entries);
+                this.tree.prune();
+                this.rows = this.tree.rows();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Put the path of a line on the clipboard: as it is under the folder,
+    /// or from the root of the disk.
+    pub fn copy_path(&self, path: &str, absolute: bool, cx: &mut App) {
+        let text = match (&self.root, absolute) {
+            (Some(root), true) => Path::new(root).join(path).to_string_lossy().into_owned(),
+            _ => path.to_string(),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Click a line: a directory opens or closes, a file is shown.
+    pub fn pick(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter().find(|row| row.path == path).cloned() else { return };
+        if row.dir {
+            if self.tree.toggle(path) && !self.tree.is_loaded(path) {
+                self.load(path.to_string(), cx);
+            }
+            self.rows = self.tree.rows();
+        } else {
+            self.show(path.to_string(), cx);
+        }
+        cx.notify();
+    }
+
+    fn show(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        self.selected = Some(path.clone());
+        self.preview = Preview::Loading;
+        self.asked += 1;
+        let (asked, core, window) = (self.asked, self.core.clone(), self.window);
+        let language = language_of(&path);
+        cx.spawn(async move |this, cx| {
+            let loaded = core.spawn({
+                let core = core.clone();
+                async move {
+                    let full = Path::new(&root).join(&path);
+                    let image = tokio::task::spawn_blocking(move || picture::from_file(&full)).await;
+                    if let Ok(Some(image)) = image {
+                        return Loaded::Image(image);
+                    }
+                    match core.file_text(root, path).await {
+                        Ok(text) if fits_editor(&text) => Loaded::Code(text),
+                        Ok(text) => Loaded::Plain(lines_of(&text)),
+                        Err(error) => Loaded::Failed(error),
+                    }
+                }
+            });
+            let loaded = loaded.await.unwrap_or_else(|error| Loaded::Failed(error.to_string()));
+            // Through the window: the editor takes its text with one.
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.asked != asked {
+                        return;
+                    }
+                    this.preview = match loaded {
+                        Loaded::Code(text) => {
+                            this.editor.update(cx, |editor, cx| {
+                                editor.set_highlighter(language, cx);
+                                editor.set_value(text, window, cx);
+                            });
+                            Preview::Code(language)
+                        }
+                        Loaded::Plain(lines) => {
+                            this.preview_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            Preview::Plain(lines)
+                        }
+                        Loaded::Image(image) => Preview::Image(image),
+                        Loaded::Failed(why) => Preview::Unavailable(why.into()),
+                    };
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn render_rows(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let view = cx.entity().downgrade();
+        let copy = self.catalog.t("Folder.fileTreeTab.copyPath");
+        let labels = [
+            (false, format!("{copy} · {}", self.catalog.t("Folder.fileTreeTab.copyRelativePath"))),
+            (true, format!("{copy} · {}", self.catalog.t("Folder.fileTreeTab.copyAbsolutePath"))),
+        ];
+        range
+            .filter_map(|index| {
+                let row = self.rows.get(index)?;
+                let path = row.path.clone();
+                let (view, labels, menu_path) = (view.clone(), labels.clone(), row.path.clone());
+                let mark = match (row.dir, row.opened) {
+                    (true, true) => "▾",
+                    (true, false) => "▸",
+                    (false, _) => "",
+                };
+                Some(
+                    h_flex()
+                        .id(SharedString::from(format!("file-{}", row.path)))
+                        .test_support()
+                        .h(px(ROW_HEIGHT))
+                        .w_full()
+                        .pl(px(8. + 14. * row.depth as f32))
+                        .pr_3()
+                        .gap_1()
+                        .items_center()
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(self.selected.as_deref() == Some(row.path.as_str()), |line| line.bg(theme.accent))
+                        .hover(|style| style.bg(theme.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick(&path, cx)))
+                        .child(div().flex_none().w_3().text_xs().text_color(theme.muted_foreground).child(mark))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(row.dir, |name| name.font_weight(FontWeight::MEDIUM))
+                                .child(row.name.clone()),
+                        )
+                        .context_menu(move |mut menu, _, _| {
+                            for (absolute, label) in labels.clone() {
+                                let (view, path) = (view.clone(), menu_path.clone());
+                                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |view, cx| view.copy_path(&path, absolute, cx));
+                                }));
+                            }
+                            menu
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    fn render_lines(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let Preview::Plain(lines) = &self.preview else { return Vec::new() };
+        // Wide enough for the last line's number.
+        let digits = lines.len().to_string().len().max(2) as f32;
+        range
+            .filter_map(|index| {
+                let line = lines.get(index)?;
+                Some(
+                    h_flex()
+                        .h(px(LINE_HEIGHT))
+                        .w_full()
+                        .gap_3()
+                        .px_2()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(8. * digits))
+                                .text_color(theme.muted_foreground)
+                                .child((index + 1).to_string()),
+                        )
+                        .child(div().flex_none().child(line.clone()))
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl Render for FilesView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let header = h_flex()
+            .flex_none()
+            .h_9()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(
+                match &self.selected {
+                    Some(path) => SharedString::from(path.clone()),
+                    None => t("Folder.auxPanel.tabs.files"),
+                },
+            ))
+            .child(
+                div().id("files-refresh").test_support().child(
+                    Button::new("files-refresh-button")
+                        .ghost()
+                        .xsmall()
+                        .label(t("Folder.gitChangesTab.actions.refresh"))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                ),
+            );
+        let note = |text: SharedString, cx: &mut Context<Self>| {
+            div().flex_1().p_4().text_sm().text_color(cx.theme().muted_foreground).child(text).into_any_element()
+        };
+        if self.root.is_none() {
+            let nothing = note(t("Folder.terminal.openFolderFirst"), cx);
+            return v_flex().size_full().border_l_1().border_color(cx.theme().border).child(header).child(nothing);
+        }
+        let tree = uniform_list("file-tree", self.rows.len(), cx.processor(Self::render_rows))
+            .track_scroll(&self.tree_scroll)
+            .size_full();
+        let preview = match &self.preview {
+            Preview::Nothing => None,
+            Preview::Loading => Some(note(t("SystemSettings.loading"), cx)),
+            Preview::Unavailable(why) => Some(note(why.clone(), cx)),
+            Preview::Image(image) => Some(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .overflow_hidden()
+                    .child(img(image.clone()).max_w_full().max_h_full())
+                    .into_any_element(),
+            ),
+            Preview::Code(_) => Some(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Editor::new(&self.editor).readonly(true).appearance(false).bordered(false).h_full())
+                    .into_any_element(),
+            ),
+            Preview::Plain(lines) => Some(
+                uniform_list("file-lines", lines.len(), cx.processor(Self::render_lines))
+                    .track_scroll(&self.preview_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .into_any_element(),
+            ),
+        };
+        // With a file picked the tree is above it, the line between them
+        // movable; without one the tree has the panel.
+        let body = match preview {
+            Some(preview) => v_resizable("files-split")
+                .child(resizable_panel().size(px(220.)).size_range(px(ROW_HEIGHT * 3.)..px(4000.)).child(tree))
+                .child(resizable_panel().child(v_flex().size_full().overflow_hidden().child(preview)))
+                .into_any_element(),
+            None => tree.into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(header)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fits_editor, language_of, lines_of, Entry, Tree, EDITOR_BYTES, EDITOR_LINES, LINE_CHARS};
+
+    fn entry(name: &str, dir: bool) -> Entry {
+        Entry { name: name.into(), dir }
+    }
+
+    fn shown(tree: &Tree) -> Vec<String> {
+        tree.rows().iter().map(|row| format!("{}{}{}", "  ".repeat(row.depth), row.name, if row.dir { "/" } else { "" })).collect()
+    }
+
+    #[test]
+    fn directories_come_first_and_open_one_at_a_time() {
+        let mut tree = Tree::default();
+        tree.set_children("", vec![entry("b.rs", false), entry("src", true), entry("A.md", false), entry("docs", true)]);
+        assert_eq!(shown(&tree), ["docs/", "src/", "A.md", "b.rs"]);
+
+        // Opened before its content is known: nothing under it yet.
+        assert!(tree.toggle("src"));
+        assert!(!tree.is_loaded("src"));
+        assert_eq!(shown(&tree), ["docs/", "src/", "A.md", "b.rs"]);
+        tree.set_children("src", vec![entry("main.rs", false), entry("内部", true)]);
+        tree.toggle("src/内部");
+        tree.set_children("src/内部", vec![entry("笔记.txt", false)]);
+        assert_eq!(shown(&tree), ["docs/", "src/", "  内部/", "    笔记.txt", "  main.rs", "A.md", "b.rs"]);
+        assert_eq!(tree.rows()[3].path, "src/内部/笔记.txt");
+        // What a refresh reads again: the root and what is open under it.
+        assert_eq!(tree.shown_dirs(), ["", "src", "src/内部"]);
+
+        // Closing hides what is under it, and keeps it for next time.
+        assert!(!tree.toggle("src"));
+        assert_eq!(shown(&tree), ["docs/", "src/", "A.md", "b.rs"]);
+        assert_eq!(tree.shown_dirs(), [""]);
+        assert!(tree.toggle("src"));
+        assert_eq!(shown(&tree).len(), 7);
+    }
+
+    #[test]
+    fn a_line_too_long_to_lay_out_is_cut() {
+        let long = "汉".repeat(LINE_CHARS + 5);
+        let lines = lines_of(&format!("short\n\n{long}\nlast"));
+        assert_eq!(lines.len(), 4);
+        assert_eq!((lines[0].as_ref(), lines[1].as_ref(), lines[3].as_ref()), ("short", "", "last"));
+        assert_eq!(lines[2].chars().count(), LINE_CHARS + 1);
+        assert!(lines[2].ends_with('…'));
+        // Exactly at the limit: whole.
+        assert_eq!(lines_of(&"a".repeat(LINE_CHARS))[0].len(), LINE_CHARS);
+    }
+
+    #[test]
+    fn a_file_is_coloured_by_the_end_of_its_name() {
+        assert_eq!(language_of("src/main.rs"), "rust");
+        assert_eq!(language_of("docs/说明.MD"), "markdown");
+        assert_eq!(language_of("a.b/c.test.tsx"), "tsx");
+        assert_eq!(language_of("pnpm-lock.yaml"), "yaml");
+        // No ending, an ending not known, and a directory with a dot in it.
+        assert_eq!(language_of("Makefile"), "text");
+        assert_eq!(language_of("photo.xcf"), "text");
+        assert_eq!(language_of("v1.rs/notes"), "text");
+    }
+
+    #[test]
+    fn the_editor_is_not_given_what_is_too_much_for_it() {
+        assert!(fits_editor(""));
+        assert!(fits_editor("fn main() {}\n"));
+        assert!(fits_editor(&"汉".repeat(LINE_CHARS)));
+        assert!(!fits_editor(&"汉".repeat(LINE_CHARS + 1)), "a line too long");
+        assert!(fits_editor(&"x\n".repeat(EDITOR_LINES)));
+        assert!(!fits_editor(&"x\n".repeat(EDITOR_LINES + 1)), "too many lines");
+        let line = format!("{}\n", "a".repeat(999));
+        assert!(!fits_editor(&line.repeat(EDITOR_BYTES / 1000 + 1)), "too many bytes");
+    }
+
+    #[test]
+    fn a_directory_that_is_gone_takes_what_was_under_it() {
+        let mut tree = Tree::default();
+        tree.set_children("", vec![entry("src", true)]);
+        tree.toggle("src");
+        tree.set_children("src", vec![entry("old", true)]);
+        tree.toggle("src/old");
+        tree.set_children("src/old", vec![entry("a.txt", false)]);
+        assert_eq!(shown(&tree).len(), 3);
+
+        // Read again: `old` was deleted, `new` appeared.
+        tree.set_children("src", vec![entry("new", true)]);
+        tree.prune();
+        assert_eq!(shown(&tree), ["src/", "  new/"]);
+        assert!(!tree.is_loaded("src/old"));
+        assert_eq!(tree.shown_dirs(), ["", "src"]);
+    }
+}

@@ -26,6 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::changes::ChangesView;
+use crate::files::FilesView;
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
 use crate::tabs::{TabSet, TabSpec};
 use crate::terminal::{Exited, TerminalView};
@@ -73,6 +74,13 @@ enum Page {
     Settings,
 }
 
+/// What stands beside the conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Changes,
+    Files,
+}
+
 /// One line of the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
@@ -118,10 +126,12 @@ pub struct Shell {
     renaming_since: Instant,
     /// The conversation whose row asks whether it is really to be deleted.
     deleting: Option<i32>,
-    /// The panel beside the conversation that shows what changed in its
-    /// folder, and whether it is shown.
+    /// The panels that can stand beside the conversation, made when first
+    /// asked for, and which of them is shown: what changed in its folder,
+    /// or the files of its folder.
     changes: Option<Entity<ChangesView>>,
-    changes_shown: bool,
+    files: Option<Entity<FilesView>>,
+    side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
     terminals: Vec<Entity<TerminalView>>,
@@ -216,7 +226,8 @@ impl Shell {
             renaming_since: Instant::now(),
             deleting: None,
             changes: None,
-            changes_shown: false,
+            files: None,
+            side: None,
             terminals: Vec::new(),
             front_terminal: 0,
             terminal_shown: false,
@@ -431,7 +442,7 @@ impl Shell {
         self.closing = None;
         self.fill_front_tab_soon(cx);
         self.save_tabs(cx);
-        self.sync_changes(false, cx);
+        self.sync_side(false, cx);
         cx.notify();
     }
 
@@ -726,7 +737,7 @@ impl Shell {
         .detach();
     }
 
-    // ---- changes -----------------------------------------------------------
+    // ---- the panel beside the conversation ---------------------------------
 
     /// The directory the conversation in front works in.
     fn front_directory(&self) -> Option<String> {
@@ -736,8 +747,8 @@ impl Shell {
 
     /// Show or hide the panel of what changed in the front conversation's folder.
     pub fn toggle_changes(&mut self, cx: &mut Context<Self>) {
-        self.changes_shown = !self.changes_shown;
-        if self.changes_shown && self.changes.is_none() {
+        self.side = (self.side != Some(Side::Changes)).then_some(Side::Changes);
+        if self.side.is_some() && self.changes.is_none() {
             // Making the panel takes the window (it has a box to type in).
             let (window, core, catalog) = (self.window, self.core.clone(), self.catalog.clone());
             cx.spawn(async move |this, cx| {
@@ -746,31 +757,76 @@ impl Shell {
                     let panel = cx.new(|cx| ChangesView::new(core, catalog, window, cx));
                     let _ = this.update(cx, |this, cx| {
                         this.changes = Some(panel);
-                        this.sync_changes(true, cx);
+                        this.sync_side(true, cx);
                         cx.notify();
                     });
                 });
             })
             .detach();
         } else {
-            self.sync_changes(true, cx);
+            self.sync_side(true, cx);
         }
         cx.notify();
     }
 
-    /// Point the panel at the folder in front, and have it ask git again
-    /// when `refresh` says something may have changed there.
-    fn sync_changes(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        let Some(panel) = self.changes.clone().filter(|_| self.changes_shown) else { return };
+    /// Show or hide the panel of the files in the front conversation's
+    /// folder. It takes the place of the changes panel, and gives it back.
+    pub fn toggle_files(&mut self, cx: &mut Context<Self>) {
+        self.side = (self.side != Some(Side::Files)).then_some(Side::Files);
+        if self.side.is_some() && self.files.is_none() {
+            // Making the panel takes the window (it has an editor in it).
+            let (window, core, catalog) = (self.window, self.core.clone(), self.catalog.clone());
+            cx.spawn(async move |this, cx| {
+                let Some(core) = core else { return };
+                let _ = window.update(cx, |_, window, cx| {
+                    let panel = cx.new(|cx| FilesView::new(core, catalog, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.files = Some(panel);
+                        this.sync_side(true, cx);
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        } else {
+            self.sync_side(true, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn files_panel(&self) -> Option<Entity<FilesView>> {
+        self.files.clone().filter(|_| self.side == Some(Side::Files))
+    }
+
+    /// Point the panel that is shown at the folder in front, and have it
+    /// look again when `refresh` says something may have changed there. The
+    /// one that is not shown is left as it is until it is shown.
+    fn sync_side(&mut self, refresh: bool, cx: &mut Context<Self>) {
         let directory = self.front_directory();
-        let folder = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
-        panel.update(cx, |panel, cx| {
-            let same = panel.root() == directory.as_deref();
-            panel.set_root(directory, folder, cx);
-            if same && refresh {
-                panel.refresh(cx);
+        match self.side {
+            Some(Side::Changes) => {
+                let Some(panel) = self.changes.clone() else { return };
+                let folder = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
+                panel.update(cx, |panel, cx| {
+                    let same = panel.root() == directory.as_deref();
+                    panel.set_root(directory, folder, cx);
+                    if same && refresh {
+                        panel.refresh(cx);
+                    }
+                });
             }
-        });
+            Some(Side::Files) => {
+                let Some(panel) = self.files.clone() else { return };
+                panel.update(cx, |panel, cx| {
+                    let same = panel.root() == directory.as_deref();
+                    panel.set_root(directory, cx);
+                    if same && refresh {
+                        panel.refresh(cx);
+                    }
+                });
+            }
+            None => {}
+        }
     }
 
     // ---- terminals ---------------------------------------------------------
@@ -973,7 +1029,7 @@ impl Shell {
                 }
             }
             // A turn is over: the agent may have changed files.
-            ConversationEvent::Settled => self.sync_changes(true, cx),
+            ConversationEvent::Settled => self.sync_side(true, cx),
             ConversationEvent::Changed => {}
         }
         // The tab shows whether its conversation is working or waiting.
@@ -1001,6 +1057,8 @@ impl Shell {
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
             DevCommand::Changes => "changes",
+            DevCommand::Files => "files",
+            DevCommand::File(_) => "file",
             DevCommand::OpenFolder(_) => "open-folder",
             DevCommand::Terminal(_) => "terminal",
             DevCommand::CloseTerminal(_) => "close-terminal",
@@ -1044,6 +1102,12 @@ impl Shell {
                 cx.notify();
             }
             DevCommand::Changes => self.toggle_changes(cx),
+            DevCommand::Files => self.toggle_files(cx),
+            DevCommand::File(path) => {
+                if let Some(panel) = self.files_panel() {
+                    panel.update(cx, |panel, cx| panel.pick(&path, cx));
+                }
+            }
             DevCommand::OpenFolder(path) => self.open_folder(path, cx),
             DevCommand::Terminal(None) => self.toggle_terminal(cx),
             DevCommand::Terminal(shell) => self.new_terminal(shell, cx),
@@ -1174,6 +1238,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, window, cx));
             }
             if let Some(panel) = &self.changes {
+                let catalog = self.catalog.clone();
+                panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
+            }
+            if let Some(panel) = &self.files {
                 let catalog = self.catalog.clone();
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
             }
@@ -1653,17 +1721,27 @@ impl Shell {
             .child(div().flex_1())
             .child(
                 div().id("changes-toggle").test_support().child(
-                    Button::new("changes-toggle")
+                    Button::new("changes-toggle-button")
                         .ghost()
                         .xsmall()
-                        .selected(self.changes_shown)
+                        .selected(self.side == Some(Side::Changes))
                         .label(self.t("Folder.auxPanel.tabs.changes"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
                 ),
             )
             .child(
+                div().id("files-toggle").test_support().child(
+                    Button::new("files-toggle-button")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.side == Some(Side::Files))
+                        .label(self.t("Folder.auxPanel.tabs.files"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
+                ),
+            )
+            .child(
                 div().id("terminal-toggle").test_support().child(
-                    Button::new("terminal-toggle")
+                    Button::new("terminal-toggle-button")
                         .ghost()
                         .xsmall()
                         .selected(self.terminal_shown)
@@ -1682,8 +1760,14 @@ impl Render for Shell {
             Page::Conversations => self.render_conversation(cx),
             Page::Settings => self.render_settings(cx),
         };
-        // The conversation with what changed in its folder beside it.
-        let page = match self.changes.clone().filter(|_| self.changes_shown && self.page == Page::Conversations) {
+        // The conversation with what changed in its folder, or the files
+        // of its folder, beside it.
+        let side: Option<AnyView> = match self.side.filter(|_| self.page == Page::Conversations) {
+            Some(Side::Changes) => self.changes.clone().map(Into::into),
+            Some(Side::Files) => self.files.clone().map(Into::into),
+            None => None,
+        };
+        let page = match side {
             Some(panel) => h_resizable("page-and-changes")
                 .child(resizable_panel().child(div().size_full().overflow_hidden().child(page)))
                 .child(resizable_panel().size(px(420.)).size_range(px(260.)..px(900.)).child(panel))
@@ -2267,6 +2351,149 @@ mod tests {
         shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
         settle(cx, "the repository again", &|panel| panel.root() == repo.to_str() && panel.changes().len() == 1);
         assert!(panel.update(cx, |panel, _| panel.is_repository()));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// The files panel against a real directory: one directory opened at a
+    /// time, a text file and a picture shown, what is not text refused,
+    /// what changed on disk picked up, and the panel following the
+    /// conversation in front.
+    #[gpui_kit::test]
+    fn the_files_panel_shows_the_front_folder_and_what_is_in_a_file(cx: &mut TestAppContext) {
+        use crate::files::{FilesView, Preview};
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+
+        let (project, other) = (dir.path().join("项目"), dir.path().join("other"));
+        std::fs::create_dir_all(project.join("src/内部")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(project.join("README.md"), "# 说明\n\n第三行\n").unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(project.join("src/内部/笔记.txt"), "一\n二\n").unwrap();
+        std::fs::write(project.join("blob.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
+        std::fs::write(project.join("min.js"), format!("{}\n// end\n", "var a=1;".repeat(1000))).unwrap();
+        let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        std::fs::write(project.join("图.png"), base64::engine::general_purpose::STANDARD.decode(pixel).unwrap()).unwrap();
+        std::fs::write(other.join("only.txt"), "别处\n").unwrap();
+
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let mut ids = Vec::new();
+            for (path, title) in [(&project, "项目里"), (&other, "别处")] {
+                let folder = folder_service::add_folder(conn, path.to_str().unwrap()).await.unwrap().id;
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 2);
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files-toggle", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the panel", |shell| shell.files.is_some());
+        let panel = shell.update(cx, |shell, _| shell.files_panel()).expect("the panel");
+        let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&FilesView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !panel.update(cx, |panel, _| done(panel)) {
+                let seen = panel.update(cx, |panel, _| panel.rows().iter().map(|row| row.path.clone()).collect::<Vec<_>>());
+                assert!(Instant::now() < deadline, "waiting for {what}; the panel lists {seen:?}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let paths = |cx: &mut TestAppContext| panel.update(cx, |panel, _| panel.rows().iter().map(|row| row.path.clone()).collect::<Vec<_>>());
+        let click = |cx: &mut TestAppContext, path: &str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(gpui_kit::SharedString::from(format!("file-{path}")), cx);
+            })
+            .unwrap();
+        };
+
+        // The folder itself: its directory first, no `.git`, nothing of what is under `src` yet.
+        settle(cx, "the folder", &|panel| !panel.rows().is_empty());
+        assert_eq!(panel.update(cx, |panel, _| panel.root().map(str::to_string)), project.to_str().map(str::to_string));
+        assert_eq!(paths(cx), ["src", "blob.bin", "min.js", "README.md", "图.png"]);
+
+        // Opened by clicking, one level at a time.
+        click(cx, "src");
+        settle(cx, "what is in src", &|panel| panel.rows().len() == 7);
+        assert_eq!(paths(cx), ["src", "src/内部", "src/main.rs", "blob.bin", "min.js", "README.md", "图.png"]);
+        click(cx, "src/内部");
+        settle(cx, "what is under it", &|panel| panel.rows().len() == 8);
+        assert_eq!(paths(cx)[2], "src/内部/笔记.txt");
+        assert_eq!(panel.update(cx, |panel, _| panel.rows()[2].depth), 2);
+
+        // A text file in the editor, as its language; then another; a
+        // file with a line too long for the editor as plain lines; a
+        // picture; and what is none of these.
+        let shown = |cx: &mut TestAppContext| panel.update(cx, |panel, cx| panel.shown_text(cx));
+        click(cx, "README.md");
+        settle(cx, "the text", &|panel| matches!(panel.preview(), Preview::Code("markdown")));
+        assert_eq!(shown(cx).as_deref(), Some("# 说明\n\n第三行\n"));
+        assert_eq!(panel.update(cx, |panel, _| panel.selected().map(str::to_string)).as_deref(), Some("README.md"));
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        click(cx, "src/内部/笔记.txt");
+        settle(cx, "the nested file", &|panel| panel.selected() == Some("src/内部/笔记.txt") && matches!(panel.preview(), Preview::Code("text")));
+        assert_eq!(shown(cx).as_deref(), Some("一\n二\n"));
+        click(cx, "min.js");
+        settle(cx, "the long line", &|panel| matches!(panel.preview(), Preview::Plain(_)));
+        let plain = shown(cx).unwrap();
+        assert!(plain.starts_with("var a=1;") && plain.ends_with("…\n// end"), "cut at the limit, the next line whole");
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        click(cx, "图.png");
+        settle(cx, "the picture", &|panel| matches!(panel.preview(), Preview::Image(_)));
+        click(cx, "blob.bin");
+        settle(cx, "the refusal", &|panel| matches!(panel.preview(), Preview::Unavailable(_)));
+        // Drawn with each of them on screen.
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+
+        // The path of a line, for pasting to an agent: under the folder, or whole.
+        let clipboard = |cx: &mut TestAppContext| cx.read_from_clipboard().and_then(|item| item.text());
+        panel.update(cx, |panel, cx| panel.copy_path("src/main.rs", false, cx));
+        assert_eq!(clipboard(cx).as_deref(), Some("src/main.rs"));
+        panel.update(cx, |panel, cx| panel.copy_path("src/内部/笔记.txt", true, cx));
+        assert_eq!(clipboard(cx), project.join("src/内部/笔记.txt").to_str().map(str::to_string));
+
+        // A file was written and a directory removed: looking again shows the disk as it is now.
+        std::fs::write(project.join("src/new.rs"), "// 新的\n").unwrap();
+        std::fs::remove_dir_all(project.join("src/内部")).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files-refresh", cx);
+        })
+        .unwrap();
+        settle(cx, "the disk as it is now", &|panel| panel.rows().iter().any(|row| row.path == "src/new.rs"));
+        settle(cx, "the directory to go", &|panel| panel.rows().iter().all(|row| !row.path.starts_with("src/内部")));
+        assert_eq!(paths(cx), ["src", "src/main.rs", "src/new.rs", "blob.bin", "min.js", "README.md", "图.png"]);
+
+        // The changes panel takes its place and gives it back as it was.
+        shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        assert!(shell.update(cx, |shell, _| shell.files_panel()).is_none());
+        shell.update(cx, |shell, cx| shell.toggle_files(cx));
+        assert!(shell.update(cx, |shell, _| shell.files_panel()).is_some());
+        settle(cx, "the same tree", &|panel| panel.rows().len() == 7);
+        assert_eq!(panel.update(cx, |panel, _| panel.selected().map(str::to_string)).as_deref(), Some("blob.bin"));
+
+        // The other conversation works elsewhere: the panel follows, with nothing picked.
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        settle(cx, "the other folder", &|panel| panel.root() == other.to_str() && panel.rows().len() == 1);
+        assert_eq!(paths(cx), ["only.txt"]);
+        assert!(panel.update(cx, |panel, _| panel.selected().is_none() && matches!(panel.preview(), Preview::Nothing)));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

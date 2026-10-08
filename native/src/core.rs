@@ -660,6 +660,35 @@ impl Core {
         codeg_lib::commands::folders::git_rollback_file(root, file).await.map_err(|error| error.to_string())
     }
 
+    /// What is directly in the directory at `dir`, as `(name, is a
+    /// directory)`, in the core's order and without what the core leaves
+    /// out of its file tree (`.git` and the like). A link to a directory
+    /// counts as a directory.
+    pub async fn directory(&self, dir: String) -> Result<Vec<(String, bool)>, String> {
+        use codeg_lib::commands::folders::FileTreeNode;
+        codeg_lib::commands::folders::get_file_tree(dir, Some(1))
+            .await
+            .map(|nodes| {
+                nodes
+                    .into_iter()
+                    .map(|node| match node {
+                        FileTreeNode::File { name, .. } => (name, false),
+                        FileTreeNode::Dir { name, .. } => (name, true),
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// The text of the file at `path` under `root`. The core refuses what
+    /// is not text and what leaves the folder.
+    pub async fn file_text(&self, root: String, path: String) -> Result<String, String> {
+        codeg_lib::commands::folders::read_file_preview(root, path)
+            .await
+            .map(|preview| preview.content)
+            .map_err(|error| error.to_string())
+    }
+
     /// Add the directory at `path` to the folders conversations are started
     /// in, or bring it back if it was there. Returns the folder's id.
     pub async fn open_folder(&self, path: String) -> Result<i32, String> {

@@ -527,7 +527,7 @@ impl Render for ChangesView {
             )))
             .child(
                 div().id("changes-refresh").test_support().child(
-                    Button::new("changes-refresh")
+                    Button::new("changes-refresh-button")
                         .ghost()
                         .xsmall()
                         .label(t("Folder.gitChangesTab.actions.refresh"))

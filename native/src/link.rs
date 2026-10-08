@@ -61,6 +61,11 @@ pub enum DevCommand {
     Search(String),
     /// Show or hide the panel of what changed in the front conversation's folder.
     Changes,
+    /// Show or hide the panel of the files in the front conversation's folder.
+    Files,
+    /// Click the line of this path in the files panel: a directory opens
+    /// or closes, a file is shown.
+    File(String),
     /// Add the directory at this path to the folders.
     OpenFolder(std::path::PathBuf),
     /// Show the terminal panel (starting a shell if there is none), or hide
@@ -101,6 +106,8 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
         "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
         "changes" => Some(DevCommand::Changes),
+        "files" => Some(DevCommand::Files),
+        "file" => value("path").map(DevCommand::File),
         "open-folder" => value("path").map(|path| DevCommand::OpenFolder(path.into())),
         "terminal" => Some(DevCommand::Terminal(value("shell"))),
         "close-terminal" => value("index")?.parse().ok().map(DevCommand::CloseTerminal),
@@ -176,6 +183,10 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/pin?id=3&on=0"), Some(DevCommand::Pin { id: 3, on: false }));
         assert_eq!(dev_command("codeg://dev/delete?id=3"), Some(DevCommand::Delete(3)));
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
+        assert_eq!(dev_command("codeg://dev/changes"), Some(DevCommand::Changes));
+        assert_eq!(dev_command("codeg://dev/files"), Some(DevCommand::Files));
+        assert_eq!(dev_command("codeg://dev/file?path=src%2F%E5%86%85%E9%83%A8"), Some(DevCommand::File("src/内部".into())));
+        assert_eq!(dev_command("codeg://dev/file"), None);
         assert_eq!(dev_command("codeg://dev/terminal"), Some(DevCommand::Terminal(None)));
         assert_eq!(dev_command("codeg://dev/terminal?shell=%2Fbin%2Fsh"), Some(DevCommand::Terminal(Some("/bin/sh".into()))));
         // A carriage return is how Enter is typed.
