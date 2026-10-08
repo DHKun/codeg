@@ -20,13 +20,14 @@ use codeg_lib::web::event_bridge::WebEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
 use crate::tabs::{TabSet, TabSpec};
+use crate::terminal::{Exited, TerminalView};
 use crate::core::{Appearance, Core, ImportSummary, Sidebar};
 use crate::i18n::{Catalog, Locale};
 use crate::link::DevCommand;
@@ -116,6 +117,11 @@ pub struct Shell {
     renaming_since: Instant,
     /// The conversation whose row asks whether it is really to be deleted.
     deleting: Option<i32>,
+    /// The terminals of the panel under the conversation, the one in
+    /// front, and whether the panel is shown.
+    terminals: Vec<Entity<TerminalView>>,
+    front_terminal: usize,
+    terminal_shown: bool,
     /// One save of the tab set at a time, so that an older set can never be
     /// stored after a newer one; a change made meanwhile is saved next.
     saving_tabs: bool,
@@ -202,6 +208,9 @@ impl Shell {
             renaming: None,
             renaming_since: Instant::now(),
             deleting: None,
+            terminals: Vec::new(),
+            front_terminal: 0,
+            terminal_shown: false,
             saving_tabs: false,
             save_tabs_again: false,
             window: window.window_handle(),
@@ -647,6 +656,161 @@ impl Shell {
         .detach();
     }
 
+    // ---- terminals ---------------------------------------------------------
+
+    /// Show the terminal panel, starting a shell if none is running; or hide it.
+    pub fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_shown {
+            self.terminal_shown = false;
+        } else if self.terminals.is_empty() {
+            self.new_terminal(None, cx);
+        } else {
+            self.terminal_shown = true;
+            self.focus_terminal_soon(cx);
+        }
+        cx.notify();
+    }
+
+    /// Start a shell where the conversation in front works (failing that,
+    /// in the first folder, then in the home directory). `shell` overrides
+    /// the one the core would choose.
+    pub fn new_terminal(&mut self, shell: Option<String>, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        let folder = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
+        let working_dir = self
+            .sidebar
+            .folders
+            .iter()
+            .find(|detail| Some(detail.id) == folder)
+            .or(self.sidebar.folders.first())
+            .map(|detail| detail.path.clone())
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_else(|| "/".to_string());
+        let mut failure = None;
+        let view = cx.new(|cx| match TerminalView::open(core.clone(), working_dir.clone(), shell.clone(), cx) {
+            Ok(view) => view,
+            Err(error) => {
+                failure = Some(error.clone());
+                TerminalView::failed(core.clone(), error, cx)
+            }
+        });
+        if let Some(error) = failure {
+            tracing::warn!("[native] no terminal: {error}");
+            self.notice = Some(error.into());
+            cx.notify();
+            return;
+        }
+        // A shell that ends takes its tab with it.
+        cx.subscribe(&view, |this, view, _: &Exited, cx| this.close_terminal_view(&view, cx)).detach();
+        self.terminals.push(view);
+        self.front_terminal = self.terminals.len() - 1;
+        self.terminal_shown = true;
+        self.focus_terminal_soon(cx);
+        cx.notify();
+    }
+
+    pub fn close_terminal(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.terminals.len() {
+            return;
+        }
+        let closed = self.terminals.remove(index);
+        closed.update(cx, |terminal, _| terminal.end());
+        self.front_terminal = self.front_terminal.min(self.terminals.len().saturating_sub(1));
+        if self.terminals.is_empty() {
+            self.terminal_shown = false;
+        }
+        cx.notify();
+    }
+
+    fn close_terminal_view(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        if let Some(index) = self.terminals.iter().position(|terminal| terminal == view) {
+            self.close_terminal(index, cx);
+        }
+    }
+
+    /// Give the terminal in front the keyboard, once this update is over.
+    fn focus_terminal_soon(&mut self, cx: &mut Context<Self>) {
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let front = this.read_with(cx, |this, _| this.terminals.get(this.front_terminal).cloned()).ok().flatten();
+                if let Some(terminal) = front {
+                    let focus = terminal.read(cx).focus_handle();
+                    window.focus(&focus, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = self.terminals.iter().enumerate().map(|(index, terminal)| {
+            let is_front = index == self.front_terminal;
+            h_flex()
+                .flex_none()
+                .h_full()
+                .pl_3()
+                .pr_1()
+                .gap_1()
+                .items_center()
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .when(!is_front, |tab| tab.text_color(cx.theme().muted_foreground))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("terminal-tab-{index}")))
+                        .test_support()
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.front_terminal = index;
+                            this.focus_terminal_soon(cx);
+                            cx.notify();
+                        }))
+                        .child(terminal.read(cx).title()),
+                )
+                .child(
+                    div().id(SharedString::from(format!("terminal-close-{index}"))).test_support().child(
+                        Button::new(("terminal-close", index))
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(move |this, _, _, cx| this.close_terminal(index, cx))),
+                    ),
+                )
+        });
+        let header = h_flex()
+            .flex_none()
+            .h_8()
+            .w_full()
+            .items_center()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children(tabs)
+            .child(
+                div().id("terminal-new").test_support().px_1().child(
+                    Button::new("terminal-new").ghost().xsmall().label("+").on_click(cx.listener(|this, _, _, cx| this.new_terminal(None, cx))),
+                ),
+            )
+            .child(div().flex_1())
+            .child(
+                div().px_1().child(
+                    Button::new("terminal-hide")
+                        .ghost()
+                        .xsmall()
+                        .label("▾")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
+                ),
+            );
+        v_flex()
+            .size_full()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(header)
+            .child(div().flex_1().min_h_0().children(self.terminals.get(self.front_terminal).cloned()))
+    }
+
     /// The conversation in front, if it has a row yet.
     fn selected(&self) -> Option<i32> {
         self.tabs.active_tab()?.spec.conversation_id
@@ -691,6 +855,9 @@ impl Shell {
             DevCommand::Pin { .. } => "pin",
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
+            DevCommand::Terminal(_) => "terminal",
+            DevCommand::CloseTerminal(_) => "close-terminal",
+            DevCommand::Type(_) => "type",
             DevCommand::Tab(_) => "tab",
             DevCommand::CloseTab(_) => "close-tab",
         });
@@ -728,6 +895,14 @@ impl Shell {
                 })
                 .detach();
                 cx.notify();
+            }
+            DevCommand::Terminal(None) => self.toggle_terminal(cx),
+            DevCommand::Terminal(shell) => self.new_terminal(shell, cx),
+            DevCommand::CloseTerminal(index) => self.close_terminal(index, cx),
+            DevCommand::Type(text) => {
+                if let Some(terminal) = self.terminals.get(self.front_terminal) {
+                    terminal.update(cx, |terminal, _| terminal.type_text(&text));
+                }
             }
             DevCommand::Tab(index) => self.activate_tab(index, cx),
             DevCommand::CloseTab(index) => self.close_tab(index, cx),
@@ -1314,6 +1489,16 @@ impl Shell {
             .child(state)
             .children(self.notice.clone())
             .child(div().flex_1())
+            .child(
+                div().id("terminal-toggle").test_support().child(
+                    Button::new("terminal-toggle")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.terminal_shown)
+                        .label(self.t("Folder.chat.terminal.title"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
+                ),
+            )
             .child(self.t(self.catalog.locale().name_key()))
     }
 }
@@ -1338,7 +1523,20 @@ impl Render for Shell {
                                 .size_range(px(200.)..px(520.))
                                 .child(self.render_sidebar(cx)),
                         )
-                        .child(div().size_full().overflow_hidden().child(page).into_any_element()),
+                        .child(if self.terminal_shown && !self.terminals.is_empty() {
+                            // The page above, the terminals under it, the line between them movable.
+                            v_resizable("main-vertical")
+                                .child(resizable_panel().child(div().size_full().overflow_hidden().child(page)))
+                                .child(
+                                    resizable_panel()
+                                        .size(px(280.))
+                                        .size_range(px(120.)..px(900.))
+                                        .child(self.render_terminal_panel(cx)),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().size_full().overflow_hidden().child(page).into_any_element()
+                        }),
                 ),
             )
             .child(self.render_status_bar(cx))
@@ -1644,6 +1842,95 @@ mod tests {
         // Only the tab in front has been given its view.
         until(cx, &shell, "the front tab's view", |shell| shell.tabs.tabs()[0].content.is_some());
         assert!(shell.update(cx, |shell, _| shell.tabs.tabs()[1].content.is_none()));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// A terminal through the window: a real shell started by the core,
+    /// typed into through the input path a keyboard and an input method
+    /// use, its output read off the screen, and its tab gone when it exits.
+    #[gpui_kit::test]
+    fn a_terminal_runs_a_shell_takes_typing_and_closes_when_the_shell_exits(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        runtime.block_on(folder_service::add_folder(&core.state.db.conn, work.to_str().unwrap())).unwrap();
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the folder", |shell| shell.sidebar.folders.len() == 1);
+
+        // A plain shell, whatever the developer's own is set up to do.
+        shell.update(cx, |shell, cx| shell.new_terminal(Some("/bin/sh".into()), cx));
+        let terminal = shell.update(cx, |shell, _| shell.terminals[0].clone());
+        assert!(shell.update(cx, |shell, _| shell.terminal_shown));
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.title()).as_ref(), "work");
+        let screen = |cx: &mut TestAppContext| {
+            let snapshot = terminal.update(cx, |terminal, _| terminal.snapshot());
+            (0..snapshot.rows).map(|row| snapshot.row_text(row)).collect::<Vec<_>>().join("\n")
+        };
+        let wait_for = |cx: &mut TestAppContext, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !screen(cx).contains(what) {
+                assert!(Instant::now() < deadline, "the terminal never showed {what:?}; it shows:\n{}", screen(cx));
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(cx, "$");
+
+        // Typed with the keyboard: text through the input handler, Enter as a key.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let focus = terminal.read(cx).focus_handle();
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.input("echo 你好-$((1+2)) in $(basename $PWD)", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        // The shell worked it out, in the folder's directory.
+        wait_for(cx, "你好-3 in work");
+
+        // The shell is told to go: its tab goes with it, and the panel.
+        terminal.update(cx, |terminal, _| terminal.type_text("exit\r"));
+        until(cx, &shell, "the terminal to close", |shell| shell.terminals.is_empty());
+        assert!(!shell.update(cx, |shell, _| shell.terminal_shown));
+        drop(terminal);
+
+        // A second one, closed by its button while its shell still runs:
+        // the shell is ended, not left behind.
+        // A length of sleep that is this test run's own, to find it by.
+        let program = format!("sleep 300.{:07}", std::process::id());
+        let children = || {
+            let listed = std::process::Command::new("pgrep").args(["-f", &format!("^{program}$")]).output();
+            listed.map(|output| String::from_utf8_lossy(&output.stdout).split_whitespace().count()).unwrap_or(0)
+        };
+        shell.update(cx, |shell, cx| shell.new_terminal(Some("/bin/sh".into()), cx));
+        let terminal = shell.update(cx, |shell, _| shell.terminals[0].clone());
+        // A program running in it, as a dev server would be.
+        terminal.update(cx, |terminal, _| terminal.type_text(&format!("{program}\r")));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while children() == 0 {
+            assert!(Instant::now() < deadline, "the terminal's program never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("terminal-close-0", cx);
+        })
+        .unwrap();
+        assert!(shell.update(cx, |shell, _| shell.terminals.is_empty()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while children() > 0 {
+            assert!(Instant::now() < deadline, "the terminal's program outlived its tab");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(terminal);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

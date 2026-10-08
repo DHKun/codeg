@@ -8,7 +8,8 @@ machine, run against a scratch data directory.
 Checks:
   guard     a launch carrying the probe marker exits at once; a launch with
             the AppImage variables set runs as one process and keeps none of
-            them (the recursion the Tauri build fell into); what one launch
+            them (the recursion the Tauri build fell into); run as git's
+            credential helper it answers and exits without a window; what one launch
             was given (a data directory, a debug switch) does not reach the
             next launch through the cached shell environment
   instance  a second launch hands over to the first and exits
@@ -26,6 +27,8 @@ importing the agents' local sessions (read-only on their side). Screenshots
 show real conversation titles, so they stay in .native-work/raw/native/ and
 are never committed. Needs kdotool and spectacle.
 
+  terminal  a plain shell in the terminal panel: colours, wide characters,
+            a full-screen program, idle cost, and the process gone on exit
   long      a made-up conversation of 5000 items scrolled for six seconds,
             windowed and maximised: frames per second and how long the slow
             frames take, against the display's refresh rate
@@ -218,6 +221,15 @@ def check_guard() -> dict:
     probe_exit = {"code": result.returncode, "seconds": round(time.monotonic() - started, 3),
                   "printed": len(result.stdout) + len(result.stderr)}
 
+    # Run by git as a credential helper: an answer on stdout (none here,
+    # no account is stored for the host), no window, no hand-over to an
+    # instance that is running.
+    started = time.monotonic()
+    helper = subprocess.run([str(BINARY), "--credential-helper", "--data-dir", str(DATA)],
+                            input=b"protocol=https\nhost=example.invalid\n\n", capture_output=True, timeout=20)
+    credential_helper = {"code": helper.returncode, "seconds": round(time.monotonic() - started, 3),
+                         "stdout_bytes": len(helper.stdout), "instances": instances()}
+
     # What the AppImage runtime exported when the Tauri build recursed.
     appimage = dict(os.environ, ARGV0=str(BINARY), APPIMAGE=str(BINARY), APPDIR="/tmp/.mount_codegXXXX")
     run = Run("guard", env=appimage, seconds=8)
@@ -248,6 +260,7 @@ def check_guard() -> dict:
     shutil.rmtree(other, ignore_errors=True)
     return {
         "marked_launch": probe_exit,
+        "credential_helper": credential_helper,
         "instances_with_appimage_vars": count,
         "children_alive": len(children),
         "started_normally": "[native] first frame" in text,
@@ -662,12 +675,87 @@ def check_long() -> dict:
     return result
 
 
+def check_terminal() -> dict:
+    """A plain shell in the terminal panel: colours, wide characters, a
+    full-screen program, and what it costs to sit there."""
+    if not (SESSION_DATA / "codeg.db").exists():
+        subprocess.run([str(FAKE_AGENT_SETUP), str(SESSION_DATA), str(SESSION_WORKSPACE)],
+                       capture_output=True, text=True, timeout=60, check=False)
+    shots = EVIDENCE / "phase4"
+    run = Run("terminal", env=dict(os.environ, CODEG_NATIVE_DEV="1", WAYLAND_DEBUG="1"), seconds=60, data=SESSION_DATA)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    type_in = lambda text: run.link("codeg://dev/type?text=" + urllib.parse.quote(text, safe=""))
+    # Children that are running. One that has ended and not been collected
+    # is not counted: the core leaves the shell so when it exits by itself.
+    shells = lambda: len([line for line in sh(["ps", "-o", "stat=", "--ppid", str(run.proc.pid)]).split() if not line.startswith("Z")])
+
+    result: dict = {"children_before": shells()}
+    # /bin/sh, not the user's own shell: its prompt says nothing about them.
+    run.link("codeg://dev/terminal?shell=" + urllib.parse.quote("/bin/sh", safe=""))
+    time.sleep(1.0)
+    result["children_with_a_terminal"] = shells()
+    # A prompt that says nothing about the user or the machine.
+    type_in("PS1='$ '; clear\r")
+    type_in("printf '\\033[31m红 red \\033[32m绿 green \\033[34m蓝 blue \\033[0m| 宽字符 wide | \\033[1mbold\\033[0m \\033[4munderline\\033[0m\\n'\r")
+    type_in("ls --color=always /usr/share | head -8\r")
+    type_in("for n in 1 2 3; do printf '%-6s|%-6s|\\n' 中文 ab; done\r")
+    time.sleep(1.0)
+    run.screenshot("1-terminal.png", shots)
+
+    # A full-screen program takes the screen and gives it back.
+    type_in("less /etc/os-release\r")
+    time.sleep(1.0)
+    run.screenshot("2-terminal-less.png", shots)
+    type_in("q")
+    time.sleep(0.5)
+
+    # Sitting there with the cursor in it: nothing to draw.
+    commits = lambda: len(re.findall(r"wl_surface[#@]\d+\.commit\(", run.text()))
+    time.sleep(2)
+    before = commits()
+    result["cpu_percent_idle"] = run.cpu_percent(8)
+    result["surface_commits_idle"] = commits() - before
+    result["memory_mb"] = run.memory_mb()
+
+    # The shell is told to go: the panel closes and the process is gone.
+    type_in("exit\r")
+    time.sleep(1.0)
+    result["children_after_exit"] = shells()
+    run.screenshot("3-terminal-closed.png", shots)
+
+    # Two more: one closed by its button while a program runs in it, one
+    # left open when the window closes. Neither leaves anything behind.
+    for _ in range(2):
+        run.link("codeg://dev/terminal?shell=" + urllib.parse.quote("/bin/sh", safe=""))
+        time.sleep(0.6)
+    type_in("sleep 300\r")
+    time.sleep(0.5)
+    result["children_with_two_terminals"] = shells()
+    run.link("codeg://dev/close-terminal?index=1")
+    time.sleep(1.0)
+    result["children_after_closing_one"] = shells()
+    pid = run.proc.pid
+    run.kdo("windowclose")
+    try:
+        result["exit_code"] = run.proc.wait(10)
+    except subprocess.TimeoutExpired:
+        result["exit_code"] = "still running 10 s after the window closed"
+    run.stop()
+    time.sleep(0.5)
+    # Their parent is gone; anything left would have been handed to init.
+    result["shells_left_behind"] = len([line for line in sh(["ps", "-eo", "ppid=,args="]).splitlines()
+                                        if "sleep 300" in line or line.split(None, 1)[0] == str(pid)])
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
-          "session": check_session, "long": check_long, "claude": check_claude}
+          "session": check_session, "long": check_long, "terminal": check_terminal,
+          "claude": check_claude}
 
 
 def main() -> int:

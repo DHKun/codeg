@@ -74,6 +74,14 @@ fn main() -> ExitCode {
     unsafe { guard::scrub_process_env() };
 
     let args: Vec<String> = std::env::args().collect();
+    // Run by git as a credential helper: the core hands agents and terminals
+    // a script that calls this binary so, and git expects an answer on
+    // stdout and nothing else. No window, no other instance involved.
+    if args.iter().any(|arg| arg == "--credential-helper") {
+        let _log_guard = codeg_lib::logging::init::init_stderr_only();
+        codeg_lib::git_credential::run_credential_helper();
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("codeg-native {} (core {})", env!("CARGO_PKG_VERSION"), codeg_lib::commands::config_sync::APP_VERSION);
         return ExitCode::SUCCESS;
@@ -156,10 +164,10 @@ fn main() -> ExitCode {
         runtime.handle().clone(),
         later_launches,
     );
-    // No agent process outlives the window.
+    // No agent process and no shell outlives the window.
     if let Some(core) = core {
-        let closed = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(3), core.disconnect_all()).await });
-        tracing::info!("[native] closed {:?} session(s) on the way out", closed.ok());
+        let closed = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(3), core.shut_down()).await });
+        tracing::info!("[native] closed (sessions, terminals) = {:?} on the way out", closed.ok());
     }
     runtime.shutdown_timeout(Duration::from_secs(2));
     ExitCode::SUCCESS

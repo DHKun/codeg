@@ -42,6 +42,9 @@ pub struct Core {
     events: Mutex<Option<broadcast::Receiver<WebEvent>>>,
     /// One writer at a time on the stored selector choices.
     selector_prefs: tokio::sync::Mutex<()>,
+    /// The shells of the terminals that are open, by terminal id: what is
+    /// hung up when a terminal closes, or all of them when the window does.
+    terminal_shells: Arc<Mutex<std::collections::HashMap<String, i32>>>,
 }
 
 /// What the user last picked in an agent's selectors (model, mode, and
@@ -57,6 +60,92 @@ pub struct SelectorPrefs {
     pub mode_id: Option<String>,
     #[serde(default, rename = "configValues", skip_serializing_if = "BTreeMap::is_empty")]
     pub config_values: BTreeMap<String, String>,
+}
+
+/// Set, to the terminal's id, in the environment of a terminal's shell.
+const TERMINAL_MARKER: &str = "CODEG_NATIVE_TERMINAL";
+
+/// The process id of the shell the core started for terminal `id`: the
+/// child of ours that carries the terminal's marker. The core does not say.
+fn terminal_shell(id: &str) -> Option<i32> {
+    let wanted = format!("{TERMINAL_MARKER}={id}");
+    let ours = std::process::id().to_string();
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+        let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        // After the name in brackets: state, then the parent's id.
+        let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+        if parent != ours {
+            return None;
+        }
+        let environ = std::fs::read(entry.path().join("environ")).ok()?;
+        environ.split(|byte| *byte == 0).any(|entry| entry == wanted.as_bytes()).then_some(pid)
+    })
+}
+
+/// End what is left of a terminal once the core has let go of it.
+///
+/// The core ends the shell and nothing else: a program still running in
+/// the terminal (a dev server, a `sleep`) would carry on with no terminal
+/// and no way to reach it. Closing a terminal hangs up its whole session,
+/// which is what is done here: every process of the shell's session is sent
+/// the hang-up, and what ignores it is killed shortly after. A shell that
+/// exited on its own is also collected here; the core drops it unwaited.
+fn end_terminal_session(shell: i32) {
+    let members = || -> Vec<i32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                // After the name in brackets: state, parent, group, session.
+                let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+                let state = fields.next()?;
+                let session: i32 = fields.nth(2)?.parse().ok()?;
+                (session == shell && state != "Z").then_some(pid)
+            })
+            .collect()
+    };
+    let signal = |signal: libc::c_int| {
+        for pid in members() {
+            // SAFETY: a plain syscall; the ids were just read from /proc and
+            // belong to the session of a shell this process started.
+            unsafe { libc::kill(pid, signal) };
+        }
+    };
+    signal(libc::SIGHUP);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while !members().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    signal(libc::SIGKILL);
+    // SAFETY: as above. Collects the shell if the core did not; fails
+    // harmlessly if it did.
+    unsafe { libc::waitpid(shell, std::ptr::null_mut(), libc::WNOHANG) };
+}
+
+enum TerminalCommand {
+    Write(Vec<u8>),
+    Resize(u16, u16),
+}
+
+/// See [`Core::terminal_control`].
+pub struct TerminalControl(std::sync::mpsc::Sender<TerminalCommand>);
+
+impl TerminalControl {
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+        let _ = self.0.send(TerminalCommand::Write(bytes.into()));
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.0.send(TerminalCommand::Resize(cols, rows));
+    }
+}
+
+/// The event channels a terminal's output and its end come on.
+pub fn terminal_channels(id: &str) -> (String, String) {
+    (format!("terminal://output/{id}"), format!("terminal://exit/{id}"))
 }
 
 /// One selector, set to one value.
@@ -248,6 +337,7 @@ impl Core {
             runtime: tokio::runtime::Handle::current(),
             events: Mutex::new(Some(events)),
             selector_prefs: tokio::sync::Mutex::new(()),
+            terminal_shells: Arc::default(),
         }))
     }
 
@@ -465,6 +555,69 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// Another subscription to the core's events (the first is taken by the
+    /// window). For what has a stream of its own to follow, like a terminal.
+    pub fn subscribe(&self) -> broadcast::Receiver<WebEvent> {
+        self.state.event_broadcaster.subscribe()
+    }
+
+    /// Start a shell in `working_dir` (`shell` when given, else the one set
+    /// in the terminal settings, else the user's own), as the web handler
+    /// `terminal_spawn` does. Returns the terminal's id; its output comes on
+    /// the events of [`terminal_channels`].
+    pub fn terminal_open(&self, working_dir: String, shell: Option<String>) -> Result<String, String> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = format!("native-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let state = &self.state;
+        // The shell is found again by this, to hang up everything in its
+        // terminal when the terminal is closed (see `end_terminal_session`).
+        let marker = std::collections::HashMap::from([(TERMINAL_MARKER.to_string(), id.clone())]);
+        native_api::spawn_terminal(&state.terminal_manager, &state.emitter, &state.data_dir, id, working_dir, shell, marker)
+    }
+
+    /// The way to a terminal's keyboard and size: what is sent arrives in
+    /// the order it was sent. Dropping it ends the terminal.
+    pub fn terminal_control(&self, id: &str) -> TerminalControl {
+        let (send, commands) = std::sync::mpsc::channel::<TerminalCommand>();
+        let (manager, id) = (self.state.terminal_manager.clone_ref(), id.to_string());
+        // A thread, not a task: writing to a program that is not reading
+        // blocks, and must not hold up anything else.
+        let shells = self.terminal_shells.clone();
+        let _ = std::thread::Builder::new().name("terminal-input".into()).spawn(move || {
+            // The shell carries its marker once it has replaced the copy of
+            // this process it started as: a moment after the core returns.
+            let found = (0..100).find_map(|_| {
+                terminal_shell(&id).or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                })
+            });
+            if let (Some(shell), Ok(mut shells)) = (found, shells.lock()) {
+                shells.insert(id.clone(), shell);
+            }
+            for command in commands {
+                let _ = match command {
+                    TerminalCommand::Write(bytes) => manager.write(&id, &bytes),
+                    TerminalCommand::Resize(cols, rows) => manager.resize(&id, cols, rows),
+                };
+            }
+            let _ = manager.kill(&id);
+            let shell = shells.lock().ok().and_then(|mut shells| shells.remove(&id));
+            if let Some(shell) = shell {
+                end_terminal_session(shell);
+            }
+        });
+        TerminalControl(send)
+    }
+
+    /// What the terminal has written so far, and the count of its last
+    /// piece: for catching up after output was missed.
+    pub fn terminal_snapshot(&self, id: &str) -> (String, u64) {
+        let snapshot = self.state.terminal_manager.snapshot(id);
+        (snapshot.data, snapshot.seq)
+    }
+
     pub async fn rename_conversation(&self, id: i32, title: String) -> Result<(), String> {
         let state = &self.state;
         native_api::rename_conversation(&state.db.conn, &state.emitter, &state.chat_channel_manager, id, title)
@@ -523,9 +676,15 @@ impl Core {
         codeg_lib::acp::registry::all_acp_agents()
     }
 
-    /// Close every session and end its agent process. For shutdown.
-    pub async fn disconnect_all(&self) -> usize {
-        self.state.connection_manager.disconnect_all().await
+    /// Close every session and end its agent process, and end every
+    /// terminal's shell. For shutdown. Returns how many of each there were.
+    pub async fn shut_down(&self) -> (usize, usize) {
+        let sessions = self.state.connection_manager.disconnect_all().await;
+        let terminals = self.state.terminal_manager.kill_all();
+        // The core ends the shells; what they were running goes with them here.
+        let shells: Vec<i32> = self.terminal_shells.lock().map(|mut shells| shells.drain().map(|(_, pid)| pid).collect()).unwrap_or_default();
+        let _ = tokio::task::spawn_blocking(move || shells.into_iter().for_each(end_terminal_session)).await;
+        (sessions, terminals)
     }
 
     /// Tell the idle sweep this connection is still wanted.

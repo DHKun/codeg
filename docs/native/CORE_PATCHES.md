@@ -30,6 +30,7 @@
 | `install_npx_agent` | `commands::acp::acp_prepare_npx_agent_core`，固定按注册表钉的版本、不强制重装 | 对话里「未安装」提示上的安装按钮 |
 | `rename_conversation` | 三步，照抄网页端处理函数 `update_conversation_title`：`update_conversation_title_core`、`emit_conversation_upsert`（`pub(crate)`）、`sync_conversation_title_to_channels_core` | 侧栏里重命名会话 |
 | `pin_conversation` | 两步，照抄网页端处理函数 `update_conversation_pinned`：`update_conversation_pinned_core`、`emit_conversation_upsert` | 侧栏里置顶和取消置顶 |
+| `spawn_terminal` | 照抄网页端处理函数 `terminal_spawn`：`prepare_credential_env`（`pub(crate)`）加 `TerminalManager::spawn_with_id`。`terminal` 整个模块是私有的，它的启动参数结构在包外写不出来，所以只能在这里组装。多了一个参数：调用方可以再加环境变量 | 终端面板里开一个 shell |
 
 后两个包装和前面的不同：它们不是把一个函数原样转出来，而是把网页端处理函数里的几步照搬了一遍（那两个处理函数带着 HTTP 框架的参数，原生端调不了）。上游如果往那两个处理函数里加了步骤，这里不会编译失败，要靠对照发现。删除会话没有这个问题，核心有现成的 `delete_conversation_with_cleanup_core`。
 
@@ -53,4 +54,8 @@
 | 现象 | 原因 | 原生端怎么处理 |
 |---|---|---|
 | `TurnComplete` 之后还会收到属于这一轮的文字或工具更新 | 核心的回合循环在「agent 的应答」和「排队的通知」之间随机取一个（`acp/connection.rs` 的测试注释里写明了）。agent 把最后几条通知和应答连着发出时，应答可能先被处理 | `live.rs` 在回合结束后不关闭正在接收的那段文字，迟到的内容接在原来那句后面。测试里等的是「用户最终看到的内容」，不是「回合结束」这一刻 |
+| 核心宣布回合结束之后，要再过一小会儿才接受下一句话，中间发会被拒绝（`turn already in progress`） | `TurnComplete` 之后状态才回到「已连接」 | 状态没回来之前发的话先留着，回来了再发 |
+| 终端输出里的汉字偶尔变成「�」 | 核心按 8 KB 一块读终端的输出，每块单独按 UTF-8 解码，一个字正好被切在两块之间就坏了。旧版同样如此 | 不处理。只在大量输出时偶发 |
+| 关掉终端后，里面正在跑的程序还活着 | 核心只结束 shell 这一个进程，不管它启动的东西；读输出的线程还握着终端的另一头，所以内核也不会替它挂断 | 原生端在核心放手之后，把这个 shell 所在会话的全部进程挂断（先 SIGHUP，半秒后 SIGKILL）。shell 是靠启动时塞进环境的一个标记找到的，核心不告诉它的进程号 |
+| shell 自己退出后留下一个僵尸进程 | 核心读到输出结束就把记录删了，没有等它 | 原生端知道它的进程号，顺手收掉 |
 | 自定义 agent 的历史记录可能缺每轮最后一小段 | 同上。自定义 agent 的历史是核心自己记的，迟到的那几条有时没记进去。内置 agent（Claude Code 等）的历史读的是 agent 自己的会话文件，不受影响 | 不处理。实时界面上内容是全的，只有关掉重开后从历史里读才会缺 |

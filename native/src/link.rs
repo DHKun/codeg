@@ -59,6 +59,13 @@ pub enum DevCommand {
     Delete(i32),
     /// Type into the list's search box.
     Search(String),
+    /// Show the terminal panel (starting a shell if there is none), or hide
+    /// it. With a shell named, start that one in a new terminal instead.
+    Terminal(Option<String>),
+    /// Press the close button of the terminal at this place.
+    CloseTerminal(usize),
+    /// Type into the terminal in front.
+    Type(String),
     /// Bring the tab at this place to the front.
     Tab(usize),
     /// Press the close button of the tab at this place.
@@ -89,6 +96,9 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "pin" => Some(DevCommand::Pin { id: value("id")?.parse().ok()?, on: value("on").as_deref() != Some("0") }),
         "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
         "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
+        "terminal" => Some(DevCommand::Terminal(value("shell"))),
+        "close-terminal" => value("index")?.parse().ok().map(DevCommand::CloseTerminal),
+        "type" => value("text").map(DevCommand::Type),
         "tab" => value("index")?.parse().ok().map(DevCommand::Tab),
         "close-tab" => value("index")?.parse().ok().map(DevCommand::CloseTab),
         "bench" => Some(DevCommand::Bench {
@@ -160,6 +170,10 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/pin?id=3&on=0"), Some(DevCommand::Pin { id: 3, on: false }));
         assert_eq!(dev_command("codeg://dev/delete?id=3"), Some(DevCommand::Delete(3)));
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
+        assert_eq!(dev_command("codeg://dev/terminal"), Some(DevCommand::Terminal(None)));
+        assert_eq!(dev_command("codeg://dev/terminal?shell=%2Fbin%2Fsh"), Some(DevCommand::Terminal(Some("/bin/sh".into()))));
+        // A carriage return is how Enter is typed.
+        assert_eq!(dev_command("codeg://dev/type?text=ls%0D"), Some(DevCommand::Type("ls\r".into())));
         assert_eq!(dev_command("codeg://dev/tab?index=2"), Some(DevCommand::Tab(2)));
         assert_eq!(dev_command("codeg://dev/close-tab?index=0"), Some(DevCommand::CloseTab(0)));
         assert_eq!(dev_command("codeg://dev/tab?index=x"), None);

@@ -13,5 +13,7 @@ pub mod link;
 pub mod live;
 pub mod picture;
 pub mod tabs;
+pub mod term;
+pub mod terminal;
 pub mod tool;
 pub mod ui;

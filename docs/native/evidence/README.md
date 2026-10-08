@@ -30,6 +30,20 @@
 
 `6-reopened.png` 里最后一个工具卡片可能没有打勾、少一句收尾的话。这是核心记录自定义 agent 历史时的已知行为，不是界面的问题，见 `CORE_PATCHES.md`「观察到的核心行为」。
 
+## phase4/
+
+阶段 4 里不属于「一次对话」的部分。
+
+### 终端（`smoke.py terminal`）
+
+用的是 `/bin/sh` 加一个只有 `$` 的提示符，画面里没有用户名和主机名。
+
+| 图 | 内容 |
+|---|---|
+| `1-terminal.png` | 底部的终端面板：`ls --color` 的颜色，汉字和英文混排时竖线对齐 |
+| `2-terminal-less.png` | 全屏程序 `less` 占着屏幕 |
+| `3-terminal-closed.png` | 打 `exit` 之后面板自己关掉 |
+
 ### 真实的 Claude Code（`smoke.py claude`，四句很短的话，会用订阅额度）
 
 2026-10-07 跑了一次。

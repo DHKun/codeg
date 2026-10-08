@@ -53,6 +53,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
 # Images go to and come from the agents as base64.
 base64 = "0.22"
+# The terminal's screen: what a program writes, turned into a grid of cells.
+# The pseudo-terminal itself is the core's.
+alacritty_terminal = "0.26"
 tracing = "0.1"
 dirs = "6"
 libc = "0.2"
