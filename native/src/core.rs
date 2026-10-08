@@ -779,6 +779,42 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// The branch checked out in the repository at `root` (`None` on a
+    /// detached head), and its local branches.
+    pub async fn git_branches(&self, root: String) -> Result<(Option<String>, Vec<String>), String> {
+        let current = codeg_lib::commands::folders::get_git_branch(root.clone()).await.map_err(|error| error.to_string())?;
+        let all = codeg_lib::commands::folders::git_list_branches(root).await.map_err(|error| error.to_string())?;
+        Ok((current, all))
+    }
+
+    /// Check out another branch.
+    pub async fn git_checkout(&self, root: String, branch: String) -> Result<(), String> {
+        codeg_lib::commands::folders::git_checkout(root, branch).await.map_err(|error| error.to_string())
+    }
+
+    /// Make a branch from what is checked out, and check it out.
+    pub async fn git_new_branch(&self, root: String, name: String) -> Result<(), String> {
+        codeg_lib::commands::folders::git_new_branch(root, name, None).await.map_err(|error| error.to_string())
+    }
+
+    /// Fetch every remote.
+    pub async fn git_fetch(&self, root: String) -> Result<(), String> {
+        native_api::git_fetch(&root, &self.state.db, &self.state.data_dir).await.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    /// Bring the checked-out branch up to its upstream. Returns how many
+    /// files changed, and the files left in conflict.
+    pub async fn git_pull(&self, root: String) -> Result<(usize, Vec<String>), String> {
+        native_api::git_pull(&root, &self.state.db, &self.state.data_dir).await.map_err(|error| error.to_string())
+    }
+
+    /// Push the checked-out branch. Returns how many commits went, and
+    /// whether this push set up the branch it tracks.
+    pub async fn git_push(&self, root: String, folder_id: Option<i32>) -> Result<(usize, bool), String> {
+        let state = &self.state;
+        native_api::git_push(&state.data_dir, &state.emitter, folder_id, &root, &state.db).await.map_err(|error| error.to_string())
+    }
+
     /// Put one file back to what the last commit has. What was changed in
     /// it is lost.
     pub async fn git_rollback(&self, root: String, file: String) -> Result<(), String> {

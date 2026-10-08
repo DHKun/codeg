@@ -3157,6 +3157,137 @@ mod tests {
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
+    /// Branches and the remote from the changes panel, against real
+    /// repositories on disk: a bare one standing in for the remote, the
+    /// folder's clone of it, and a second clone that pushes behind its back.
+    #[gpui_kit::test]
+    fn branches_are_switched_and_the_remote_fetched_pulled_and_pushed_from_the_changes_panel(cx: &mut TestAppContext) {
+        use crate::changes::ChangesView;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+
+        let (remote, repo, other) = (dir.path().join("remote.git"), dir.path().join("repo"), dir.path().join("other"));
+        let git = |at: &Path, args: &[&str]| -> String {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(at)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8_lossy(&done.stdout).trim().to_string()
+        };
+        git(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+        git(dir.path(), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
+            git(&repo, &["config", key, value]);
+        }
+        std::fs::write(repo.join("a.txt"), "一\n").unwrap();
+        git(&repo, &["checkout", "-q", "-B", "main"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+        git(dir.path(), &["clone", "-q", "-b", "main", remote.to_str().unwrap(), "other"]);
+
+        let id = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, repo.to_str().unwrap()).await.unwrap().id;
+            conversation_service::create(conn, folder, AgentType::ClaudeCode, Some("仓库".into()), None).await.unwrap().id
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 1);
+        shell.update(cx, |shell, cx| shell.open_conversation(id, cx));
+        until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+        shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        until(cx, &shell, "the panel", |shell| shell.changes.is_some());
+        let panel = shell.update(cx, |shell, _| shell.changes.clone()).expect("the panel");
+        let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&ChangesView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !panel.update(cx, |panel, _| done(panel)) {
+                let said = panel.update(cx, |panel, _| (panel.branch().map(str::to_string), panel.said(), panel.remote_busy()));
+                assert!(Instant::now() < deadline, "waiting for {what}; the panel has {said:?}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let click = |cx: &mut TestAppContext, id: &'static str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+        };
+        // The words the panel would use, in whatever language this runs in.
+        let words = |cx: &mut TestAppContext, key: &str, count: usize| shell.update(cx, |shell, _| shell.catalog.tf(key, &[("count", count.into())]));
+
+        settle(cx, "the branch", &|panel| panel.branch() == Some("main"));
+        assert_eq!(panel.update(cx, |panel, _| panel.branches().to_vec()), ["main"]);
+
+        // A new branch from what is checked out, named in the panel's box; and back.
+        panel.update(cx, |panel, cx| panel.name_branch(true, cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("branch-name", cx);
+            window.input("feature/新功能", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        settle(cx, "the new branch", &|panel| panel.branch() == Some("feature/新功能"));
+        assert_eq!(panel.update(cx, |panel, _| panel.branches().len()), 2);
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "feature/新功能");
+        panel.update(cx, |panel, cx| panel.checkout("main".into(), cx));
+        settle(cx, "main again", &|panel| panel.branch() == Some("main"));
+        // One that is not there: git's own words, and nothing changes.
+        panel.update(cx, |panel, cx| panel.checkout("no-such-branch".into(), cx));
+        settle(cx, "the refusal", &|panel| panel.said().is_some_and(|(fine, _)| !fine));
+        assert_eq!(panel.update(cx, |panel, _| panel.branch().map(str::to_string)).as_deref(), Some("main"));
+
+        // A commit made here goes to the remote, and a second push has nothing to take.
+        std::fs::write(repo.join("b.txt"), "二\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "second"]);
+        click(cx, "git-push");
+        let pushed = words(cx, "Folder.branchDropdown.toasts.pushedCommits", 1);
+        settle(cx, "the push", &|panel| panel.remote_busy().is_none() && panel.said() == Some((true, pushed.clone())));
+        assert_eq!(git(&remote, &["log", "--format=%s", "-1", "main"]), "second");
+        click(cx, "git-push");
+        let nothing = words(cx, "Folder.branchDropdown.toasts.noCommitsToPush", 0);
+        settle(cx, "the second push", &|panel| panel.remote_busy().is_none() && panel.said() == Some((true, nothing.clone())));
+
+        // Someone else pushes; pulling brings their file here.
+        for (key, value) in [("user.name", "o"), ("user.email", "o@example.invalid"), ("commit.gpgsign", "false")] {
+            git(&other, &["config", key, value]);
+        }
+        git(&other, &["pull", "-q"]);
+        std::fs::write(other.join("c.txt"), "三\n").unwrap();
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-q", "-m", "third"]);
+        git(&other, &["push", "-q"]);
+        click(cx, "git-fetch");
+        settle(cx, "the fetch", &|panel| panel.remote_busy().is_none());
+        assert_eq!(panel.update(cx, |panel, _| panel.said().filter(|(fine, _)| !fine)), None);
+        assert!(!repo.join("c.txt").exists(), "fetching changes no file");
+        click(cx, "git-pull");
+        let updated = words(cx, "Folder.branchDropdown.toasts.updatedFiles", 1);
+        settle(cx, "the pull", &|panel| panel.remote_busy().is_none() && panel.said() == Some((true, updated.clone())));
+        assert_eq!(std::fs::read_to_string(repo.join("c.txt")).unwrap(), "三\n");
+
+        // A branch the remote has never seen is set up there by its first push.
+        panel.update(cx, |panel, cx| panel.checkout("feature/新功能".into(), cx));
+        settle(cx, "the feature branch", &|panel| panel.branch() == Some("feature/新功能"));
+        click(cx, "git-push");
+        settle(cx, "its first push", &|panel| panel.remote_busy().is_none() && panel.said().is_some());
+        assert!(panel.update(cx, |panel, _| panel.said()).is_some_and(|(fine, _)| fine));
+        assert!(git(&remote, &["branch", "--list", "feature/新功能"]).contains("feature/新功能"));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
     /// The files panel against a real directory: one directory opened at a
     /// time, a text file and a picture shown, what is not text refused,
     /// what changed on disk picked up, and the panel following the

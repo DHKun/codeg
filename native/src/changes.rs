@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -120,11 +120,40 @@ pub struct ChangesView {
     clear_message: bool,
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
+    /// The branch checked out (`None` on a detached head, and before it
+    /// is known), and the repository's local branches.
+    branch: Option<String>,
+    branches: Vec<String>,
+    /// What is going on with the remote, while it is.
+    remote: Option<Remote>,
+    /// How the last thing done to a branch or a remote went.
+    said: Option<(bool, SharedString)>,
+    /// The box a new branch is named in, and whether it is shown.
+    branch_name: Entity<InputState>,
+    naming_branch: bool,
+}
+
+/// Something done with the repository's remote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remote {
+    Fetch,
+    Pull,
+    Push,
 }
 
 impl ChangesView {
     pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
+        let branch_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Folder.branchDropdown.dialogs.branchNamePlaceholder")));
+        cx.subscribe_in(&branch_name, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                let name = this.branch_name.read(cx).value().to_string();
+                this.branch_name.update(cx, |state, cx| state.set_value("", window, cx));
+                this.create_branch(name, cx);
+            }
+        })
+        .detach();
         Self {
             core,
             catalog,
@@ -139,6 +168,12 @@ impl ChangesView {
             message,
             committing: false,
             outcome: None,
+            branch: None,
+            branches: Vec::new(),
+            remote: None,
+            said: None,
+            branch_name,
+            naming_branch: false,
             rolling_back: None,
             clear_message: false,
             files_scroll: UniformListScrollHandle::new(),
@@ -158,6 +193,10 @@ impl ChangesView {
             self.root = root;
             self.left_out.clear();
             self.outcome = None;
+            self.said = None;
+            self.branch = None;
+            self.branches.clear();
+            self.naming_branch = false;
             self.rolling_back = None;
             self.selected = None;
             self.diff.clear();
@@ -203,15 +242,27 @@ impl ChangesView {
         cx.spawn(async move |this, cx| {
             let listed = core.spawn({
                 let core = core.clone();
-                async move { core.git_changes(root).await }
+                async move {
+                    let changes = core.git_changes(root.clone()).await;
+                    // Its branches too, where it is a repository at all.
+                    let branches = match &changes {
+                        Ok(_) => core.git_branches(root).await.ok(),
+                        Err(_) => None,
+                    };
+                    (changes, branches)
+                }
             });
-            let result = match listed.await {
-                Ok(result) => result,
-                Err(error) => Err(GitError::Other(error.to_string())),
+            let (result, branches) = match listed.await {
+                Ok(listed) => listed,
+                Err(error) => (Err(GitError::Other(error.to_string())), None),
             };
             let _ = this.update(cx, |this, cx| {
                 if this.asked != asked {
                     return;
+                }
+                if let Some((branch, all)) = branches {
+                    this.branch = branch;
+                    this.branches = all;
                 }
                 match result {
                     Ok(changes) => {
@@ -280,6 +331,225 @@ impl ChangesView {
         })
         .detach();
         cx.notify();
+    }
+
+    // ---- branches and the remote -------------------------------------------
+
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    pub fn branches(&self) -> &[String] {
+        &self.branches
+    }
+
+    /// What is going on with the remote right now.
+    pub fn remote_busy(&self) -> Option<Remote> {
+        self.remote
+    }
+
+    /// How the last thing done to a branch or the remote went: whether it
+    /// went well, and what there is to say.
+    pub fn said(&self) -> Option<(bool, String)> {
+        self.said.as_ref().map(|(fine, text)| (*fine, text.to_string()))
+    }
+
+    /// Run something against the repository and say how it went.
+    fn act<F>(&mut self, cx: &mut Context<Self>, remote: Option<Remote>, run: impl FnOnce(Arc<Core>, String) -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static,
+    {
+        let Some(root) = self.root.clone() else { return };
+        if self.remote.is_some() {
+            return;
+        }
+        self.remote = remote;
+        self.said = None;
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn(run(core.clone(), root));
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.remote = None;
+                this.said = match result {
+                    Ok(Some(text)) => Some((true, text.into())),
+                    Ok(None) => None,
+                    // git's own words: what it would have printed.
+                    Err(error) => Some((false, error.into())),
+                };
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Check out another of the repository's branches.
+    pub fn checkout(&mut self, branch: String, cx: &mut Context<Self>) {
+        if self.branch.as_deref() != Some(branch.as_str()) {
+            self.act(cx, None, move |core, root| async move { core.git_checkout(root, branch).await.map(|_| None) });
+        }
+    }
+
+    /// Show the box a new branch is named in, or put it away.
+    pub fn name_branch(&mut self, naming: bool, cx: &mut Context<Self>) {
+        self.naming_branch = naming;
+        cx.notify();
+    }
+
+    /// Make a branch of this name from what is checked out, and check it out.
+    pub fn create_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        self.naming_branch = false;
+        if !name.is_empty() {
+            self.act(cx, None, move |core, root| async move { core.git_new_branch(root, name).await.map(|_| None) });
+        }
+        cx.notify();
+    }
+
+    pub fn fetch(&mut self, cx: &mut Context<Self>) {
+        self.act(cx, Some(Remote::Fetch), |core, root| async move { core.git_fetch(root).await.map(|_| None) });
+    }
+
+    /// Bring the branch up to what it tracks.
+    pub fn pull(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.catalog.clone();
+        let said = move |files: usize, conflicts: Vec<String>| match conflicts.is_empty() {
+            true => Ok(Some(catalog.tf("Folder.branchDropdown.toasts.updatedFiles", &[("count", files.into())]))),
+            // Left for the user to settle: say which files.
+            false => Err(conflicts.join(", ")),
+        };
+        // The catalog is not for another thread: the words are made back here.
+        let Some(root) = self.root.clone() else { return };
+        if self.remote.is_some() {
+            return;
+        }
+        self.remote = Some(Remote::Pull);
+        self.said = None;
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let core = core.clone();
+                async move { core.git_pull(root).await }
+            });
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.remote = None;
+                this.said = match result.and_then(|(files, conflicts)| said(files, conflicts)) {
+                    Ok(text) => text.map(|text| (true, text.into())),
+                    Err(error) => Some((false, error.into())),
+                };
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Push the branch to what it tracks, setting that up on a first push.
+    pub fn push(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        if self.remote.is_some() {
+            return;
+        }
+        self.remote = Some(Remote::Push);
+        self.said = None;
+        let (core, folder) = (self.core.clone(), self.folder_id);
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let core = core.clone();
+                async move { core.git_push(root, folder).await }
+            });
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.remote = None;
+                let count = |commits: usize| [("count", crate::i18n::Arg::from(commits))];
+                this.said = Some(match result {
+                    Ok((0, false)) => (true, this.catalog.t("Folder.branchDropdown.toasts.noCommitsToPush").into()),
+                    Ok((0, true)) => (true, this.catalog.t("Folder.branchDropdown.toasts.upstreamSet").into()),
+                    Ok((commits, true)) => (true, this.catalog.tf("Folder.branchDropdown.toasts.upstreamSetAndPushed", &count(commits)).into()),
+                    Ok((commits, false)) => (true, this.catalog.tf("Folder.branchDropdown.toasts.pushedCommits", &count(commits)).into()),
+                    Err(error) => (false, error.into()),
+                });
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The line under the header: the branch, and what can be done with the remote.
+    fn render_branch_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let view = cx.entity().downgrade();
+        let (current, branches) = (self.branch.clone(), self.branches.clone());
+        let new_branch = t("Folder.branchDropdown.newBranch");
+        let label: SharedString = match &self.branch {
+            Some(branch) => format!("⎇ {branch}").into(),
+            None => t("Folder.branchDropdown.noBranch"),
+        };
+        let branch = Button::new("branch-button").ghost().xsmall().label(label).dropdown_menu(move |mut menu, _, _| {
+            for name in &branches {
+                let (view, branch) = (view.clone(), name.clone());
+                menu = menu.item(PopupMenuItem::new(name.clone()).checked(current.as_deref() == Some(name.as_str())).on_click(
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.checkout(branch.clone(), cx));
+                    },
+                ));
+            }
+            let view = view.clone();
+            menu.separator()
+                .item(PopupMenuItem::new(new_branch.clone()).on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.name_branch(true, cx));
+                }))
+                .max_h(px(420.))
+                .scrollable(true)
+        });
+        let busy = self.remote;
+        let remote = |id: &'static str, op: Remote, label: SharedString| {
+            div().id(id).test_support().child(
+                Button::new(SharedString::from(format!("{id}-button")))
+                    .ghost()
+                    .xsmall()
+                    .loading(busy == Some(op))
+                    .label(label),
+            )
+        };
+        let naming = self.naming_branch.then(|| {
+            h_flex()
+                .gap_2()
+                .child(div().id("branch-name").test_support().w(px(200.)).child(Input::new(&self.branch_name).small()))
+                .child(
+                    Button::new("branch-name-cancel")
+                        .ghost()
+                        .xsmall()
+                        .label(t("AcpAgentSettings.actions.cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.name_branch(false, cx))),
+                )
+        });
+        v_flex()
+            .flex_none()
+            .px_3()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().id("branch").test_support().child(branch))
+                    .child(div().flex_1())
+                    .child(remote("git-fetch", Remote::Fetch, t("Folder.branchDropdown.fetchRemoteBranches")).on_click(cx.listener(|this, _, _, cx| this.fetch(cx))))
+                    .child(remote("git-pull", Remote::Pull, t("Folder.branchDropdown.pullCode")).on_click(cx.listener(|this, _, _, cx| this.pull(cx))))
+                    .child(remote("git-push", Remote::Push, t("Folder.branchDropdown.pushBranch")).on_click(cx.listener(|this, _, _, cx| this.push(cx)))),
+            )
+            .children(naming)
+            .children(self.said.clone().map(|(fine, text)| {
+                div().text_xs().text_color(if fine { theme.muted_foreground } else { theme.danger }).child(crate::conversation::clip(&text, 4))
+            }))
+            .into_any_element()
     }
 
     /// How the last commit or rollback went, if it has anything to say.
@@ -599,7 +869,11 @@ impl Render for ChangesView {
                     .into_any_element()
             }
         };
-        v_flex().size_full().border_l_1().border_color(cx.theme().border).child(header).child(body)
+        // In a repository: its branch, and what can be done with its remote.
+        // (Also while git is being asked again, or it would come and go under the pointer.)
+        let known = self.branch.is_some() || !self.branches.is_empty();
+        let branch_bar = (known && !matches!(self.state, State::NotARepository | State::Empty)).then(|| self.render_branch_bar(cx));
+        v_flex().size_full().border_l_1().border_color(cx.theme().border).child(header).children(branch_bar).child(body)
     }
 }
 
