@@ -109,7 +109,7 @@ impl ShellSettingView {
         let core = self.core.clone();
         self.failure = None;
         cx.spawn(async move |this, cx| {
-            let stored = core.spawn({
+            let stored = core.in_order({
                 let core = core.clone();
                 async move { core.set_terminal_shell(shell).await }
             });

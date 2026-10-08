@@ -322,7 +322,7 @@ impl AgentsView {
         self.failed.remove(&agent);
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
-            let done = core.spawn({
+            let done = core.in_order({
                 let core = core.clone();
                 async move { core.set_agent_enabled(agent, enabled).await }
             });
