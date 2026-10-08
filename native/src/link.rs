@@ -81,6 +81,8 @@ pub enum DevCommand {
     /// Click the line of this path in the files panel: a directory opens
     /// or closes, a file is shown.
     File(String),
+    /// Branch the front conversation's session at its end.
+    Fork,
     /// Show or hide the commits of the front conversation's folder.
     Log,
     /// In that panel: click the commit at this place, or, with a file
@@ -142,6 +144,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "changes" => Some(DevCommand::Changes),
         "files" => Some(DevCommand::Files),
         "file" => value("path").map(DevCommand::File),
+        "fork" => Some(DevCommand::Fork),
         "log" => Some(DevCommand::Log),
         "commit" => Some(DevCommand::Commit {
             index: value("index").and_then(|index| index.parse().ok()).unwrap_or(0),
@@ -244,6 +247,7 @@ mod tests {
         );
         assert_eq!(dev_command("codeg://dev/files"), Some(DevCommand::Files));
         assert_eq!(dev_command("codeg://dev/log"), Some(DevCommand::Log));
+        assert_eq!(dev_command("codeg://dev/fork"), Some(DevCommand::Fork));
         assert_eq!(dev_command("codeg://dev/commit?index=2"), Some(DevCommand::Commit { index: 2, file: None }));
         assert_eq!(dev_command("codeg://dev/commit?file=1"), Some(DevCommand::Commit { index: 0, file: Some(1) }));
         assert_eq!(dev_command("codeg://dev/file?path=src%2F%E5%86%85%E9%83%A8"), Some(DevCommand::File("src/内部".into())));

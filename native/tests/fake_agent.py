@@ -377,7 +377,7 @@ def main():
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": request_id, "result": {
                 "protocolVersion": 1,
-                "agentCapabilities": {"loadSession": True,
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"fork": {}},
                                       "promptCapabilities": {"image": True, "audio": False, "embeddedContext": False}},
                 "authMethods": [],
             }})
@@ -398,6 +398,13 @@ def main():
             update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "旧问题"}})
             text(session, "旧回答")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": config_options()}})
+            offer_commands(session)
+        elif method == "session/fork":
+            # A branch: a session of its own that starts with what the other had.
+            sessions += 1
+            session = f"fake-session-{os.getpid()}-{sessions}"
+            mcp_servers[session] = mcp_servers.get(params["sessionId"], [])
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": session, "configOptions": config_options()}})
             offer_commands(session)
         elif method == "session/prompt":
             threading.Thread(target=run_prompt, args=(request_id, params), daemon=True).start()

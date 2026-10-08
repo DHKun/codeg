@@ -643,6 +643,11 @@ def check_session() -> dict:
     result["connected_when_asked"] = again.wait_for("connected as")
     time.sleep(0.8)
     again.screenshot("6b-connected.png", shots)
+    # Branched: the conversation is the branch now, and a second row keeps the whole.
+    again.link("codeg://dev/fork")
+    result["branched"] = again.wait_for("branched;")
+    time.sleep(0.8)
+    again.screenshot("6c-branched.png", shots)
     again.stop()
     return result
 

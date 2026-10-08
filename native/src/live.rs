@@ -140,6 +140,8 @@ pub struct Live {
     pub config_options: Vec<SessionConfigOptionInfo>,
     /// Whether the agent takes images in a prompt, once it has said.
     pub accepts_images: Option<bool>,
+    /// Whether the agent can branch a session off this one.
+    pub can_fork: bool,
     tool_at: HashMap<String, usize>,
     /// The kind each tool call was first reported as: its input can arrive
     /// later, and is read for that kind.
@@ -201,6 +203,7 @@ impl Live {
             .map(|item| Note { id: item.id.clone(), text: item.text.clone().into(), read: item.status == FeedbackStatus::Delivered })
             .collect();
         live.takes_notes = snapshot.feedback_tool_available;
+        live.can_fork = snapshot.fork_supported;
         live.commands = snapshot.available_commands.iter().map(Command::of).collect();
         live.usage = snapshot.usage.as_ref().map(|usage| (usage.used, usage.size));
         live
@@ -235,6 +238,19 @@ impl Live {
         self.delegations.values().collect()
     }
 
+    /// Drop what this session streamed: the view shows the stored history
+    /// in its place. What the session is (its selectors, its commands) stays.
+    pub fn forget_items(&mut self) {
+        self.items.clear();
+        self.tool_at.clear();
+        self.tool_kind.clear();
+        self.delegations.clear();
+        self.notes.clear();
+        self.streaming_text = false;
+        self.streaming_thought = false;
+        self.touch(0);
+    }
+
     /// Whether the last item is assistant text the agent may still add to.
     pub fn streaming_text(&self) -> bool {
         self.streaming_text
@@ -255,6 +271,7 @@ impl Live {
         self.question = fresh.question;
         self.notes = fresh.notes;
         self.takes_notes = fresh.takes_notes;
+        self.can_fork = fresh.can_fork;
         self.commands = fresh.commands;
         self.usage = fresh.usage.or(self.usage);
         self.turn_active = fresh.turn_active;
@@ -457,6 +474,7 @@ impl Live {
             AcpEvent::StatusChanged { status } => self.status = Some(status.clone()),
             AcpEvent::ConversationLinked { conversation_id, .. } => self.conversation_id = Some(*conversation_id),
             AcpEvent::SessionStarted { session_id } => self.session_id = Some(session_id.clone()),
+            AcpEvent::ForkSupported { supported } => self.can_fork = *supported,
             AcpEvent::SessionModes { modes } => self.modes = Some(modes.clone()),
             AcpEvent::ModeChanged { mode_id } => match self.modes.as_mut() {
                 Some(modes) => modes.current_mode_id = mode_id.clone(),
@@ -866,7 +884,7 @@ mod tests {
         });
         assert!(!live.turn_active);
         assert_eq!(live.error.as_deref(), Some("agent exited"));
-        // Events the view does not show report "nothing changed".
-        assert!(!live.apply(&AcpEvent::ForkSupported { supported: true }));
+        // Whether the session can be branched is something the view shows.
+        assert!(live.apply(&AcpEvent::ForkSupported { supported: true }) && live.can_fork);
     }
 }

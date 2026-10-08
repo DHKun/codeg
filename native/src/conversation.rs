@@ -19,9 +19,9 @@ use codeg_lib::models::message::{ContentBlock, MessageTurn, TurnRole};
 use codeg_lib::models::AgentType;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, Theme};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -53,6 +53,19 @@ pub enum Item {
     /// the card's business.
     Tool { name: SharedString, input: Option<ToolInput>, output: Option<SharedString>, failed: bool, done: bool },
     System { text: SharedString },
+}
+
+/// The stored turn that the `nth` answer reading `markdown` belongs to,
+/// counting from one: how an answer on screen is named to the core, which
+/// knows turns and not what the screen made of them.
+pub fn turn_of_answer(turns: &[MessageTurn], markdown: &str, nth: usize) -> Option<String> {
+    turns
+        .iter()
+        .filter(|turn| matches!(turn.role, TurnRole::Assistant))
+        .flat_map(|turn| turn.blocks.iter().map(move |block| (turn, block)))
+        .filter(|(_, block)| matches!(block, ContentBlock::Text { text } if text == markdown))
+        .nth(nth.checked_sub(1)?)
+        .map(|(turn, _)| turn.id.clone())
 }
 
 /// Turn the stored turns into transcript items: one per text, thinking or
@@ -167,6 +180,9 @@ pub enum ConversationEvent {
     /// The user asked to see another conversation: the one an agent that
     /// was handed work is doing it in.
     Open(i32),
+    /// The session was branched: this conversation is the branch now, and
+    /// the row named keeps the session as it was.
+    Forked(i32),
 }
 
 /// Where the view's own session stands, as far as the view drives it. Once
@@ -357,6 +373,11 @@ pub struct ConversationView {
     notes_asked_of: Option<String>,
     /// The plan's steps are shown, not only how far it is.
     plan_opened: bool,
+    /// The session is being branched: one branch at a time.
+    forking: bool,
+    /// A branch asked for when no session was open: made once one is, at
+    /// the place named.
+    fork_wanted: Option<Option<usize>>,
     /// How much handed-on work was last logged: all of it, and what has ended.
     logged_handed_on: (usize, usize),
     /// The tool cards the user opened to see all of, by place in the list.
@@ -435,6 +456,8 @@ impl ConversationView {
             asking: None,
             notes_asked_of: None,
             plan_opened: false,
+            forking: false,
+            fork_wanted: None,
             logged_handed_on: (0, 0),
             opened: HashSet::new(),
             bench: None,
@@ -543,6 +566,128 @@ impl ConversationView {
     /// Whether the view has a session open with its agent.
     pub fn is_connected(&self) -> bool {
         self.connection.is_some() && self.live.status == Some(ConnectionStatus::Connected)
+    }
+
+    /// Whether the agent can branch this session, as far as is known: with
+    /// no session open it has not said yet, and asking opens one.
+    pub fn forks(&self) -> bool {
+        self.subject.conversation_id.is_some() && (self.live.can_fork || (self.connection.is_none() && self.phase == Phase::Idle))
+    }
+
+    /// Whether it can be branched now: sessions are branched between turns.
+    pub fn can_fork(&self) -> bool {
+        self.forks() && (self.is_connected() || self.connection.is_none()) && !self.is_busy() && !self.forking && self.fork_wanted.is_none()
+    }
+
+    /// The agent's own id for the session, once it has one.
+    pub fn session_id(&self) -> Option<String> {
+        self.live.session_id.clone().or_else(|| self.subject.external_id.clone())
+    }
+
+    /// Branch the session: after the answer shown as item `at`, or at its
+    /// end. This conversation becomes the branch, which then has no more
+    /// than what was said up to there; a new row keeps the whole of it.
+    pub fn fork(&mut self, at: Option<usize>, cx: &mut Context<Self>) {
+        let say = |this: &mut Self, key: &str, grave: bool, cx: &mut Context<Self>| {
+            this.live.notice = Some(crate::live::Notice { text: this.t(key), grave });
+            cx.notify();
+        };
+        if !self.can_fork() {
+            if self.forks() && self.is_busy() {
+                say(self, "Folder.chat.messageList.forkBusy", false, cx);
+            }
+            return;
+        }
+        let Some(conversation) = self.subject.conversation_id else { return };
+        // A conversation read from its history has no session: open it
+        // first, and branch once the agent has said that it can.
+        let Some(connection) = self.connection.as_ref().map(|connection| connection.id.clone()) else {
+            self.fork_wanted = Some(at);
+            self.connect_now(cx);
+            cx.notify();
+            return;
+        };
+        // Which answer, as the store would know it: by what it says, and
+        // which of those saying it. Nothing said after it: its end is the
+        // session's end, and no turn needs naming.
+        let transcript = self.transcript();
+        let point = match at.map(|at| (at, transcript.get(at))) {
+            None => None,
+            Some((at, Some(Item::Assistant { markdown }))) => {
+                let said = |item: &Item| matches!(item, Item::User { .. } | Item::Assistant { .. });
+                let nth = transcript[..=at].iter().filter(|item| matches!(item, Item::Assistant { markdown: other } if other == markdown)).count();
+                (transcript[at + 1..].iter().any(said)).then(|| (at, markdown.to_string(), nth))
+            }
+            Some(_) => return,
+        };
+        self.forking = true;
+        let (core, folder, agent) = (self.core.clone(), self.subject.folder_id, self.subject.agent);
+        let cut_at = point.as_ref().map(|(at, ..)| *at);
+        cx.spawn(async move |this, cx| {
+            let work = core.spawn({
+                let core = core.clone();
+                async move {
+                    let turn = match &point {
+                        Some((_, markdown, nth)) => {
+                            let turns = core.conversation_turns(conversation).await.unwrap_or_default();
+                            // Not in the store (yet), or not something this agent can be
+                            // pointed at: the core would branch at the end instead, and
+                            // the screen would show a branch that is not the one made.
+                            let turn = turn_of_answer(&turns, markdown, *nth).ok_or(None)?;
+                            codeg_lib::acp::fork::resolve_fork_point(&turns, &turn, agent).ok_or(None)?;
+                            Some(turn)
+                        }
+                        None => None,
+                    };
+                    let (session, sibling) = core.fork(&connection, Some(conversation), folder, turn).await.map_err(Some)?;
+                    // What the branch has, for the screen to show in place of the whole.
+                    let turns = match &point {
+                        Some(_) => core.conversation_turns(conversation).await.unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    Ok((session, sibling, turns))
+                }
+            });
+            let result = match work.await {
+                Ok(result) => result,
+                Err(error) => Err(Some(crate::core::ForkError::Other(error.to_string()))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.forking = false;
+                match result {
+                    Ok((session, sibling, turns)) => {
+                        tracing::info!("[native] conversation {conversation} branched; {sibling} keeps the whole");
+                        this.live.session_id = Some(session.clone());
+                        this.subject.external_id = Some(session);
+                        if let Some(at) = cut_at {
+                            // As stored; or, where the store has nothing to say, cut where it was asked.
+                            if turns.is_empty() {
+                                this.history.append(&mut this.live.items);
+                                this.history.truncate(at + 1);
+                            } else {
+                                this.history = items_from_turns(&turns);
+                            }
+                            this.live.forget_items();
+                            this.stream = None;
+                            this.opened.clear();
+                            this.list.reset(this.history.len());
+                        }
+                        say(this, "Folder.conversation.forkSessionSuccess", false, cx);
+                        cx.emit(ConversationEvent::Forked(sibling));
+                    }
+                    Err(None) => say(this, "Folder.chat.messageList.forkNotReady", false, cx),
+                    Err(Some(crate::core::ForkError::Busy)) => say(this, "Folder.conversation.forkSessionBusy", false, cx),
+                    Err(Some(crate::core::ForkError::Other(error))) => {
+                        tracing::warn!("[native] conversation {conversation} was not branched");
+                        let text = this.catalog.tf("Folder.conversation.forkSessionFailed", &[("error", error.as_str().into())]);
+                        this.live.notice = Some(crate::live::Notice { text: text.into(), grave: true });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// A turn is running, or about to: closing the view now would cut it off.
@@ -977,6 +1122,7 @@ impl ConversationView {
                                 this.returned = this.queued.take();
                             }
                         }
+                        this.fork_wanted = None;
                         this.tell_tab(cx);
                         cx.notify();
                     }
@@ -1123,6 +1269,15 @@ impl ConversationView {
                 self.prompt(outgoing, cx);
             }
             self.ask_whether_notes_are_taken(cx);
+            // The agent says whether it branches before it says it is there.
+            if let Some(at) = self.fork_wanted.take() {
+                if self.live.can_fork {
+                    self.fork(at, cx);
+                } else {
+                    let text = self.catalog.tf("Folder.conversation.forkSessionFailed", &[("error", "this agent does not branch sessions".into())]);
+                    self.live.notice = Some(crate::live::Notice { text: text.into(), grave: true });
+                }
+            }
         }
         if was_active && !self.live.turn_active {
             cx.emit(ConversationEvent::Settled);
@@ -1520,7 +1675,27 @@ impl ConversationView {
                     Some(stream) => TextView::new(&stream.view),
                     None => TextView::markdown(("assistant", index), markdown.clone()),
                 };
-                Self::answer(view, self.t("Folder.chat.messageList.copyMessage")).into_any_element()
+                let answer = Self::answer(view, self.t("Folder.chat.messageList.copyMessage"));
+                // Right-clicking an answer: copy all of it, or branch the session after it.
+                let (copy, fork) = (self.t("Folder.chat.messageList.copyMessage"), self.t("Folder.chat.messageList.forkFromHere"));
+                let (markdown, forks, this) = (markdown.clone(), self.forks() && streaming.is_none(), cx.entity().downgrade());
+                div()
+                    .id(("answer", index))
+                    .w_full()
+                    .child(answer)
+                    .context_menu(move |menu, _, _| {
+                        let (markdown, this) = (markdown.clone(), this.clone());
+                        let menu = menu.item(PopupMenuItem::new(copy.clone()).on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(markdown.to_string()));
+                        }));
+                        match forks {
+                            true => menu.item(PopupMenuItem::new(fork.clone()).on_click(move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| this.fork(Some(index), cx));
+                            })),
+                            false => menu,
+                        }
+                    })
+                    .into_any_element()
             }
             Item::Thinking { text } => {
                 let coming_in = index + 1 == stored + self.live.items.len() && index >= stored && self.live.streaming_thought();
@@ -1771,6 +1946,19 @@ impl ConversationView {
             .children(self.subject.branch.clone().map(|branch| {
                 div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(branch)
             }))
+            // Only where the agent can do it; greyed while a turn runs.
+            .when(self.forks(), |header| {
+                header.child(
+                    div().id("fork").test_support().flex_none().child(
+                        Button::new("fork-button")
+                            .ghost()
+                            .xsmall()
+                            .label(self.t("Folder.conversation.forkSession"))
+                            .disabled(!self.can_fork())
+                            .on_click(cx.listener(|this, _, _, cx| this.fork(None, cx))),
+                    ),
+                )
+            })
     }
 
     /// Before the first prompt of a new conversation: which agent to ask.
@@ -2559,6 +2747,24 @@ mod tests {
 
     fn text(value: &str) -> ContentBlock {
         ContentBlock::Text { text: value.into() }
+    }
+
+    #[test]
+    fn an_answer_on_screen_is_named_by_the_stored_turn_it_is_in() {
+        let named = |id: &str, role: TurnRole, blocks: Vec<ContentBlock>| MessageTurn { id: id.into(), ..turn(role, blocks) };
+        let turns = [
+            named("turn-1", TurnRole::User, vec![text("好了吗")]),
+            named("turn-2", TurnRole::Assistant, vec![text("好了。")]),
+            // What the user typed is not an answer, whatever it reads.
+            named("turn-3", TurnRole::User, vec![text("好了。")]),
+            named("turn-4", TurnRole::Assistant, vec![ContentBlock::Thinking { text: "好了。".into() }, text("我再看看。"), text("好了。")]),
+        ];
+        assert_eq!(super::turn_of_answer(&turns, "好了。", 1).as_deref(), Some("turn-2"));
+        assert_eq!(super::turn_of_answer(&turns, "好了。", 2).as_deref(), Some("turn-4"), "the second answer saying the same");
+        assert_eq!(super::turn_of_answer(&turns, "我再看看。", 1).as_deref(), Some("turn-4"));
+        assert_eq!(super::turn_of_answer(&turns, "好了。", 3), None);
+        assert_eq!(super::turn_of_answer(&turns, "好了。", 0), None);
+        assert_eq!(super::turn_of_answer(&turns, "没说过", 1), None);
     }
 
     #[test]

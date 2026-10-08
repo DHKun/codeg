@@ -1554,6 +1554,8 @@ impl Shell {
                 }
             }
             ConversationEvent::Open(id) => self.open_conversation(*id, cx),
+            // Its row has another title now, and there is a row more.
+            ConversationEvent::Forked(_) => self.reload_sidebar(cx),
         }
         // The tab shows whether its conversation is working or waiting.
         cx.notify();
@@ -1587,6 +1589,7 @@ impl Shell {
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
             DevCommand::Files => "files",
+            DevCommand::Fork => "fork",
             DevCommand::Log => "log",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -1684,6 +1687,7 @@ impl Shell {
             }
             DevCommand::Changes => self.toggle_changes(cx),
             DevCommand::Files => self.toggle_files(cx),
+            DevCommand::Fork => self.with_conversation(cx, |view, cx| view.fork(None, cx)),
             DevCommand::Log => self.toggle_log(cx),
             DevCommand::Commit { index, file } => {
                 if let Some(panel) = self.log_panel() {

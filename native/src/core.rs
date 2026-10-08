@@ -195,6 +195,14 @@ pub struct Attached {
     pub events: broadcast::Receiver<Arc<EventEnvelope>>,
 }
 
+/// Why a session was not branched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForkError {
+    /// A turn is running: a session is branched between turns.
+    Busy,
+    Other(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitError {
     /// The folder is not in a git repository: nothing to show, not a fault.
@@ -636,6 +644,22 @@ impl Core {
             )
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Branch the session off into a new one, at the stored turn `turn` or,
+    /// with none, at its end. The conversation's row follows the branch (and
+    /// is titled as one); a new row keeps the session as it was. Returns the
+    /// branch's session id and that new row.
+    pub async fn fork(&self, connection_id: &str, conversation: Option<i32>, folder: i32, turn: Option<String>) -> Result<(String, i32), ForkError> {
+        self.state
+            .connection_manager
+            .fork_session(&self.state.db, connection_id, conversation, conversation.map(|_| folder), turn)
+            .await
+            .map(|forked| (forked.forked_session_id, forked.sibling_conversation_id))
+            .map_err(|error| match error {
+                codeg_lib::acp::error::AcpError::TurnInProgress => ForkError::Busy,
+                other => ForkError::Other(other.to_string()),
+            })
     }
 
     pub async fn cancel(&self, connection_id: &str) -> Result<(), String> {

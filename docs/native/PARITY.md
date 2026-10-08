@@ -127,7 +127,7 @@
 | 1.19 | 消息导航、用户消息折叠、回合统计 | `message/conversation-message-nav`、`collapsible-user-message`、`turn-stats`、`live-turn-stats` | `turn_timings` | — | — | 未开始 |
 | 1.20 | 上下文用量、压缩卡片 | `chat/composer-context-usage`、`message/context-compaction-card` | — | `acp://event` | — | 进行中。输入框下面那行显示「上下文 N%」。压缩卡片没做 |
 | 1.21 | 运行中反馈（中途给 agent 留言） | `chat/feedback-dialog`、`feedback-notes-display` | `submit_session_feedback`、`get_feedback_settings` | `feedback-settings://changed` | — | 完成。见第 7 组旁的说明：agent 拿到看留言的工具时，干活期间发出去的话成为留言，显示在输入框上方并标明是否已读。带图片的留言、一轮结束后没读到的留言改发为消息没做 |
-| 1.22 | 分叉会话 | `chat/` | `acp_fork` | — | — | 未开始 |
+| 1.22 | 分叉会话 | `chat/` | `acp_fork` | — | — | 完成。标题栏的「分叉会话」（从末尾）和回复上右键的「从此处分叉」；没连上的会话先连再分。从中间分只对着假 agent 验证了「定位不了就不分」，没在真 agent 上分过 |
 | 1.23 | 目标控制（goal） | `message/goal-tool-call`、`goal-control-context` | `acp_goal_control` | `acp://event` | — | 未开始 |
 | 1.24 | 后台任务条、停止异步任务 | `chat/async-task-strip`、`message/background-task-card` | `acp_stop_async_task` | `acp://event` | — | 未开始 |
 | 1.25 | 生成的图片、HTML 文件预览、回复产物 | `message/generated-images-block`、`html-file-previews`、`reply-artifacts` | `read_file_base64` | — | 图片；HTML 预览要走浏览器辅助进程 | 未开始 |
