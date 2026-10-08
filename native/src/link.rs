@@ -65,6 +65,10 @@ pub enum DevCommand {
     /// On the settings page: give agents a group of the companion's tools
     /// (`delegation`, `feedback`, `ask`, `sessions`), or stop giving it.
     Tools { group: String, on: bool },
+    /// Put text in the composer as if typed, without sending it.
+    Compose(String),
+    /// Take the file at this place of those an `@` in the composer offers.
+    Mention(usize),
     /// Show the settings page, or go back to the conversations.
     Settings,
     /// On the settings page: choose a font's family (an empty one is the
@@ -122,6 +126,8 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
             skip: value("skip").is_some(),
         }),
         "tools" => Some(DevCommand::Tools { group: value("group")?, on: value("on").as_deref() != Some("0") }),
+        "compose" => value("text").map(DevCommand::Compose),
+        "mention" => value("index")?.parse().ok().map(DevCommand::Mention),
         "settings" => Some(DevCommand::Settings),
         "font" => Some(DevCommand::Font {
             slot: value("slot")?,
@@ -208,6 +214,8 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
         assert_eq!(dev_command("codeg://dev/changes"), Some(DevCommand::Changes));
         assert_eq!(dev_command("codeg://dev/settings"), Some(DevCommand::Settings));
+        assert_eq!(dev_command("codeg://dev/compose?text=%E7%9C%8B%20%40ma"), Some(DevCommand::Compose("看 @ma".into())));
+        assert_eq!(dev_command("codeg://dev/mention?index=1"), Some(DevCommand::Mention(1)));
         assert_eq!(dev_command("codeg://dev/tools?group=feedback"), Some(DevCommand::Tools { group: "feedback".into(), on: true }));
         assert_eq!(dev_command("codeg://dev/tools?group=ask&on=0"), Some(DevCommand::Tools { group: "ask".into(), on: false }));
         assert_eq!(

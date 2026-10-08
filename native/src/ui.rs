@@ -1185,6 +1185,8 @@ impl Shell {
             DevCommand::Search(_) => "search",
             DevCommand::Answer { .. } => "answer",
             DevCommand::Tools { .. } => "tools",
+            DevCommand::Compose(_) => "compose",
+            DevCommand::Mention(_) => "mention",
             DevCommand::Settings => "settings",
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
@@ -1247,6 +1249,22 @@ impl Shell {
                 if let (Some(view), Some(group)) = (&self.tools_setting, tools_setting::Group::parse(&group)) {
                     view.update(cx, |view, cx| view.set_group(group, on, cx));
                 }
+            }
+            DevCommand::Compose(text) => {
+                let (window, view) = (self.window, self.front_conversation());
+                cx.spawn(async move |_, cx| {
+                    let Some(view) = view else { return };
+                    let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.compose(text, window, cx)));
+                })
+                .detach();
+            }
+            DevCommand::Mention(index) => {
+                let (window, view) = (self.window, self.front_conversation());
+                cx.spawn(async move |_, cx| {
+                    let Some(view) = view else { return };
+                    let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.pick_mention(index, window, cx)));
+                })
+                .detach();
             }
             DevCommand::Settings => self.toggle_settings(cx),
             DevCommand::Font { slot, family, size } => {

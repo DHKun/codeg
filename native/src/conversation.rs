@@ -18,7 +18,7 @@ use codeg_lib::acp::EventEnvelope;
 use codeg_lib::models::message::{ContentBlock, MessageTurn, TurnRole};
 use codeg_lib::models::AgentType;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, Theme};
@@ -26,6 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::asking::Asking;
+use crate::attach::{self, FileRef};
 use crate::core::{Attached, ConnectError, Core, Selector};
 use crate::i18n::Catalog;
 use crate::live::{selected_name, Delegation, DelegationOutcome, Live};
@@ -200,11 +201,43 @@ enum Incoming {
     Closed,
 }
 
-/// A prompt on its way out: what was typed, and the images attached to it.
+/// A prompt on its way out: what was typed, and the images and files
+/// attached to it.
 #[derive(Clone, Debug, Default)]
 struct Outgoing {
     text: String,
     images: Vec<Arc<Image>>,
+    files: Vec<FileRef>,
+}
+
+/// How many files an `@` offers at once.
+const MENTION_CHOICES: usize = 8;
+
+/// The files offered for the `@name` being typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mention {
+    /// Where the `@` is in the composer's text, and where the cursor is.
+    at: usize,
+    cursor: usize,
+    /// Paths from the conversation's folder, best first.
+    choices: Vec<String>,
+    /// The one Enter takes.
+    chosen: usize,
+}
+
+/// A file that goes, or went, with a prompt: its name in a small frame.
+fn file_chip(file: &FileRef, theme: &Theme) -> impl IntoElement {
+    h_flex()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .text_xs()
+        .child(div().text_color(theme.muted_foreground).child("@"))
+        .child(file.name.clone())
 }
 
 /// The assistant text being streamed, parsed as it grows instead of from
@@ -298,6 +331,14 @@ pub struct ConversationView {
     connection: Option<Connection>,
     /// Images waiting to go out with the next prompt.
     attachments: Vec<Arc<Image>>,
+    /// Files that go with the next prompt, as links to them.
+    files: Vec<FileRef>,
+    /// What an `@` being typed offers. `None` when none is being typed.
+    mention: Option<Mention>,
+    /// The folder's files, read the first time an `@` is typed and again
+    /// after each turn (an agent may have added some).
+    folder_files: Option<Rc<Vec<String>>>,
+    folder_files_asked: bool,
     /// Sent before the session was up; goes out as soon as it is.
     queued: Option<Outgoing>,
     /// A prompt that could not be sent after all, on its way back into the
@@ -348,10 +389,17 @@ impl ConversationView {
             TextareaState::new(window, cx).placeholder(placeholder).auto_grow(2, 10).submit_on_enter(true)
         });
         // Enter sends; Shift+Enter is a new line, which the input handles.
-        let on_enter = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = event {
-                this.send(window, cx);
-            }
+        let on_enter = cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
+            // With files offered for an `@`, Enter takes the chosen one.
+            InputEvent::PressEnter { shift: false, .. } => match this.mention.as_ref().filter(|mention| !mention.choices.is_empty()) {
+                Some(mention) => {
+                    let chosen = mention.chosen;
+                    this.pick_mention(chosen, window, cx);
+                }
+                None => this.send(window, cx),
+            },
+            InputEvent::Change => this.sync_mention(cx),
+            _ => {}
         });
         composer.update(cx, |state, cx| state.focus(window, cx));
         let starts_new = subject.conversation_id.is_none();
@@ -370,6 +418,10 @@ impl ConversationView {
             phase: Phase::Idle,
             connection: None,
             attachments: Vec::new(),
+            files: Vec::new(),
+            mention: None,
+            folder_files: None,
+            folder_files_asked: false,
             queued: None,
             returned: None,
             failure: None,
@@ -535,10 +587,11 @@ impl ConversationView {
         // While the agent works, and if it was given the tool to look for
         // notes: what is typed is a note for it, picked up at its next look
         // without stopping what it is doing.
-        if self.live.turn_active && self.live.takes_notes && !text.is_empty() && self.attachments.is_empty() {
+        let bare = self.attachments.is_empty() && self.files.is_empty();
+        if self.live.turn_active && self.live.takes_notes && !text.is_empty() && bare {
             return self.leave_note(text, cx);
         }
-        if (text.is_empty() && self.attachments.is_empty()) || self.is_busy() {
+        if (text.is_empty() && bare) || self.is_busy() {
             return false;
         }
         if !self.attachments.is_empty() && self.live.accepts_images == Some(false) {
@@ -551,7 +604,8 @@ impl ConversationView {
             cx.notify();
             return false;
         }
-        let outgoing = Outgoing { text, images: std::mem::take(&mut self.attachments) };
+        let outgoing = Outgoing { text, images: std::mem::take(&mut self.attachments), files: std::mem::take(&mut self.files) };
+        self.mention = None;
         self.failure = None;
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
@@ -651,16 +705,145 @@ impl ConversationView {
     /// are attached by reference, which this build does not do yet.
     pub fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            // A picture goes along as the picture; anything else that is
+            // there, as a link to it for the agent to read with its own tools.
             let read = cx.background_executor().spawn(async move {
-                paths.iter().filter_map(|path| picture::from_file(path)).collect::<Vec<_>>()
+                let mut images = Vec::new();
+                let mut files = Vec::new();
+                for path in &paths {
+                    match picture::from_file(path) {
+                        Some(image) => images.push(image),
+                        None if path.exists() => files.push(FileRef::of(path)),
+                        None => {}
+                    }
+                }
+                (images, files)
             });
-            let images = read.await;
+            let (images, files) = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.attachments.extend(images);
+                for file in files {
+                    this.attach_file(file);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// A file goes with the next prompt, once however often it is added.
+    fn attach_file(&mut self, file: FileRef) {
+        if !self.files.iter().any(|attached| attached.uri == file.uri) {
+            self.files.push(file);
+        }
+    }
+
+    /// The names of the files that go with the next prompt.
+    pub fn attached_files(&self) -> Vec<String> {
+        self.files.iter().map(|file| file.name.clone()).collect()
+    }
+
+    // ---- `@`: a file of the folder, by name --------------------------------
+
+    /// The files an `@` being typed offers, and which of them Enter takes.
+    pub fn mention_choices(&self) -> Option<(Vec<String>, usize)> {
+        self.mention.as_ref().map(|mention| (mention.choices.clone(), mention.chosen))
+    }
+
+    /// Whether the folder's files have been read for `@`.
+    pub fn knows_folder_files(&self) -> bool {
+        self.folder_files.is_some()
+    }
+
+    /// After the composer's text or cursor changed: is an `@name` being typed?
+    fn sync_mention(&mut self, cx: &mut Context<Self>) {
+        let (text, cursor) = {
+            let composer = self.composer.read(cx);
+            (composer.value().to_string(), composer.cursor())
+        };
+        let Some((at, query)) = attach::mention_at(&text, cursor) else {
+            if self.mention.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        self.read_folder_files(cx);
+        let choices: Vec<String> = match &self.folder_files {
+            Some(files) => attach::matching(files, query, MENTION_CHOICES).into_iter().map(str::to_string).collect(),
+            None => Vec::new(),
+        };
+        let chosen = self.mention.as_ref().map_or(0, |mention| mention.chosen).min(choices.len().saturating_sub(1));
+        self.mention = Some(Mention { at, cursor, choices, chosen });
+        cx.notify();
+    }
+
+    /// Read the folder's files for `@`, once.
+    fn read_folder_files(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.subject.working_dir.clone().filter(|_| !self.folder_files_asked) else { return };
+        self.folder_files_asked = true;
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let core = core.clone();
+                async move { core.workspace_files(root).await }
+            });
+            let files = match read.await {
+                Ok(Ok(files)) => files,
+                _ => Vec::new(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                tracing::info!("[native] folder files for @: {}", files.len());
+                this.folder_files = Some(Rc::new(files));
+                // Whatever was typed meanwhile is met with them now.
+                this.sync_mention(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn offers_files(&self) -> bool {
+        self.mention.as_ref().is_some_and(|mention| !mention.choices.is_empty())
+    }
+
+    /// Put `text` in the composer as if it had been typed, the cursor after
+    /// it. (For the smoke test, which has no keyboard.)
+    pub fn compose(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let end = text.len();
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(text, window, cx);
+            composer.set_selected_range(end..end, cx);
+        });
+        self.sync_mention(cx);
+    }
+
+    /// Move the choice Enter takes, up or down the list.
+    pub fn move_mention(&mut self, by: isize, cx: &mut Context<Self>) {
+        if let Some(mention) = self.mention.as_mut().filter(|mention| !mention.choices.is_empty()) {
+            let count = mention.choices.len() as isize;
+            mention.chosen = (mention.chosen as isize + by).rem_euclid(count) as usize;
+            cx.notify();
+        }
+    }
+
+    /// Take a file the `@` offers: it goes with the prompt, and what was
+    /// typed of its name becomes its path, so the sentence still reads.
+    pub fn pick_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mention) = self.mention.take() else { return };
+        let (Some(path), Some(root)) = (mention.choices.get(index), self.subject.working_dir.clone()) else { return };
+        self.attach_file(FileRef::of(&std::path::Path::new(&root).join(path.trim_end_matches('/'))));
+        let written = format!("@{path} ");
+        self.composer.update(cx, |composer, cx| {
+            composer.set_selected_range(mention.at..mention.cursor, cx);
+            composer.replace(written, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Stop offering files for the `@` being typed.
+    pub fn dismiss_mention(&mut self, cx: &mut Context<Self>) {
+        if self.mention.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Ask for image files to attach.
@@ -904,6 +1087,8 @@ impl ConversationView {
         }
         if was_active && !self.live.turn_active {
             cx.emit(ConversationEvent::Settled);
+            // The agent may have made or removed files: the next `@` looks again.
+            self.folder_files_asked = false;
         }
         let handed_on = self.live.delegations();
         let counts = (handed_on.len(), handed_on.iter().filter(|delegation| delegation.outcome.is_some()).count());
@@ -1010,6 +1195,7 @@ impl ConversationView {
         let core = self.core.clone();
         let (folder, conversation) = (self.subject.folder_id, self.subject.conversation_id);
         let mut blocks: Vec<PromptInputBlock> = outgoing.images.iter().map(|image| picture::to_block(image)).collect();
+        blocks.extend(outgoing.files.iter().map(FileRef::to_block));
         if !outgoing.text.is_empty() {
             blocks.push(PromptInputBlock::Text { text: outgoing.text });
         }
@@ -1268,20 +1454,28 @@ impl ConversationView {
         let streaming = self.stream.as_ref().filter(|stream| index >= stored && stream.at == index - stored);
         let theme = cx.theme();
         let body = match item {
-            Item::User { text, images } => v_flex()
-                .gap_1()
-                .p_3()
-                .rounded_lg()
-                .bg(theme.accent)
-                // What the user typed, as typed: line breaks kept, Markdown
-                // syntax not interpreted.
-                .when(!images.is_empty(), |bubble| {
-                    bubble.child(h_flex().gap_2().flex_wrap().children(
-                        images.iter().map(|image| img(image.clone()).max_h(px(200.)).max_w(px(360.)).rounded_md()),
-                    ))
-                })
-                .when(!text.is_empty(), |bubble| bubble.child(div().child(text.clone())))
-                .into_any_element(),
+            Item::User { text, images } => {
+                // The files that went with it come back inside its text, as
+                // links: shown as what they are, beside what was typed.
+                let (typed, files) = attach::split_references(text);
+                v_flex()
+                    .gap_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme.accent)
+                    .when(!images.is_empty(), |bubble| {
+                        bubble.child(h_flex().gap_2().flex_wrap().children(
+                            images.iter().map(|image| img(image.clone()).max_h(px(200.)).max_w(px(360.)).rounded_md()),
+                        ))
+                    })
+                    .when(!files.is_empty(), |bubble| {
+                        bubble.child(h_flex().gap_2().flex_wrap().children(files.into_iter().map(|file| file_chip(&file, theme))))
+                    })
+                    // What the user typed, as typed: line breaks kept,
+                    // Markdown syntax not interpreted.
+                    .when(!typed.is_empty(), |bubble| bubble.child(div().child(typed)))
+                    .into_any_element()
+            }
             Item::Assistant { markdown } => {
                 let view = match streaming {
                     Some(stream) => TextView::new(&stream.view),
@@ -1586,6 +1780,54 @@ impl ConversationView {
                         ),
                 )
                 .child(h_flex().gap_2().flex_wrap().children(options))
+                .into_any_element(),
+        )
+    }
+
+    /// The files offered for the `@name` being typed, above the composer.
+    fn render_mention(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mention = self.mention.as_ref()?;
+        let theme = cx.theme();
+        if mention.choices.is_empty() {
+            // Nothing to offer yet, or nothing like it: said only once the folder has been read.
+            return self.folder_files.is_some().then(|| {
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(self.t("Folder.sidebar.noConversationsFound"))
+                    .into_any_element()
+            });
+        }
+        let rows = mention.choices.iter().enumerate().map(|(index, path)| {
+            let (folder, name) = match path.trim_end_matches('/').rsplit_once('/') {
+                Some((folder, name)) => (Some(folder.to_string()), name.to_string()),
+                None => (None, path.trim_end_matches('/').to_string()),
+            };
+            let name = if path.ends_with('/') { format!("{name}/") } else { name };
+            h_flex()
+                .id(("mention", index))
+                .test_support()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(index == mention.chosen, |row| row.bg(theme.accent))
+                .hover(|row| row.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_mention(index, window, cx)))
+                .child(div().flex_none().text_sm().child(name))
+                .children(folder.map(|folder| div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(folder)))
+        });
+        Some(
+            v_flex()
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .children(rows)
                 .into_any_element(),
         )
     }
@@ -2018,13 +2260,53 @@ impl ConversationView {
                     },
                 )))
             })
+            .when(!self.files.is_empty(), |column| {
+                column.child(h_flex().gap_2().flex_wrap().children(self.files.iter().enumerate().map(|(index, file)| {
+                    h_flex().items_center().child(file_chip(file, cx.theme())).child(
+                        div().id(SharedString::from(format!("file-remove-{index}"))).test_support().child(
+                            Button::new(("file-remove", index)).ghost().xsmall().label("×").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if index < this.files.len() {
+                                        this.files.remove(index);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        ),
+                    )
+                })))
+            })
+            .children(self.render_mention(cx))
             .child(
                 div()
                     .id("composer")
                     .test_support()
-                    // Image files dragged in from a file manager.
+                    // Files dragged in from a file manager.
                     .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
                         this.attach_files(dropped.paths().to_vec(), cx);
+                    }))
+                    // While files are offered for an `@`, the arrows move
+                    // through them, Tab takes one and Escape puts the list
+                    // away. The box has these keys bound to actions of its
+                    // own, which are taken here on their way to it; with
+                    // nothing offered they go on to the box as ever.
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| match this.offers_files() {
+                        true => this.move_mention(1, cx),
+                        false => cx.propagate(),
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| match this.offers_files() {
+                        true => this.move_mention(-1, cx),
+                        false => cx.propagate(),
+                    }))
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        match this.mention.as_ref().filter(|mention| !mention.choices.is_empty()).map(|mention| mention.chosen) {
+                            Some(chosen) => this.pick_mention(chosen, window, cx),
+                            None => cx.propagate(),
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Escape, _, cx| match this.mention.is_some() {
+                        true => this.dismiss_mention(cx),
+                        false => cx.propagate(),
                     }))
                     .child(Textarea::new(&self.composer).on_paste({
                         let view = cx.entity().downgrade();
@@ -2075,9 +2357,11 @@ impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A prompt that could not be sent goes back where it was typed, in
         // front of whatever has been typed since.
-        if let Some(Outgoing { text, mut images }) = self.returned.take() {
+        if let Some(Outgoing { text, mut images, mut files }) = self.returned.take() {
             images.append(&mut self.attachments);
             self.attachments = images;
+            files.append(&mut self.files);
+            self.files = files;
             self.composer.update(cx, |state, cx| {
                 let typed = state.value().to_string();
                 let both = if typed.trim().is_empty() { text } else { format!("{text}\n{typed}") };

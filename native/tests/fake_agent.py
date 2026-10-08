@@ -17,7 +17,7 @@ It offers one selector, a model with two values, and a prompt containing
 one tool of each common kind (a command, a read, a search, an edit) without
 asking, to show their cards, and one containing "code" is answered with
 code blocks in two languages. A prompt with images in it is answered with
-how many there were.
+how many there were, and one with files linked to it with their names.
 
 A prompt containing "提问" uses the MCP server named `codeg-mcp` it was
 handed with the session, the way an agent's runtime does: it starts the
@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 out_lock = threading.Lock()
 replies = {}  # id of a request we sent -> queue for its response
@@ -140,6 +141,14 @@ def run_prompt(request_id, params):
     pictures = [block for block in params.get("prompt", []) if block.get("type") == "image"]
     if pictures:
         text(session, f"收到 {len(pictures)} 张图片（{pictures[0].get('mimeType')}）")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    links = [block for block in params.get("prompt", []) if block.get("type") == "resource_link"]
+    if links:
+        named = "、".join(block.get("name", "") for block in links)
+        there = sum(1 for block in links if os.path.exists(urllib.parse.unquote(block.get("uri", "")[len("file://"):])))
+        text(session, f"收到 {len(links)} 个文件：{named}（{there} 个读得到）")
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return

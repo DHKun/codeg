@@ -781,6 +781,25 @@ impl Core {
         codeg_lib::commands::folders::git_rollback_file(root, file).await.map_err(|error| error.to_string())
     }
 
+    /// Every file and directory under `root` that a search of the folder
+    /// should find, as paths from `root`: what its ignore files leave out
+    /// (`node_modules`, `target`, …) is left out. Directories end in `/`.
+    pub async fn workspace_files(&self, root: String) -> Result<Vec<String>, String> {
+        use codeg_lib::commands::folders::WorkspaceEntryKind;
+        codeg_lib::commands::folders::list_workspace_files(root)
+            .await
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| match entry.kind {
+                        WorkspaceEntryKind::Dir => format!("{}/", entry.path),
+                        WorkspaceEntryKind::File => entry.path,
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+
     /// What is directly in the directory at `dir`, as `(name, is a
     /// directory)`, in the core's order and without what the core leaves
     /// out of its file tree (`.git` and the like). A link to a directory

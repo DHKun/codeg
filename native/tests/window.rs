@@ -196,6 +196,58 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     assert_eq!(view.update(cx, |view, _| view.attachment_count()), 0, "sent, so no longer waiting");
     until(cx, &view, "the image turn to be over", |view| !view.is_busy());
 
+    // Files of the folder go along as links to them. Typing `@` and the
+    // start of a name offers the folder's files; Enter takes the one chosen
+    // instead of sending.
+    std::fs::create_dir_all(sandbox.workspace.join("src")).unwrap();
+    std::fs::create_dir_all(sandbox.workspace.join("docs")).unwrap();
+    std::fs::write(sandbox.workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(sandbox.workspace.join("src/remain.rs"), "// 剩下的\n").unwrap();
+    std::fs::write(sandbox.workspace.join("docs/笔记 (1).md"), "# 笔记\n").unwrap();
+    let sent_before = view.update(cx, |view, _| view.transcript().len());
+    drive(cx, window, |window, cx| {
+        window.click("composer", cx);
+        window.input("看 @ma", cx);
+    });
+    until(cx, &view, "the folder's files to be offered", |view| view.mention_choices().is_some_and(|(choices, _)| !choices.is_empty()));
+    assert_eq!(
+        view.update(cx, |view, _| view.mention_choices()),
+        Some((vec!["src/main.rs".to_string(), "src/remain.rs".to_string()], 0)),
+        "a name that begins with it before one that has it inside"
+    );
+    // The arrows move through them and come round.
+    drive(cx, window, |window, cx| window.press("down", cx));
+    assert_eq!(view.update(cx, |view, _| view.mention_choices().map(|(_, chosen)| chosen)), Some(1));
+    drive(cx, window, |window, cx| window.press("down", cx));
+    assert_eq!(view.update(cx, |view, _| view.mention_choices().map(|(_, chosen)| chosen)), Some(0));
+    drive(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(view.update(cx, |view, _| view.attached_files()), ["main.rs"]);
+    assert_eq!(view.update(cx, |view, _| view.mention_choices()), None, "taken, so no longer offered");
+    assert_eq!(view.update(cx, |view, _| view.transcript().len()), sent_before, "Enter took the file; nothing was sent");
+
+    // One with a name that needs care is dropped in; the same file twice is one file.
+    let odd = sandbox.workspace.join("docs/笔记 (1).md");
+    view.update(cx, |view, cx| view.attach_files(vec![odd.clone(), odd.clone(), sandbox.workspace.join("no-such-file")], cx));
+    until(cx, &view, "the dropped file", |view| view.attached_files().len() == 2);
+    assert_eq!(view.update(cx, |view, _| view.attached_files()), ["main.rs", "笔记 (1).md"]);
+    drive(cx, window, |window, cx| {
+        window.input("和笔记", cx);
+        window.press("enter", cx);
+    });
+    until(cx, &view, "the agent to get the files", |view| {
+        view.transcript().last() == Some(&said("收到 2 个文件：main.rs、笔记 (1).md（2 个读得到）"))
+    });
+    // The message shows what was typed, with the path the `@` became, and the files beside it.
+    let transcript = view.update(cx, |view, _| view.transcript());
+    let Item::User { text, .. } = &transcript[transcript.len() - 2] else { panic!("the prompt: {transcript:?}") };
+    let (typed, files) = codeg_native::attach::split_references(text);
+    assert_eq!(typed, "看 @src/main.rs 和笔记");
+    assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["main.rs", "笔记 (1).md"]);
+    assert_eq!(codeg_native::attach::path_of(&files[1].uri), Some(odd));
+    assert!(view.update(cx, |view, _| view.attached_files()).is_empty(), "sent, so no longer waiting");
+    drive(cx, window, |_, _| {});
+    until(cx, &view, "the files turn to be over", |view| !view.is_busy());
+
     // Closing the window closes the session, and with it the agent.
     drop(view);
     cx.update_window(window, |_, window, _| window.remove_window()).expect("close the window");

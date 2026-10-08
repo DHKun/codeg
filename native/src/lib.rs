@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod asking;
+pub mod attach;
 pub mod changes;
 pub mod conversation;
 pub mod core;
