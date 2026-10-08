@@ -828,6 +828,11 @@ impl ConversationView {
         self.mention.as_ref().is_some_and(|mention| !mention.choices.is_empty())
     }
 
+    /// Put the keyboard in the composer.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     /// Put `text` in the composer as if it had been typed, the cursor after
     /// it. (For the smoke test, which has no keyboard.)
     pub fn compose(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {

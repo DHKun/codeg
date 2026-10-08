@@ -15,6 +15,7 @@ pub mod fonts;
 pub mod guard;
 pub mod i18n;
 pub mod instance;
+pub mod keys;
 pub mod link;
 pub mod live;
 pub mod picture;

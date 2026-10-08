@@ -29,7 +29,8 @@ use gpui_kit::*;
 use crate::agents::{AgentsView, Progress};
 use crate::changes::ChangesView;
 use crate::files::FilesView;
-use crate::fonts::{self, Fonts, FontsView};
+use crate::fonts::{self, FontsView};
+use crate::keys;
 use crate::shell_setting::ShellSettingView;
 use crate::tools_setting::{self, ToolsSettingView};
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
@@ -81,6 +82,11 @@ enum Page {
     Settings,
 }
 
+/// The main window the application's keys act on: the one made last.
+struct Front(WeakEntity<Shell>, AnyWindowHandle);
+
+impl Global for Front {}
+
 /// What stands beside the conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -111,9 +117,20 @@ pub struct Shell {
     /// The part of the settings page that says which of the companion's
     /// tools agents are given.
     tools_setting: Option<Entity<ToolsSettingView>>,
-    /// The fonts in force, and the part of the settings page that chooses them.
-    fonts: Fonts,
+    /// The part of the settings page that chooses the fonts.
     fonts_view: Option<Entity<FontsView>>,
+    /// What has the keyboard when nothing inside the window does, so that
+    /// the window's keys still work.
+    focus: FocusHandle,
+    /// The tab in front changed: its composer is to get the keyboard once
+    /// its view is there. (Left with the view that went out of sight, the
+    /// keyboard would be nowhere in the window, and the window's keys dead.)
+    focus_front: bool,
+    /// The list of conversations is put away, the page has the whole window.
+    sidebar_hidden: bool,
+    /// The panel beside the conversation that was last shown, for the key
+    /// that brings it back.
+    last_side: Side,
     status: Status,
     page: Page,
     sidebar: Sidebar,
@@ -198,6 +215,7 @@ impl Shell {
             };
             let _ = this.update_in(cx, |this, window, cx| this.core_booted(booted, window, cx));
         });
+        Self::take_keys(window, cx);
         // The system's light or dark setting, until the stored preference is known.
         Theme::sync_system_appearance(Some(window), cx);
         let appearance_watch = cx.observe_window_appearance(window, |this, window, cx| {
@@ -235,8 +253,11 @@ impl Shell {
             agents: None,
             shell_setting: None,
             tools_setting: None,
-            fonts: Fonts::default(),
             fonts_view: None,
+            focus: cx.focus_handle(),
+            focus_front: false,
+            sidebar_hidden: false,
+            last_side: Side::Files,
             sidebar: Sidebar::default(),
             rows: Vec::new(),
             collapsed: HashSet::new(),
@@ -306,7 +327,7 @@ impl Shell {
             if let Ok((language, appearance, chosen, (tabs, version))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.apply_language(language, window, cx);
-                    this.fonts = chosen;
+                    fonts::apply(&chosen, cx);
                     this.apply_appearance(appearance, window, cx);
                     this.tabs_version = version;
                     this.restore = Some(tabs);
@@ -405,6 +426,133 @@ impl Shell {
         .detach();
     }
 
+    // ---- the window's keys -------------------------------------------------
+
+    /// Put the list of conversations away, or bring it back.
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        cx.notify();
+    }
+
+    pub fn is_sidebar_hidden(&self) -> bool {
+        self.sidebar_hidden
+    }
+
+    /// Bring back the panel beside the conversation that was last shown,
+    /// or put away the one that is.
+    pub fn toggle_side_panel(&mut self, cx: &mut Context<Self>) {
+        match self.side.unwrap_or(self.last_side) {
+            Side::Changes => self.toggle_changes(cx),
+            Side::Files => self.toggle_files(cx),
+        }
+    }
+
+    /// Which panel stands beside the conversation.
+    pub fn side_panel(&self) -> Option<Side> {
+        self.side
+    }
+
+    /// A new conversation where the one in front is, or in the folder
+    /// opened last when none is.
+    pub fn new_conversation_here(&mut self, cx: &mut Context<Self>) {
+        let front = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
+        let recent = self.sidebar.folders.iter().filter(|folder| folder.kind != FolderKind::Chat).max_by_key(|folder| folder.last_opened_at);
+        if let Some(folder) = front.or(recent.map(|folder| folder.id)) {
+            self.new_conversation(folder, None, cx);
+        }
+    }
+
+    /// The tab after the one in front, or before it, coming round at the ends.
+    pub fn step_tab(&mut self, by: isize, cx: &mut Context<Self>) {
+        let count = self.tabs.len() as isize;
+        if let Some(front) = self.tabs.active().filter(|_| count > 1) {
+            self.activate_tab((front as isize + by).rem_euclid(count) as usize, cx);
+        }
+    }
+
+    /// The tab at this place, counted from one; nothing when there is none.
+    pub fn switch_tab(&mut self, place: usize, cx: &mut Context<Self>) {
+        if place >= 1 && place <= self.tabs.len() {
+            self.activate_tab(place - 1, cx);
+        }
+    }
+
+    pub fn front_tab(&self) -> Option<usize> {
+        self.tabs.active()
+    }
+
+    /// Put the keyboard in the box that searches the conversations.
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_hidden = false;
+        self.page = Page::Conversations;
+        self.search.update(cx, |search, cx| search.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Have the application hand the window's keys to the main window.
+    ///
+    /// Handled by the application, not by an element of the window: see
+    /// `keys.rs`. The handlers are set up once; which window they act on is
+    /// whichever was made last.
+    fn take_keys(window: &mut Window, cx: &mut Context<Self>) {
+        let first = !cx.has_global::<Front>();
+        cx.set_global(Front(cx.weak_entity(), window.window_handle()));
+        if !first {
+            return;
+        }
+        keys::bind(cx);
+        fn on<A: Action>(cx: &mut App, act: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + Clone + 'static) {
+            cx.on_action(move |_: &A, cx| {
+                let Some((shell, window)) = cx.try_global::<Front>().map(|front| (front.0.clone(), front.1)) else { return };
+                let act = act.clone();
+                // Once the key has been dealt with: the window is busy with it now.
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = shell.update(cx, |shell, cx| act(shell, window, cx));
+                    });
+                });
+            });
+        }
+        on::<keys::FocusSearch>(cx, |this, window, cx| this.focus_search(window, cx));
+        on::<keys::ToggleSidebar>(cx, |this, _, cx| this.toggle_sidebar(cx));
+        on::<keys::ToggleTerminal>(cx, |this, _, cx| this.toggle_terminal(cx));
+        on::<keys::NewTerminal>(cx, |this, _, cx| this.new_terminal(None, cx));
+        on::<keys::CloseTerminal>(cx, |this, _, cx| {
+            let front = this.front_terminal;
+            this.close_terminal(front, cx);
+        });
+        on::<keys::ToggleSidePanel>(cx, |this, _, cx| this.toggle_side_panel(cx));
+        on::<keys::NewConversation>(cx, |this, _, cx| this.new_conversation_here(cx));
+        on::<keys::OpenFolder>(cx, |this, _, cx| this.choose_folder(cx));
+        on::<keys::OpenSettings>(cx, |this, _, cx| this.toggle_settings(cx));
+        on::<keys::CloseTab>(cx, |this, _, cx| {
+            if let Some(front) = this.tabs.active().filter(|_| this.page == Page::Conversations) {
+                this.close_tab(front, cx);
+            }
+        });
+        on::<keys::NextTab>(cx, |this, _, cx| this.step_tab(1, cx));
+        on::<keys::PreviousTab>(cx, |this, _, cx| this.step_tab(-1, cx));
+        on::<keys::SwitchTab1>(cx, |this, _, cx| this.switch_tab(1, cx));
+        on::<keys::SwitchTab2>(cx, |this, _, cx| this.switch_tab(2, cx));
+        on::<keys::SwitchTab3>(cx, |this, _, cx| this.switch_tab(3, cx));
+        on::<keys::SwitchTab4>(cx, |this, _, cx| this.switch_tab(4, cx));
+        on::<keys::SwitchTab5>(cx, |this, _, cx| this.switch_tab(5, cx));
+        on::<keys::SwitchTab6>(cx, |this, _, cx| this.switch_tab(6, cx));
+        on::<keys::SwitchTab7>(cx, |this, _, cx| this.switch_tab(7, cx));
+        on::<keys::SwitchTab8>(cx, |this, _, cx| this.switch_tab(8, cx));
+        on::<keys::SwitchTab9>(cx, |this, _, cx| this.switch_tab(9, cx));
+        on::<keys::ZoomIn>(cx, |this, _, cx| this.zoom(Some(1.), cx));
+        on::<keys::ZoomOut>(cx, |this, _, cx| this.zoom(Some(-1.), cx));
+        on::<keys::ZoomReset>(cx, |this, _, cx| this.zoom(None, cx));
+    }
+
+    /// The whole interface larger or smaller, or back to its own size.
+    fn zoom(&mut self, by: Option<f32>, cx: &mut Context<Self>) {
+        if let Some(core) = self.core.clone() {
+            fonts::zoom(&core, cx, by);
+        }
+    }
+
     /// Show the settings page, or go back to the conversations.
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.page = if self.page == Page::Settings { Page::Conversations } else { Page::Settings };
@@ -422,11 +570,8 @@ impl Shell {
                 let Some(core) = core else { return };
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
-                    let chosen = this.read_with(cx, |this, _| this.fonts.clone()).unwrap_or_default();
-                    let fonts_view = cx.new(|cx| FontsView::new(core, catalog, chosen, window, cx));
+                    let fonts_view = cx.new(|cx| FontsView::new(core, catalog, window, cx));
                     let _ = this.update(cx, |this, cx| {
-                        // What is chosen on the page is what a change of theme puts back.
-                        cx.observe(&fonts_view, |this, view, cx| this.fonts = view.read(cx).fonts().clone()).detach();
                         this.shell_setting = Some(view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
@@ -561,6 +706,7 @@ impl Shell {
     /// set.
     fn tabs_changed(&mut self, cx: &mut Context<Self>) {
         self.closing = None;
+        self.focus_front = true;
         self.fill_front_tab_soon(cx);
         self.save_tabs(cx);
         self.sync_side(false, cx);
@@ -609,6 +755,12 @@ impl Shell {
         for (index, tab) in self.tabs.tabs().iter().enumerate() {
             if let Some(view) = &tab.content {
                 view.update(cx, |view, _| view.set_visible(index == front));
+            }
+        }
+        if std::mem::take(&mut self.focus_front) {
+            match self.tabs.tabs().get(front).and_then(|tab| tab.content.clone()) {
+                Some(view) => view.update(cx, |view, cx| view.focus(window, cx)),
+                None => window.focus(&self.focus, cx),
             }
         }
     }
@@ -874,6 +1026,7 @@ impl Shell {
     /// Show or hide the panel of what changed in the front conversation's folder.
     pub fn toggle_changes(&mut self, cx: &mut Context<Self>) {
         self.side = (self.side != Some(Side::Changes)).then_some(Side::Changes);
+        self.last_side = Side::Changes;
         if self.side.is_some() && self.changes.is_none() {
             // Making the panel takes the window (it has a box to type in).
             let (window, core, catalog) = (self.window, self.core.clone(), self.catalog.clone());
@@ -899,6 +1052,7 @@ impl Shell {
     /// folder. It takes the place of the changes panel, and gives it back.
     pub fn toggle_files(&mut self, cx: &mut Context<Self>) {
         self.side = (self.side != Some(Side::Files)).then_some(Side::Files);
+        self.last_side = Side::Files;
         if self.side.is_some() && self.files.is_none() {
             // Making the panel takes the window (it has an editor in it).
             let (window, core, catalog) = (self.window, self.core.clone(), self.catalog.clone());
@@ -1471,8 +1625,9 @@ impl Shell {
             Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
         }
         // A theme may name fonts of its own: the user's choice goes over them.
-        if self.fonts != Fonts::default() {
-            self.fonts = fonts::apply(&self.fonts, cx);
+        let chosen = fonts::current(cx);
+        if chosen != fonts::Fonts::default() {
+            fonts::apply(&chosen, cx);
         }
         cx.notify();
     }
@@ -1980,35 +2135,34 @@ impl Render for Shell {
                 .into_any_element(),
             None => page,
         };
+        // Nothing inside has the keyboard (a click on empty ground, a
+        // control that went away): the window takes it, so its keys go on working.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        let main = if self.terminal_shown && !self.terminals.is_empty() {
+            // The page above, the terminals under it, the line between them movable.
+            v_resizable("main-vertical")
+                .child(resizable_panel().child(div().size_full().overflow_hidden().child(page)))
+                .child(resizable_panel().size(px(280.)).size_range(px(120.)..px(900.)).child(self.render_terminal_panel(cx)))
+                .into_any_element()
+        } else {
+            div().size_full().overflow_hidden().child(page).into_any_element()
+        };
+        let body = if self.sidebar_hidden {
+            main
+        } else {
+            h_resizable("main-split")
+                .child(resizable_panel().size(px(300.)).size_range(px(200.)..px(520.)).child(self.render_sidebar(cx)))
+                .child(main)
+                .into_any_element()
+        };
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("main-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(300.))
-                                .size_range(px(200.)..px(520.))
-                                .child(self.render_sidebar(cx)),
-                        )
-                        .child(if self.terminal_shown && !self.terminals.is_empty() {
-                            // The page above, the terminals under it, the line between them movable.
-                            v_resizable("main-vertical")
-                                .child(resizable_panel().child(div().size_full().overflow_hidden().child(page)))
-                                .child(
-                                    resizable_panel()
-                                        .size(px(280.))
-                                        .size_range(px(120.)..px(900.))
-                                        .child(self.render_terminal_panel(cx)),
-                                )
-                                .into_any_element()
-                        } else {
-                            div().size_full().overflow_hidden().child(page).into_any_element()
-                        }),
-                ),
-            )
+            .track_focus(&self.focus)
+            .child(div().flex_1().min_h_0().child(body))
             .child(self.render_status_bar(cx))
     }
 }
@@ -2202,7 +2356,7 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{flatten, Booted, Launch, Row, Shell};
+    use super::{flatten, Booted, Launch, Page, Row, Shell, Side};
     use crate::core::Core;
     use codeg_lib::db::service::{conversation_service, folder_service};
     use codeg_lib::models::AgentType;
@@ -2239,6 +2393,180 @@ mod tests {
             )
             .expect("open the test window")
         })
+    }
+
+    /// The window's keys, pressed as keys: with the keyboard in a
+    /// conversation they move between tabs and panels; with it in a terminal
+    /// the chords a shell uses go to the shell instead.
+    #[gpui_kit::test]
+    fn the_windows_keys_work_and_a_terminal_keeps_the_ones_a_shell_uses(cx: &mut TestAppContext) {
+        use crate::terminal::TerminalView;
+        use gpui_kit::component::ActiveTheme as _;
+        use gpui_kit::Focusable as _;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &data, &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, work.to_str().unwrap()).await.unwrap().id;
+            let mut ids = Vec::new();
+            for title in ["甲", "乙", "丙"] {
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            // A plain shell for the terminal the keys open, whatever the developer's own is.
+            core.set_terminal_shell(Some("/bin/sh".into())).await.unwrap();
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 3);
+        for id in &ids {
+            shell.update(cx, |shell, cx| shell.open_conversation(*id, cx));
+            until(cx, &shell, "the tab's view", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+        }
+        let press = |cx: &mut TestAppContext, chord: &str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(chord, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let front = |cx: &mut TestAppContext| shell.update(cx, |shell, _| shell.front_tab());
+
+        // Between tabs, round the ends, and by number.
+        assert_eq!(front(cx), Some(2));
+        press(cx, "ctrl-tab");
+        assert_eq!(front(cx), Some(0));
+        press(cx, "ctrl-shift-tab");
+        assert_eq!(front(cx), Some(2));
+        press(cx, "ctrl-2");
+        assert_eq!(front(cx), Some(1));
+        press(cx, "ctrl-9");
+        assert_eq!(front(cx), Some(1), "no ninth tab: nothing happens");
+        until(cx, &shell, "the tab's view", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+
+        // The list put away and brought back; the panel beside the conversation likewise.
+        press(cx, "ctrl-b");
+        assert!(shell.update(cx, |shell, _| shell.is_sidebar_hidden()));
+        press(cx, "ctrl-b");
+        assert!(!shell.update(cx, |shell, _| shell.is_sidebar_hidden()));
+        press(cx, "ctrl-e");
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), Some(Side::Files));
+        press(cx, "ctrl-e");
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), None);
+        shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        press(cx, "ctrl-e");
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), None);
+        press(cx, "ctrl-e");
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), Some(Side::Changes), "the one that was shown last comes back");
+        press(cx, "ctrl-e");
+
+        // The settings page and back.
+        press(cx, "ctrl-,");
+        assert!(shell.update(cx, |shell, _| shell.page == Page::Settings));
+        press(cx, "ctrl-,");
+        assert!(shell.update(cx, |shell, _| shell.page == Page::Conversations));
+
+        // The whole interface a size larger, and back.
+        let size = |cx: &mut TestAppContext| cx.update(|cx| f32::from(cx.theme().font_size));
+        let usual = size(cx);
+        press(cx, "ctrl-=");
+        press(cx, "ctrl-=");
+        assert_eq!(size(cx), usual + 2.);
+        press(cx, "ctrl--");
+        assert_eq!(size(cx), usual + 1.);
+        press(cx, "ctrl-0");
+        assert_eq!(size(cx), usual);
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert_eq!(runtime.block_on(core.fonts()).interface.size, None, "stored as it ended up");
+
+        // The box that searches the conversations takes the keyboard.
+        press(cx, "ctrl-k");
+        let searching = cx.update_window(window, |_, window, cx| shell.read(cx).search.read(cx).focus_handle(cx).is_focused(window)).unwrap();
+        assert!(searching);
+
+        // A terminal: opened by its key, and while it has the keyboard the
+        // chords a shell uses are the shell's.
+        press(cx, "ctrl-j");
+        until(cx, &shell, "the terminal", |shell| shell.terminal_shown && shell.terminals.len() == 1);
+        let terminal = shell.update(cx, |shell, _| shell.terminals[0].clone());
+        let screen = |cx: &mut TestAppContext, terminal: &Entity<TerminalView>| {
+            let snapshot = terminal.update(cx, |terminal, _| terminal.snapshot());
+            (0..snapshot.rows).map(|row| snapshot.row_text(row)).collect::<Vec<_>>().join("\n")
+        };
+        let wait_for = |cx: &mut TestAppContext, terminal: &Entity<TerminalView>, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !screen(cx, terminal).contains(what) {
+                assert!(Instant::now() < deadline, "the terminal never showed {what:?}; it shows:\n{}", screen(cx, terminal));
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(cx, &terminal, "$");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let focus = terminal.read(cx).focus_handle();
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let tabs_before = shell.update(cx, |shell, _| shell.tabs.len());
+        // Ctrl+T starts a conversation for the window; to a shell it swaps
+        // two letters, which on an empty line is nothing.
+        press(cx, "ctrl-t");
+        assert_eq!(shell.update(cx, |shell, _| shell.tabs.len()), tabs_before, "Ctrl+T started no conversation");
+        // Ctrl+W is "delete the word before the cursor" to a shell, and "close the tab" to the window.
+        cx.update_window(window, |_, window, cx| window.input("echo kept gone", cx)).unwrap();
+        press(cx, "ctrl-w");
+        assert_eq!(shell.update(cx, |shell, _| shell.tabs.len()), tabs_before, "the shell got it, not the window");
+        cx.update_window(window, |_, window, cx| {
+            window.input("word", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        wait_for(cx, &terminal, "kept word");
+        assert!(!screen(cx, &terminal).lines().any(|line| line.trim() == "kept gone"), "the word was deleted by the shell:\n{}", screen(cx, &terminal));
+
+        // With Shift they are the terminal panel's own: another terminal, and closing one.
+        press(cx, "ctrl-shift-t");
+        until(cx, &shell, "the second terminal", |shell| shell.terminals.len() == 2);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let front = shell.read(cx).terminals[shell.read(cx).front_terminal].read(cx).focus_handle();
+            window.focus(&front, cx);
+        })
+        .unwrap();
+        press(cx, "ctrl-shift-w");
+        until(cx, &shell, "one terminal again", |shell| shell.terminals.len() == 1);
+        // The key that opened the panel puts it away from inside it too.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let front = shell.read(cx).terminals[0].read(cx).focus_handle();
+            window.focus(&front, cx);
+        })
+        .unwrap();
+        press(cx, "ctrl-j");
+        assert!(!shell.update(cx, |shell, _| shell.terminal_shown));
+
+        // Back in a conversation, Ctrl+W closes its tab.
+        shell.update(cx, |shell, cx| shell.close_terminal(0, cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer", cx);
+        })
+        .unwrap();
+        press(cx, "ctrl-w");
+        assert_eq!(shell.update(cx, |shell, _| shell.tabs.len()), tabs_before - 1);
+        drop(terminal);
+        runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
     /// Tabs through the window itself: opened from the list, brought

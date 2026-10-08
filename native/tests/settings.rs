@@ -209,7 +209,7 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     // ---- fonts --------------------------------------------------------------
 
     let fonts = shell.update(cx, |shell, _| shell.fonts_view()).expect("the fonts part of the page");
-    let chosen = |cx: &mut TestAppContext| fonts.update(cx, |fonts, _| fonts.fonts().clone());
+    let chosen = |cx: &mut TestAppContext| fonts.update(cx, |fonts, cx| fonts.fonts(cx));
     let on_theme = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             let theme = cx.theme();

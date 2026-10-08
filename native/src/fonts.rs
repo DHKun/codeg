@@ -155,6 +155,40 @@ struct Defaults {
 
 impl Global for Defaults {}
 
+/// What is chosen right now, as last applied.
+struct Chosen(Fonts);
+
+impl Global for Chosen {}
+
+/// The fonts in force: what was last applied, or nothing chosen.
+pub fn current(cx: &App) -> Fonts {
+    cx.try_global::<Chosen>().map(|chosen| chosen.0.clone()).unwrap_or_default()
+}
+
+/// Change what is chosen: applied at once, and stored in the order the
+/// changes were made.
+pub fn change(core: &Arc<Core>, cx: &mut App, edit: impl FnOnce(&mut Fonts)) -> Fonts {
+    let mut fonts = current(cx);
+    edit(&mut fonts);
+    let fonts = apply(&fonts, cx);
+    let (stored, writer) = (fonts.clone(), core.clone());
+    let done = core.in_order(async move { writer.set_fonts(&stored).await });
+    cx.background_spawn(async move {
+        if let Ok(Err(error)) = done.await {
+            tracing::error!("[native] saving the fonts failed: {error}");
+        }
+    })
+    .detach();
+    fonts
+}
+
+/// The interface one pixel larger or smaller (`by`), or with `None` back
+/// to the toolkit's own size: the keys that zoom.
+pub fn zoom(core: &Arc<Core>, cx: &mut App, by: Option<f32>) {
+    let now: f32 = cx.theme().font_size.into();
+    change(core, cx, |fonts| fonts.interface.size = by.map(|by| (now + by).round().clamp(SMALLEST, LARGEST)));
+}
+
 /// The terminal's font. The toolkit's theme has one monospace font, which
 /// code takes; the terminal may have its own.
 #[derive(Clone, Debug, PartialEq)]
@@ -222,6 +256,7 @@ pub fn apply(fonts: &Fonts, cx: &mut App) -> Fonts {
         theme.mono_font_family = family(&fonts.editor, &defaults.mono_family);
         theme.mono_font_size = px(fonts.editor.size.unwrap_or(defaults.mono_size));
     });
+    cx.set_global(Chosen(fonts.clone()));
     fonts
 }
 
@@ -233,7 +268,6 @@ fn sizes_in_force(cx: &App) -> [f32; 3] {
 pub struct FontsView {
     core: Arc<Core>,
     catalog: Rc<Catalog>,
-    fonts: Fonts,
     installed: Rc<Vec<String>>,
     boxes: [Entity<InputState>; 3],
     /// The families offered for what is being typed, and in which box.
@@ -243,8 +277,9 @@ pub struct FontsView {
 }
 
 impl FontsView {
-    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, fonts: Fonts, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let installed = Rc::new(installed(cx));
+        let fonts = current(cx);
         let boxes = Slot::ALL.map(|slot| {
             let family = fonts.slot(slot).family.clone().unwrap_or_default();
             let placeholder = catalog.t("AppearanceSettings.fonts.customPlaceholder");
@@ -260,7 +295,7 @@ impl FontsView {
             .detach();
             state
         });
-        Self { core, catalog, fonts, installed, boxes, offered: None, unknown: None }
+        Self { core, catalog, installed, boxes, offered: None, unknown: None }
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
@@ -268,8 +303,10 @@ impl FontsView {
         cx.notify();
     }
 
-    pub fn fonts(&self) -> &Fonts {
-        &self.fonts
+    /// What is chosen: the one record of it, which the keys that zoom
+    /// change too.
+    pub fn fonts(&self, cx: &App) -> Fonts {
+        current(cx)
     }
 
     pub fn installed(&self) -> &[String] {
@@ -297,18 +334,12 @@ impl FontsView {
         cx.notify();
     }
 
-    fn changed(&mut self, cx: &mut Context<Self>) {
-        self.fonts = apply(&self.fonts, cx);
-        // Stored in the order the changes were made: a family and then a
-        // size, each saved on its own, once landed the other way round.
-        let (core, fonts) = (self.core.clone(), self.fonts.clone());
-        let stored = self.core.in_order(async move { core.set_fonts(&fonts).await });
-        cx.background_spawn(async move {
-            if let Ok(Err(error)) = stored.await {
-                tracing::error!("[native] saving the fonts failed: {error}");
-            }
-        })
-        .detach();
+    /// Change what is chosen. (Stored in the order the changes were made:
+    /// a family and then a size, each saved on its own, once landed the
+    /// other way round.)
+    fn edit(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Fonts)) {
+        let core = self.core.clone();
+        change(&core, cx, edit);
         cx.notify();
     }
 
@@ -334,9 +365,8 @@ impl FontsView {
         if self.boxes[slot as usize].read(cx).value().as_ref() != shown.as_str() {
             self.boxes[slot as usize].update(cx, |state, cx| state.set_value(shown, window, cx));
         }
-        if self.fonts.slot(slot).family != chosen {
-            self.fonts.slot_mut(slot).family = chosen;
-            self.changed(cx);
+        if current(cx).slot(slot).family != chosen {
+            self.edit(cx, |fonts| fonts.slot_mut(slot).family = chosen);
         }
         cx.notify();
     }
@@ -353,9 +383,8 @@ impl FontsView {
     /// Choose a size in pixels, or with `None` go back to the toolkit's own.
     pub fn set_size(&mut self, slot: Slot, size: Option<f32>, cx: &mut Context<Self>) {
         let size = checked_size(size);
-        if self.fonts.slot(slot).size != size {
-            self.fonts.slot_mut(slot).size = size;
-            self.changed(cx);
+        if current(cx).slot(slot).size != size {
+            self.edit(cx, |fonts| fonts.slot_mut(slot).size = size);
         }
     }
 
@@ -366,9 +395,8 @@ impl FontsView {
         for state in &self.boxes {
             state.update(cx, |state, cx| state.set_value("", window, cx));
         }
-        if self.fonts != Fonts::default() {
-            self.fonts = Fonts::default();
-            self.changed(cx);
+        if current(cx) != Fonts::default() {
+            self.edit(cx, |fonts| *fonts = Fonts::default());
         }
         cx.notify();
     }
@@ -459,7 +487,7 @@ impl Render for FontsView {
                     .gap_3()
                     .items_center()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("AppearanceSettings.fonts.sectionTitle")))
-                    .when(self.fonts != Fonts::default(), |header| {
+                    .when(current(cx) != Fonts::default(), |header| {
                         header.child(
                             div().id("fonts-reset").test_support().child(
                                 Button::new("fonts-reset-button")

@@ -466,6 +466,8 @@ impl Render for TerminalView {
 
         div()
             .id("terminal")
+            // The window gives up the chords a shell uses while this has the keyboard.
+            .key_context(crate::keys::TERMINAL)
             .track_focus(&self.focus)
             .size_full()
             .p_2()
