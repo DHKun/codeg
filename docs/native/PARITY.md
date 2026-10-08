@@ -111,7 +111,7 @@
 | 1.3 | `@` 引用：文件、会话、agent、提交 | `chat/file-mention-menu`、`composer/reference-*`、`use-reference-search` | `list_workspace_files`、`list_all_conversations` | — | 输入框内嵌标记，弹出菜单 | 进行中。`@` 加文件名的开头：列出文件夹里的文件（忽略规则排除的不列），方向键选、回车或 Tab 取、Esc 收起；取中的文件随提示词以链接发出，打的字变成它的路径。会话、agent、提交的引用没做 |
 | 1.4 | 斜杠命令、专家命令 | `chat/composer/composer-commands`、`experts-command-menu` | `acp_list_agent_skills`、`experts_list` | — | 弹出菜单 | 进行中。`/` 加名字的开头列出 agent 报上来的命令，取法同 `@`。专家命令没做 |
 | 1.5 | 附件和图片：选择、拖入、粘贴、缩略图 | `chat/composer/use-composer-attachments`、`composer-image-thumbnails`、`clipboard-actions` | `create_chat_dir`、`read_file_base64` | — | 剪贴板读图，拖放，图片解码 | 进行中。图片：粘贴、拖入、选择、缩略图、移除。其他文件：拖入或选择后作为链接随提示词发出，消息里显示成文件标签。附件上传到远端、文件夹整个附上没做 |
-| 1.6 | 发送、排队、中止 | `chat/message-input`、`message-queue-display` | `acp_prompt`、`acp_cancel` | `acp://event` | — | 进行中。发送和中止已做；回合进行中不能再发（没有排队） |
+| 1.6 | 发送、排队、中止 | `chat/message-input`、`message-queue-display` | `acp_prompt`、`acp_cancel` | `acp://event` | — | 进行中。发送、中止、排队（回合进行中发的话排在后面，结束后自动发；停止时退回输入框）已做；排队的内容不能编辑、不能调顺序，「插入当前回合」只有留言那一条路 |
 | 1.7 | 流式 Markdown | `message/live-transcript-view`、`ai-elements/message` | — | `acp://event` | 增量 Markdown，节流 | 进行中。流式增量解析（只解析新增部分），文字可选中复制；用户消息按原文显示。公式等见 1.9 |
 | 1.8 | 代码块高亮与复制 | `ai-elements/code-block` | — | — | 语法高亮 | 进行中。17 种常用语言着色，每个代码块有复制按钮；其余语言不着色；没有行号、没有折叠长代码块 |
 | 1.9 | 数学公式、mermaid 图 | `ai-elements/mermaid-block` | — | — | 先显示源码，后补渲染 | 未开始 |

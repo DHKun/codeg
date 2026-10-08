@@ -345,6 +345,43 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     drive(cx, window, |window, cx| window.click(("answer", answer), cx));
     assert_eq!(view.update(cx, |view, _| view.selected_text()), None);
 
+    // Sent while a turn runs, a prompt waits behind it and goes out when
+    // the turn ends; one taken out of the line never goes.
+    view.update(cx, |view, cx| view.submit("写个文件".into(), cx));
+    until(cx, &view, "the permission request", |view| !view.permission_options().is_empty());
+    let before = view.update(cx, |view, _| view.transcript().len());
+    assert!(view.update(cx, |view, cx| view.submit("which model?".into(), cx)));
+    assert!(view.update(cx, |view, cx| view.submit("这句不发了".into(), cx)));
+    assert_eq!(view.update(cx, |view, _| view.waiting_prompts()), ["which model?", "这句不发了"]);
+    assert_eq!(view.update(cx, |view, _| view.transcript().len()), before, "nothing went out");
+    drive(cx, window, |window, cx| window.click(("later-remove", 1usize), cx));
+    assert_eq!(view.update(cx, |view, _| view.waiting_prompts()), ["which model?"]);
+    drive(cx, window, |window, cx| window.click("permission-allow", cx));
+    until(cx, &view, "the waiting prompt's answer", |view| !view.is_busy() && view.transcript().last() == Some(&said("model=smart")));
+    let transcript = view.update(cx, |view, _| view.transcript());
+    assert!(matches!(&transcript[transcript.len() - 2], Item::User { text, .. } if text.as_ref() == "which model?"), "{transcript:?}");
+    assert!(transcript.iter().all(|item| !matches!(item, Item::User { text, .. } if text.as_ref() == "这句不发了")));
+    assert!(view.update(cx, |view, _| view.waiting_prompts()).is_empty());
+
+    // Stopping the turn gives what waited behind it back to the composer.
+    let before = view.update(cx, |view, _| view.transcript().len());
+    view.update(cx, |view, cx| view.submit("slow".into(), cx));
+    until(cx, &view, "the slow turn", |view| view.transcript().len() >= before + 2);
+    view.update(cx, |view, cx| {
+        view.submit("第一句".into(), cx);
+        view.submit("第二句".into(), cx);
+    });
+    drive(cx, window, |window, cx| window.click("stop-button", cx));
+    until(cx, &view, "the stop", |view| !view.is_busy());
+    drive(cx, window, |_, _| {});
+    assert_eq!(view.update(cx, |view, cx| view.draft(cx)), "第一句\n\n第二句");
+    assert!(view.update(cx, |view, _| view.waiting_prompts()).is_empty());
+    drive(cx, window, |window, cx| {
+        window.click("composer", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+
     // A tool that comes back with a picture: the picture is with its card.
     view.update(cx, |view, cx| view.submit("画图".into(), cx));
     until(cx, &view, "the picture", |view| !view.is_busy() && view.transcript().last() == Some(&said("画好了。")));

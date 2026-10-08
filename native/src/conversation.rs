@@ -491,6 +491,12 @@ pub struct ConversationView {
     folder_files_asked: bool,
     /// Sent before the session was up; goes out as soon as it is.
     queued: Option<Outgoing>,
+    /// Sent while a turn was running: lined up behind it, and sent one at
+    /// a time as each turn ends.
+    later: std::collections::VecDeque<Outgoing>,
+    /// A prompt has gone to the core and its turn has not been seen to
+    /// start yet: nothing else is to go out in between.
+    handed_over: bool,
     /// A prompt that could not be sent after all, on its way back into the
     /// composer rather than lost.
     returned: Option<Outgoing>,
@@ -592,6 +598,8 @@ impl ConversationView {
             folder_files: None,
             folder_files_asked: false,
             queued: None,
+            later: Default::default(),
+            handed_over: false,
             returned: None,
             failure: None,
             asking: None,
@@ -930,7 +938,20 @@ impl ConversationView {
 
     /// A turn is running, or about to: closing the view now would cut it off.
     pub fn is_busy(&self) -> bool {
-        self.live.turn_active || self.queued.is_some() || self.phase == Phase::Installing
+        self.live.turn_active || self.queued.is_some() || self.handed_over || !self.later.is_empty() || self.phase == Phase::Installing
+    }
+
+    /// What was sent while a turn was running and waits for its end.
+    pub fn waiting_prompts(&self) -> Vec<String> {
+        self.later.iter().map(|outgoing| outgoing.text.clone()).collect()
+    }
+
+    /// Take one of them out of the line.
+    pub fn drop_waiting(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.later.remove(index).is_some() {
+            self.tell_tab(cx);
+            cx.notify();
+        }
     }
 
     fn t(&self, key: &str) -> SharedString {
@@ -982,7 +1003,7 @@ impl ConversationView {
         if self.live.turn_active && self.live.takes_notes && !text.is_empty() && bare {
             return self.leave_note(text, cx);
         }
-        if (text.is_empty() && bare) || self.is_busy() {
+        if (text.is_empty() && bare) || self.phase == Phase::Installing {
             return false;
         }
         if !self.attachments.is_empty() && self.live.accepts_images == Some(false) {
@@ -998,6 +1019,13 @@ impl ConversationView {
         let outgoing = Outgoing { text, images: std::mem::take(&mut self.attachments), files: std::mem::take(&mut self.files) };
         self.mention = None;
         self.failure = None;
+        // Something is running, or about to: this one waits its turn.
+        if self.is_busy() {
+            self.later.push_back(outgoing);
+            self.tell_tab(cx);
+            cx.notify();
+            return true;
+        }
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
         if self.is_connected() {
@@ -1596,6 +1624,7 @@ impl ConversationView {
                     if self.live.turn_active && !active {
                         self.turn_began = Some(Instant::now());
                         self.last_took = None;
+                        self.handed_over = false;
                     }
                     was_active |= self.live.turn_active;
                 }
@@ -1610,6 +1639,9 @@ impl ConversationView {
                     self.live.status = Some(ConnectionStatus::Disconnected);
                     self.live.turn_active = false;
                     self.live.permission = None;
+                    self.handed_over = false;
+                    // The session they were to follow in is gone.
+                    self.give_back_waiting();
                 }
             }
         }
@@ -1677,9 +1709,19 @@ impl ConversationView {
         }
         if was_active && !self.live.turn_active {
             self.last_took = self.turn_began.take().map(|began| began.elapsed()).or(self.last_took);
+            self.handed_over = false;
             cx.emit(ConversationEvent::Settled);
             // The agent may have made or removed files: the next `@` looks again.
             self.folder_files_asked = false;
+        }
+        // The turn is over and nothing else is on its way: the next of
+        // what was lined up behind it goes out.
+        if !self.live.turn_active && !self.handed_over && self.queued.is_none() && self.is_connected() {
+            if let Some(next) = self.later.pop_front() {
+                self.list.set_follow_mode(FollowMode::Tail);
+                self.list.scroll_to_end();
+                self.prompt(next, cx);
+            }
         }
         let handed_on = self.live.delegations();
         let counts = (handed_on.len(), handed_on.iter().filter(|delegation| delegation.outcome.is_some()).count());
@@ -1783,6 +1825,7 @@ impl ConversationView {
 
     fn prompt(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
         let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
+        self.handed_over = true;
         let core = self.core.clone();
         let (folder, conversation) = (self.subject.folder_id, self.subject.conversation_id);
         let mut blocks: Vec<PromptInputBlock> = outgoing.images.iter().map(|image| picture::to_block(image)).collect();
@@ -1809,12 +1852,34 @@ impl ConversationView {
                     Err(error) => {
                         tracing::warn!("[native] the prompt was not sent: {error}");
                         this.failure = Some(error.into());
+                        this.handed_over = false;
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Put what was lined up behind a turn back where it was typed, as one
+    /// draft. Returns whether there was anything.
+    fn give_back_waiting(&mut self) -> bool {
+        if self.later.is_empty() {
+            return false;
+        }
+        let mut back = self.returned.take().unwrap_or(Outgoing { text: String::new(), images: Vec::new(), files: Vec::new() });
+        for mut outgoing in self.later.drain(..) {
+            if !outgoing.text.is_empty() {
+                if !back.text.is_empty() {
+                    back.text.push_str("\n\n");
+                }
+                back.text.push_str(&outgoing.text);
+            }
+            back.images.append(&mut outgoing.images);
+            back.files.append(&mut outgoing.files);
+        }
+        self.returned = Some(back);
+        true
     }
 
     /// Stop the turn that is running.
@@ -1824,6 +1889,13 @@ impl ConversationView {
             self.tell_tab(cx);
             cx.notify();
         }
+        // What was lined up behind the turn was meant to follow its end,
+        // not its being stopped.
+        if self.give_back_waiting() {
+            self.tell_tab(cx);
+            cx.notify();
+        }
+        self.handed_over = false;
         let Some(id) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
         self.call(cx, move |core| async move { core.cancel(&id).await });
     }
@@ -3063,7 +3135,7 @@ impl ConversationView {
 
     fn render_composer(&self, question: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
         let (line, color) = self.session_line(cx);
-        let running = self.live.turn_active || self.queued.is_some();
+        let running = self.live.turn_active || self.queued.is_some() || self.handed_over;
         let button = if running {
             div().id("stop-button").test_support().child(
                 Button::new("stop")
@@ -3097,6 +3169,30 @@ impl ConversationView {
                     .text_sm()
                     .children(pictures)
                     .child(clip(&outgoing.text, 4))
+            }))
+            // Lined up behind the turn that is running.
+            .children(self.later.iter().enumerate().map(|(index, outgoing)| {
+                let pictures = (!outgoing.images.is_empty()).then(|| format!("🖼 × {} ", outgoing.images.len()));
+                h_flex()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded_lg()
+                    .bg(cx.theme().accent)
+                    .opacity(0.7)
+                    .text_sm()
+                    .items_center()
+                    .child(div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(self.t("Folder.chat.messageInput.queueMessage")))
+                    .child(div().flex_1().min_w_0().truncate().child(format!("{}{}", pictures.unwrap_or_default(), clip(&outgoing.text, 1))))
+                    .child(
+                        div().id(("later-remove", index)).test_support().flex_none().child(
+                            Button::new(("later-remove-button", index))
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(move |this, _, _, cx| this.drop_waiting(index, cx))),
+                        ),
+                    )
             }))
             .children(self.render_install(cx))
             .children(self.render_permission(cx))
