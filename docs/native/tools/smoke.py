@@ -44,7 +44,8 @@ are never committed. Needs kdotool and spectacle.
   ask       an agent's questions through the companion program: the card
             above the composer, a choice clicked, several picked, the answer
             back at the agent; then notes switched on in the settings and one
-            left for an agent at work; and the companions gone with the window.
+            left for an agent at work; then work handed to another agent and
+            its card; and the companions gone with the window.
             Needs `codeg-mcp` beside the binary (docs/native/tools/build.sh)
   fonts     the fonts part of the settings page: an installed family and
             sizes chosen, a family that is not installed refused without a
@@ -1083,6 +1084,22 @@ def check_ask() -> dict:
     result["note_left"] = run.wait_for("[native] note left", timeout=5)
     time.sleep(1.5)
     run.screenshot("8-note.png", shots)
+    # Work handed to another agent: switched on the same way, then a third
+    # session whose agent hands a question to another of itself.
+    run.link("codeg://dev/settings")
+    time.sleep(0.6)
+    run.link("codeg://dev/tools?group=delegation")
+    time.sleep(0.6)
+    run.link("codeg://dev/settings")
+    sessions = run.count("connected as")
+    run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['agent']}")
+    result["third_session"] = run.wait_for_count("connected as", sessions + 1, timeout=10)
+    time.sleep(0.5)
+    run.link("codeg://dev/send?text=" + quote("委托出去"))
+    result["handed_on"] = run.wait_for("[native] handed on=1 ended=0", timeout=10)
+    result["came_back"] = run.wait_for("[native] handed on=1 ended=1", timeout=15)
+    time.sleep(1.0)
+    run.screenshot("9-delegation.png", shots)
     result["children_before_closing"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
     run.stop()
     time.sleep(0.5)

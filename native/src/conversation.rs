@@ -309,6 +309,8 @@ pub struct ConversationView {
     asking: Option<Asking>,
     /// The connection it has been asked of whether its agent takes notes.
     notes_asked_of: Option<String>,
+    /// How much handed-on work was last logged: all of it, and what has ended.
+    logged_handed_on: (usize, usize),
     /// The tool cards the user opened to see all of, by place in the list.
     opened: HashSet<usize>,
     bench: Option<Bench>,
@@ -373,6 +375,7 @@ impl ConversationView {
             failure: None,
             asking: None,
             notes_asked_of: None,
+            logged_handed_on: (0, 0),
             opened: HashSet::new(),
             bench: None,
             visible: true,
@@ -901,6 +904,12 @@ impl ConversationView {
         }
         if was_active && !self.live.turn_active {
             cx.emit(ConversationEvent::Settled);
+        }
+        let handed_on = self.live.delegations();
+        let counts = (handed_on.len(), handed_on.iter().filter(|delegation| delegation.outcome.is_some()).count());
+        if counts != self.logged_handed_on {
+            tracing::info!("[native] handed on={} ended={}", counts.0, counts.1);
+            self.logged_handed_on = counts;
         }
         // Which selectors the agent offers, by id: not what they are set to.
         let selectors: Vec<String> = self.selectors().into_iter().map(|(id, _)| id).collect();
