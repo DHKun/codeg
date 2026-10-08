@@ -1,11 +1,15 @@
-//! The agents part of the settings page, in the whole window, against a
-//! home of its own: the list says what is installed, an agent switched off
-//! is no longer offered for new conversations, and removing one asks first.
+//! The settings page, in the whole window, against a home of its own.
 //!
-//! Only the two agents this test registers are looked at closely. What the
+//! Agents: the list says what is installed, an agent switched off is no
+//! longer offered for new conversations, and removing one asks first. Only
+//! the two agents this test registers are looked at closely. What the
 //! built-in ones report depends on the machine, and nothing of the machine's
 //! is to be touched: the search path is cut down to the system's own tools,
 //! so no agent of the developer's is found, run or removed.
+//!
+//! The shell of new terminals: a path typed into the page is stored by the
+//! core, a terminal opened afterwards starts that program, and the system's
+//! own shell can be gone back to.
 
 mod common;
 
@@ -50,7 +54,7 @@ fn open_shell(cx: &mut TestAppContext, sandbox: &Sandbox, runtime: &tokio::runti
 }
 
 #[gpui_kit::test]
-fn agents_are_listed_switched_off_and_removed_from_the_settings_page(cx: &mut TestAppContext) {
+fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut TestAppContext) {
     // SAFETY: the only test in this process, and nothing has started yet.
     let sandbox = unsafe { Sandbox::enter() };
     std::env::set_var("PATH", "/usr/bin:/bin");
@@ -121,6 +125,79 @@ fn agents_are_listed_switched_off_and_removed_from_the_settings_page(cx: &mut Te
     assert_eq!(row(cx, fake).standing(), Standing::Missing);
     // Still registered, still offered: starting a conversation with it will offer to install it.
     assert!(shell.update(cx, |shell, _| shell.agent_choices().contains(&fake)));
+
+    // ---- the shell of new terminals ---------------------------------------
+
+    until(cx, &shell, "the shell part of the page", |shell, cx| {
+        shell.shell_setting_view().is_some_and(|view| view.read(cx).is_loaded())
+    });
+    let setting = shell.update(cx, |shell, _| shell.shell_setting_view()).unwrap();
+    let press = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let stored = |cx: &mut TestAppContext| setting.update(cx, |setting, _| setting.stored().map(str::to_string));
+    // Nothing chosen yet: the system's own, whatever that is here.
+    assert_eq!(stored(cx), None);
+    assert!(setting.update(cx, |setting, _| !setting.is_custom() && !setting.effective().is_empty()));
+
+    // A shell of this test's own, that says so when it starts.
+    let chosen = sandbox.workspace.join("chosen-shell");
+    std::fs::write(&chosen, "#!/bin/sh\necho started-by-the-chosen-shell\nPS1='$ ' exec /bin/sh\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let chosen = chosen.to_str().unwrap().to_string();
+
+    // Asking for a path stores nothing; a path that names nothing is warned about.
+    press(cx, "shell-custom");
+    assert!(setting.update(cx, |setting, _| setting.is_custom()));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("shell-path", cx);
+        window.input("/no/such/shell", cx);
+    })
+    .unwrap();
+    until(cx, &shell, "the warning", |_, cx| setting.read(cx).is_missing());
+    assert_eq!(stored(cx), None);
+
+    // The real path, saved: the core has it, and says what it comes to.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("shell-path", cx);
+        window.press("ctrl-a", cx);
+        window.input(&chosen, cx);
+    })
+    .unwrap();
+    until(cx, &shell, "the warning to go", |_, cx| !setting.read(cx).is_missing());
+    press(cx, "shell-save");
+    until(cx, &shell, "the shell to be stored", |_, cx| setting.read(cx).stored() == Some(chosen.as_str()));
+    assert_eq!(setting.update(cx, |setting, _| setting.effective().to_string()), chosen);
+    assert_eq!(runtime.block_on(core.terminal_shell()).0.as_deref(), Some(chosen.as_str()));
+
+    // A terminal opened now starts it.
+    shell.update(cx, |shell, cx| {
+        shell.open_folder(sandbox.workspace.clone(), cx);
+        shell.new_terminal(None, cx);
+    });
+    let terminal = shell.update(cx, |shell, _| shell.terminal_views().first().cloned()).expect("a terminal");
+    until(cx, &shell, "the chosen shell to start", |_, cx| {
+        let snapshot = terminal.read(cx).snapshot();
+        (0..snapshot.rows).any(|row| snapshot.row_text(row).contains("started-by-the-chosen-shell"))
+    });
+    terminal.update(cx, |terminal, _| terminal.type_text("exit\r"));
+    until(cx, &shell, "the terminal to close", |shell, _| shell.terminal_views().is_empty());
+    drop(terminal);
+
+    // Back to the system's own.
+    press(cx, "shell-system");
+    until(cx, &shell, "the choice to be cleared", |_, cx| setting.read(cx).stored().is_none());
+    assert_eq!(runtime.block_on(core.terminal_shell()).0, None);
+    assert!(setting.update(cx, |setting, _| !setting.is_custom()));
 
     runtime.block_on(core.shut_down());
     runtime.shutdown_timeout(Duration::from_secs(2));

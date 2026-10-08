@@ -45,6 +45,10 @@ pub struct Core {
     /// The shells of the terminals that are open, by terminal id: what is
     /// hung up when a terminal closes, or all of them when the window does.
     terminal_shells: Arc<Mutex<std::collections::HashMap<String, i32>>>,
+    /// The shell the settings name for new terminals (`None`: the
+    /// system's own), kept here so that opening a terminal does not wait
+    /// for the database.
+    default_shell: Mutex<Option<String>>,
 }
 
 /// What the user last picked in an agent's selectors (model, mode, and
@@ -304,6 +308,8 @@ impl Core {
         codeg_lib::commands::computer_tools::apply_persisted_computer_tools_config(conn, &state.computer_tools_config).await;
         let terminal_shell_config = state.connection_manager.terminal_shell_config();
         codeg_lib::commands::system_settings::apply_persisted_terminal_settings(conn, &terminal_shell_config).await;
+        // A stored value that cannot be read leaves the system's shell, as it does in the core.
+        let default_shell = native_api::load_terminal_settings(conn).await.ok().and_then(|settings| settings.default_shell);
 
         // What sessions need running behind them.
         //  - The lifecycle subscriber writes what happens on any connection
@@ -345,6 +351,7 @@ impl Core {
             events: Mutex::new(Some(events)),
             selector_prefs: tokio::sync::Mutex::new(()),
             terminal_shells: Arc::default(),
+            default_shell: Mutex::new(default_shell),
         }))
     }
 
@@ -580,7 +587,40 @@ impl Core {
         // The shell is found again by this, to hang up everything in its
         // terminal when the terminal is closed (see `end_terminal_session`).
         let marker = std::collections::HashMap::from([(TERMINAL_MARKER.to_string(), id.clone())]);
+        // Without one asked for, the one the settings name; without that, the system's.
+        let shell = shell.or_else(|| self.default_shell.lock().ok().and_then(|stored| stored.clone()));
         native_api::spawn_terminal(&state.terminal_manager, &state.emitter, &state.data_dir, id, working_dir, shell, marker)
+    }
+
+    /// The shell the settings name for new terminals (`None`: the system's
+    /// own), and what a terminal opened now would start.
+    pub async fn terminal_shell(&self) -> (Option<String>, String) {
+        let stored = native_api::load_terminal_settings(&self.state.db.conn).await.ok().and_then(|settings| settings.default_shell);
+        let effective = native_api::effective_terminal_shell(stored.as_deref());
+        (stored, effective)
+    }
+
+    /// Name the shell for new terminals, by path or by a name on the search
+    /// path; `None` goes back to the system's own. What else is stored with
+    /// it is kept. Terminals that are open keep their shell.
+    pub async fn set_terminal_shell(&self, shell: Option<String>) -> Result<(Option<String>, String), String> {
+        let state = &self.state;
+        let mut settings = native_api::load_terminal_settings(&state.db.conn).await.map_err(|error| error.to_string())?;
+        settings.default_shell = shell;
+        let stored = native_api::set_terminal_settings(&state.db.conn, &state.connection_manager, &state.emitter, settings)
+            .await
+            .map_err(|error| error.to_string())?
+            .default_shell;
+        if let Ok(mut kept) = self.default_shell.lock() {
+            *kept = stored.clone();
+        }
+        let effective = native_api::effective_terminal_shell(stored.as_deref());
+        Ok((stored, effective))
+    }
+
+    /// Whether `path` (or a name looked up on the search path) is a program here.
+    pub fn shell_exists(&self, path: &str) -> bool {
+        native_api::terminal_shell_exists(path)
     }
 
     /// The way to a terminal's keyboard and size: what is sent arrives in

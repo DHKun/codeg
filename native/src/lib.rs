@@ -15,6 +15,7 @@ pub mod instance;
 pub mod link;
 pub mod live;
 pub mod picture;
+pub mod shell_setting;
 pub mod tabs;
 pub mod term;
 pub mod terminal;

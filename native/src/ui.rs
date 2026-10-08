@@ -29,6 +29,7 @@ use gpui_kit::*;
 use crate::agents::{AgentsView, Progress};
 use crate::changes::ChangesView;
 use crate::files::FilesView;
+use crate::shell_setting::ShellSettingView;
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
 use crate::tabs::{TabSet, TabSpec};
 use crate::terminal::{Exited, TerminalView};
@@ -101,6 +102,8 @@ pub struct Shell {
     choices: Vec<AgentType>,
     /// The agents part of the settings page, made when the page is first shown.
     agents: Option<Entity<AgentsView>>,
+    /// The part of the settings page that names the shell of new terminals.
+    shell_setting: Option<Entity<ShellSettingView>>,
     status: Status,
     page: Page,
     sidebar: Sidebar,
@@ -220,6 +223,7 @@ impl Shell {
             page: Page::Conversations,
             choices: Vec::new(),
             agents: None,
+            shell_setting: None,
             sidebar: Sidebar::default(),
             rows: Vec::new(),
             collapsed: HashSet::new(),
@@ -396,11 +400,34 @@ impl Shell {
                 self.agents = Some(cx.new(|cx| AgentsView::new(core, catalog, cx)));
             }
         }
+        if self.page == Page::Settings && self.shell_setting.is_none() {
+            // Making it takes the window (it has a box to type in).
+            let (window, core, catalog) = (self.window, self.core.clone(), self.catalog.clone());
+            cx.spawn(async move |this, cx| {
+                let Some(core) = core else { return };
+                let _ = window.update(cx, |_, window, cx| {
+                    let view = cx.new(|cx| ShellSettingView::new(core, catalog, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.shell_setting = Some(view);
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
     pub fn agents_view(&self) -> Option<Entity<AgentsView>> {
         self.agents.clone()
+    }
+
+    pub fn shell_setting_view(&self) -> Option<Entity<ShellSettingView>> {
+        self.shell_setting.clone()
+    }
+
+    pub fn terminal_views(&self) -> &[Entity<TerminalView>] {
+        &self.terminals
     }
 
     pub fn agent_choices(&self) -> &[AgentType] {
@@ -1316,6 +1343,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 agents.update(cx, |agents, cx| agents.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.shell_setting {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
         }
         cx.notify();
     }
@@ -1764,6 +1795,7 @@ impl Shell {
             .child(h_flex().gap_2().children(appearance))
             .child(section(self.t("SystemSettings.languageTitle")))
             .child(h_flex().gap_2().flex_wrap().child(follow_system).children(languages))
+            .children(self.shell_setting.clone().map(|view| div().pt_2().max_w(px(860.)).child(view)))
             .children(self.agents.clone().map(|agents| div().pt_2().max_w(px(860.)).child(agents)))
             .into_any_element()
     }
