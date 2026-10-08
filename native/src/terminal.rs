@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use crate::core::{terminal_channels, Core, TerminalControl};
 use crate::fonts::TerminalFont;
-use crate::term::{self, Emulator, Key, Snapshot};
+use crate::term::{self, Emulator, Key, Select, Snapshot};
 
 /// A line's height for a font size: 18 pixels at 13.
 fn line_height_for(size: f32) -> f32 {
@@ -23,6 +23,8 @@ fn line_height_for(size: f32) -> f32 {
 }
 /// Lines moved by one notch of the wheel.
 const WHEEL_LINES: i32 = 3;
+/// Behind what the mouse has selected.
+const SELECTION: [u8; 3] = [0x26, 0x4f, 0x78];
 
 /// What comes from the core for one terminal.
 enum Incoming {
@@ -51,6 +53,11 @@ pub struct TerminalView {
     marked: String,
     /// Where the cursor cell is on screen, for the candidate window.
     cursor_bounds: Option<Bounds<Pixels>>,
+    /// Where the grid was last drawn, and the size of a cell in it: what
+    /// turns a place under the mouse into a cell.
+    grid: Option<(Point<Pixels>, Pixels, Pixels)>,
+    /// The left button is down and what it started is being dragged on.
+    selecting: bool,
     /// The count of the last piece of output taken in.
     seen: u64,
     exited: bool,
@@ -116,6 +123,8 @@ impl TerminalView {
             focus: cx.focus_handle(),
             marked: String::new(),
             cursor_bounds: None,
+            grid: None,
+            selecting: false,
             seen: 0,
             exited: false,
             _pump: pump,
@@ -134,6 +143,8 @@ impl TerminalView {
             focus: cx.focus_handle(),
             marked: String::new(),
             cursor_bounds: None,
+            grid: None,
+            selecting: false,
             seen: 0,
             exited: true,
             _pump: Task::ready(()),
@@ -209,9 +220,104 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The cell under a place in the window, and whether the place is in
+    /// its right half. Places outside the grid count as its nearest edge.
+    fn cell_at(&self, position: Point<Pixels>) -> Option<(usize, usize, bool)> {
+        let (origin, cell_width, line_height) = self.grid?;
+        let across = (f32::from(position.x - origin.x) / f32::from(cell_width)).max(0.);
+        let down = (f32::from(position.y - origin.y) / f32::from(line_height)).max(0.);
+        Some((across as usize, down as usize, across.fract() >= 0.5))
+    }
+
+    /// Where a cell of the grid is in the window, once it has been drawn.
+    pub fn cell_bounds(&self, col: usize, row: usize) -> Option<Bounds<Pixels>> {
+        let (origin, cell_width, line_height) = self.grid?;
+        Some(Bounds::new(point(origin.x + cell_width * col as f32, origin.y + line_height * row as f32), size(cell_width, line_height)))
+    }
+
+    /// Drag the mouse along a row of the grid, from one cell to another:
+    /// the events a hand would send, sent to the window. (For the smoke
+    /// test, which has no mouse.)
+    pub fn drag_along(&mut self, row: usize, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(first), Some(last)) = (self.cell_bounds(from, row), self.cell_bounds(to, row)) else { return };
+        let inside = |cell: Bounds<Pixels>, across: f32| point(cell.origin.x + cell.size.width * across, cell.origin.y + cell.size.height * 0.5);
+        let (from, to, handle) = (inside(first, 0.1), inside(last, 0.9), window.window_handle());
+        cx.spawn(async move |this, cx| {
+            if crate::pointer::drag(handle, from, to, cx).await {
+                let _ = this.update(cx, |this, _| {
+                    // How much, not what: what is on a terminal stays out of the log.
+                    tracing::info!("[native] terminal selection: {} character(s)", this.selected_text().map_or(0, |text| text.chars().count()));
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// What the mouse has selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.screen.selected_text()
+    }
+
+    /// The left button goes down: once starts a selection by the cell,
+    /// twice takes the word, three times the line. With Shift, the
+    /// selection there is carries on to here instead.
+    fn on_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let Some((col, row, right)) = self.cell_at(event.position) else { return };
+        if event.modifiers.shift && self.screen.selected_text().is_some() {
+            self.screen.select_to(col, row, right);
+        } else {
+            let how = match event.click_count {
+                0 | 1 => Select::Cells,
+                2 => Select::Words,
+                _ => Select::Lines,
+            };
+            self.screen.select(how, col, row, right);
+        }
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let Some((col, row, right)) = self.cell_at(event.position) {
+            self.screen.select_to(col, row, right);
+            cx.notify();
+        }
+    }
+
+    /// The button comes up: what is selected is what a middle click
+    /// elsewhere pastes, as terminals on this desktop have it.
+    fn on_release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.selecting) {
+            if let Some(text) = self.screen.selected_text() {
+                cx.write_to_primary(ClipboardItem::new_string(text));
+            }
+        }
+    }
+
+    /// The middle button pastes what was last selected, here or elsewhere.
+    fn on_middle(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+            self.screen.scroll_to_bottom();
+            self.write(term::paste_bytes(&text, self.screen.bracketed_paste()));
+        }
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        // Copy, the way terminals have it: Ctrl+C is the program's.
+        if modifiers.control && modifiers.shift && keystroke.key == "c" {
+            if let Some(text) = self.screen.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.stop_propagation();
+            return;
+        }
         // Paste, the way terminals have it: Ctrl+V is the program's.
         if modifiers.control && modifiers.shift && keystroke.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -244,6 +350,8 @@ impl TerminalView {
                 self.screen.scroll(if key == Key::PageUp { page } else { -page });
                 cx.notify();
             } else {
+                // What is typed changes what was selected: let it go.
+                self.screen.clear_selection();
                 self.screen.scroll_to_bottom();
                 self.write(term::key_bytes(key, self.screen.app_cursor()));
             }
@@ -306,6 +414,7 @@ impl EntityInputHandler for TerminalView {
 
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         self.marked.clear();
+        self.screen.clear_selection();
         self.type_text(text);
         cx.notify();
     }
@@ -372,8 +481,29 @@ fn paint_grid(
     let cell = |col: usize, row: usize| {
         point(bounds.origin.x + metrics.cell_width * col as f32, bounds.origin.y + metrics.line_height * row as f32)
     };
+    // What the mouse has selected, under the text: one stretch per row.
+    for row in 0..snapshot.rows {
+        let cells = snapshot.row(row);
+        let mut col = 0;
+        while col < cells.len() {
+            if !cells[col].selected {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < cells.len() && cells[col].selected {
+                col += 1;
+            }
+            window.paint_quad(fill(
+                Bounds::new(cell(start, row), size(metrics.cell_width * (col - start) as f32, metrics.line_height)),
+                colour(SELECTION),
+            ));
+        }
+    }
     let draw = |text: String, col: usize, row: usize, cells: usize, style: &term::Cell, window: &mut Window, cx: &mut App| {
-        if style.bg != term::DEFAULT_BG {
+        // A cell with a background of its own keeps it, selected or not:
+        // its text was written to be read against that.
+        if style.bg != term::DEFAULT_BG && !style.selected {
             window.paint_quad(fill(
                 Bounds::new(cell(col, row), size(metrics.cell_width * cells as f32, metrics.line_height)),
                 colour(style.bg),
@@ -407,7 +537,7 @@ fn paint_grid(
         let mut text = String::new();
         for (col, current) in cells.iter().enumerate() {
             let same_style = |a: &term::Cell, b: &term::Cell| {
-                a.fg == b.fg && a.bg == b.bg && a.bold == b.bold && a.italic == b.italic && a.underline == b.underline
+                a.fg == b.fg && a.bg == b.bg && a.bold == b.bold && a.italic == b.italic && a.underline == b.underline && a.selected == b.selected
             };
             let breaks = current.wide || current.spacer || (col > start && !same_style(&cells[start], current));
             if breaks && !text.is_empty() {
@@ -474,7 +604,11 @@ impl Render for TerminalView {
             .bg(colour(term::DEFAULT_BG))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle))
+            .on_mouse_move(cx.listener(Self::on_drag))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_release))
             .child(
                 canvas(
                     move |_, window, _| metrics(chosen, window),
@@ -492,6 +626,7 @@ impl Render for TerminalView {
                                 cx.notify();
                             }
                             this.cursor_bounds = cursor;
+                            this.grid = Some((bounds.origin, metrics.cell_width, metrics.line_height));
                         });
                         window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
                     },

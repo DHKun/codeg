@@ -1681,6 +1681,7 @@ impl Shell {
             DevCommand::StopTask(_) => "stop-task",
             DevCommand::DragAcross(_) => "drag-across",
             DevCommand::Quote => "quote",
+            DevCommand::TerminalSelect { .. } => "terminal-select",
             DevCommand::Log => "log",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -1763,6 +1764,14 @@ impl Shell {
                 cx.spawn(async move |_, cx| {
                     let Some(view) = view else { return };
                     let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.quote_selection(window, cx)));
+                })
+                .detach();
+            }
+            DevCommand::TerminalSelect { row, from, to } => {
+                let (window, terminal) = (self.window, self.terminals.get(self.front_terminal).cloned());
+                cx.spawn(async move |_, cx| {
+                    let Some(terminal) = terminal else { return };
+                    let _ = window.update(cx, |_, window, cx| terminal.update(cx, |terminal, cx| terminal.drag_along(row, from, to, window, cx)));
                 })
                 .detach();
             }
@@ -3212,6 +3221,47 @@ mod tests {
         .unwrap();
         // The shell worked it out, in the folder's directory.
         wait_for(cx, "你好-3 in work");
+
+        // The mouse selects in it: dragged over cells, it takes them; the
+        // line the shell answered with starts with two wide characters.
+        use gpui_kit::{point, InputEvent as _, MouseButton};
+        let snapshot = terminal.update(cx, |terminal, _| terminal.snapshot());
+        let row = (0..snapshot.rows).find(|row| snapshot.row_text(*row) == "你好-3 in work").expect("the answer's row");
+        let cell = |cx: &mut TestAppContext, col: usize| terminal.update(cx, |terminal, _| terminal.cell_bounds(col, row)).expect("the grid is drawn");
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        let (first, last) = (cell(cx, 0), cell(cx, 5));
+        cx.update_window(window, |_, window, cx| {
+            let inside = |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, across: f32| point(bounds.origin.x + bounds.size.width * across, bounds.origin.y + bounds.size.height * 0.5);
+            window.drag(inside(first, 0.1), inside(last, 0.9), cx);
+        })
+        .unwrap();
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()).as_deref(), Some("你好-3"));
+        // What was selected is what a middle click pastes; Ctrl+Shift+C puts it on the clipboard.
+        assert_eq!(cx.update(|cx| cx.read_from_primary().and_then(|item| item.text())).as_deref(), Some("你好-3"));
+        cx.update_window(window, |_, window, cx| window.press("ctrl-shift-c", cx)).unwrap();
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(), Some("你好-3"));
+        // Twice on a word takes the word, three times the line.
+        let press = |cx: &mut TestAppContext, count: usize| {
+            let position = point(last.origin.x + last.size.width * 0.5, last.origin.y + last.size.height * 0.5);
+            cx.update_window(window, |_, window, cx| {
+                let modifiers = gpui_kit::Modifiers::default();
+                let down = gpui_kit::MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: count, first_mouse: false };
+                window.dispatch_event(down.to_platform_input(), cx);
+                window.dispatch_event(gpui_kit::MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: count }.to_platform_input(), cx);
+            })
+            .unwrap();
+        };
+        press(cx, 2);
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()).as_deref(), Some("你好-3"));
+        press(cx, 3);
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()).as_deref(), Some("你好-3 in work\n"));
+        // Typing lets the selection go.
+        cx.update_window(window, |_, window, cx| {
+            window.input("x", cx);
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()), None);
 
         // The shell is told to go: its tab goes with it, and the panel.
         terminal.update(cx, |terminal, _| terminal.type_text("exit\r"));

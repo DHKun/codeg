@@ -21,6 +21,7 @@ pub mod link;
 pub mod live;
 pub mod notify;
 pub mod picture;
+pub mod pointer;
 pub mod shell_setting;
 pub mod tabs;
 pub mod term;

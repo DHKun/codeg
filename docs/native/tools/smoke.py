@@ -874,6 +874,15 @@ def check_terminal() -> dict:
     time.sleep(1.0)
     run.screenshot("1-terminal.png", shots)
 
+    # The mouse dragged along the first line of output selects it (the
+    # events of a drag, made inside the window).
+    run.link("codeg://dev/terminal-select?row=1&from=0&to=17")
+    result["selection_made"] = run.wait_for("terminal selection: ", 5)
+    found = re.findall(r"terminal selection: (\d+) character", run.text())
+    result["characters_selected"] = int(found[-1]) if found else None
+    time.sleep(0.4)
+    run.screenshot("1b-terminal-selected.png", shots)
+
     # A full-screen program takes the screen and gives it back.
     type_in("less /etc/os-release\r")
     time.sleep(1.0)

@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
@@ -52,6 +54,17 @@ pub struct Cell {
     pub wide: bool,
     /// The second half: nothing to draw, the character to its left covers it.
     pub spacer: bool,
+    /// Part of what the mouse has selected.
+    pub selected: bool,
+}
+
+/// How much a press of the mouse selects as it is dragged on: by the cell,
+/// by the word (a double click), by the line (a triple one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Select {
+    Cells,
+    Words,
+    Lines,
 }
 
 /// The visible grid at one moment, row-major.
@@ -168,6 +181,44 @@ impl Emulator {
         self.term.scroll_display(Scroll::Bottom);
     }
 
+    /// The place in the grid of a cell on screen, wherever the view has
+    /// been scrolled to.
+    fn place(&self, col: usize, row: usize) -> Point {
+        let (cols, rows) = self.size();
+        let offset = self.term.grid().display_offset() as i32;
+        Point::new(Line(row.min(rows - 1) as i32 - offset), Column(col.min(cols - 1)))
+    }
+
+    /// Start selecting at a cell on screen. `right` says the press was in
+    /// the right half of the cell: a selection by cells then starts after it.
+    pub fn select(&mut self, how: Select, col: usize, row: usize, right: bool) {
+        let kind = match how {
+            Select::Cells => SelectionType::Simple,
+            Select::Words => SelectionType::Semantic,
+            Select::Lines => SelectionType::Lines,
+        };
+        let side = if right { Side::Right } else { Side::Left };
+        self.term.selection = Some(Selection::new(kind, self.place(col, row), side));
+    }
+
+    /// Carry the selection on to another cell on screen.
+    pub fn select_to(&mut self, col: usize, row: usize, right: bool) {
+        let place = self.place(col, row);
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(place, if right { Side::Right } else { Side::Left });
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// What is selected, as text: lines as the program wrote them, without
+    /// the blanks that pad them out to the screen's width.
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|text| !text.is_empty())
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let (cols, rows) = self.size();
         let blank = Cell {
@@ -179,9 +230,11 @@ impl Emulator {
             underline: false,
             wide: false,
             spacer: false,
+            selected: false,
         };
         let mut cells = vec![blank; cols * rows];
         let content = self.term.renderable_content();
+        let selection = content.selection;
         // Scrolled back, the grid's lines are numbered from above the screen.
         let offset = content.display_offset as i32;
         for indexed in content.display_iter {
@@ -205,6 +258,7 @@ impl Emulator {
                 underline: flags.intersects(Flags::ALL_UNDERLINES),
                 wide: flags.contains(Flags::WIDE_CHAR),
                 spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                selected: selection.is_some_and(|selection| selection.contains(indexed.point)),
             };
         }
         let point = content.cursor.point;
@@ -383,6 +437,53 @@ mod tests {
         assert_eq!(back.cursor, None);
         screen.scroll_to_bottom();
         assert_eq!(screen.snapshot().row_text(0), "line 8");
+    }
+
+    #[test]
+    fn the_mouse_selects_by_the_cell_the_word_and_the_line() {
+        let mut screen = Emulator::new(20, 4);
+        screen.feed("cargo test --lib\r\n好的 done\r\n".as_bytes());
+        let selected = |screen: &Emulator, row: usize| -> String {
+            let snapshot = screen.snapshot();
+            snapshot.row(row).iter().filter(|cell| cell.selected && !cell.spacer).map(|cell| cell.ch).collect()
+        };
+        assert_eq!(screen.selected_text(), None);
+        // Dragged from the left half of one cell to the right half of another.
+        screen.select(Select::Cells, 6, 0, false);
+        screen.select_to(9, 0, true);
+        assert_eq!(screen.selected_text().as_deref(), Some("test"));
+        assert_eq!(selected(&screen, 0), "test");
+        // A press with no drag selects nothing.
+        screen.select(Select::Cells, 6, 0, false);
+        assert_eq!(screen.selected_text(), None);
+        // A double click takes the word, a wide character counting as its two cells.
+        screen.select(Select::Words, 1, 1, false);
+        assert_eq!(screen.selected_text().as_deref(), Some("好的"));
+        assert_eq!(selected(&screen, 1), "好的");
+        // A triple click takes the line, and dragging on takes the next.
+        screen.select(Select::Lines, 3, 0, false);
+        assert_eq!(screen.selected_text().as_deref(), Some("cargo test --lib\n"));
+        screen.select_to(0, 1, false);
+        assert_eq!(screen.selected_text().as_deref(), Some("cargo test --lib\n好的 done\n"));
+        screen.clear_selection();
+        assert_eq!((screen.selected_text(), selected(&screen, 0)), (None, String::new()));
+    }
+
+    #[test]
+    fn a_selection_stays_on_its_text_when_the_view_is_scrolled() {
+        let mut screen = Emulator::new(10, 3);
+        for line in 0..10 {
+            screen.feed(format!("line {line}\r\n").as_bytes());
+        }
+        // Scrolled back two lines, the top row shows "line 6".
+        screen.scroll(2);
+        assert_eq!(screen.snapshot().row_text(0), "line 6");
+        screen.select(Select::Lines, 0, 0, false);
+        assert_eq!(screen.selected_text().as_deref(), Some("line 6\n"));
+        // Back at the bottom it is the same text, now off the top of the screen.
+        screen.scroll_to_bottom();
+        assert_eq!(screen.selected_text().as_deref(), Some("line 6\n"));
+        assert!(screen.snapshot().cells.iter().all(|cell| !cell.selected));
     }
 
     #[test]
