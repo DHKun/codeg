@@ -165,6 +165,39 @@ pub async fn build_session_runtime_env(
     crate::commands::acp::build_session_runtime_env(db, agent_type, session_id, data_dir).await
 }
 
+/// `commands::folders::git_fetch_core`: fetch every remote of the repository
+/// at `path`, with the accounts stored in the app standing in for a prompt.
+pub async fn git_fetch(path: &str, db: &AppDatabase, data_dir: &Path) -> Result<String, crate::app_error::AppCommandError> {
+    crate::commands::folders::git_fetch_core(path, None, db, data_dir).await
+}
+
+/// `commands::folders::git_pull_core`: fetch and bring the checked-out branch
+/// up to its upstream. Returns how many files changed, and the conflict when
+/// there is one, as `(files, files in conflict)`.
+pub async fn git_pull(
+    path: &str,
+    db: &AppDatabase,
+    data_dir: &Path,
+) -> Result<(usize, Vec<String>), crate::app_error::AppCommandError> {
+    let pulled = crate::commands::folders::git_pull_core(path, None, db, data_dir).await?;
+    let conflicts = pulled.conflict.filter(|conflict| conflict.has_conflicts).map(|conflict| conflict.conflicted_files);
+    Ok((pulled.updated_files, conflicts.unwrap_or_default()))
+}
+
+/// `commands::folders::git_push_core`: push the checked-out branch to the
+/// remote it tracks (setting one up on the first push). Returns how many
+/// commits went, and whether the tracking was set up by this push.
+pub async fn git_push(
+    data_dir: &Path,
+    emitter: &EventEmitter,
+    folder_id: Option<i32>,
+    path: &str,
+    db: &AppDatabase,
+) -> Result<(usize, bool), crate::app_error::AppCommandError> {
+    let pushed = crate::commands::folders::git_push_core(data_dir, emitter, folder_id, path, None, None, None, db).await?;
+    Ok((pushed.pushed_commits, pushed.upstream_set))
+}
+
 /// `commands::system_settings::load_system_terminal_settings`: the shell new
 /// terminals start (`None` for the system's own) and the command-colour
 /// switch stored beside it.
