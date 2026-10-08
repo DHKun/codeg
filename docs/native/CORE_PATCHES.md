@@ -28,6 +28,10 @@
 | `verify_agent_installed` | `commands::acp::verify_agent_installed` | 连接前确认 agent 的适配器已安装。没装就提示安装，会话本身从不下载东西 |
 | `build_session_runtime_env` | `commands::acp::build_session_runtime_env` | 启动 agent 进程时带的环境（服务商密钥、代理、git 凭据助手） |
 | `install_npx_agent` | `commands::acp::acp_prepare_npx_agent_core`，固定按注册表钉的版本、不强制重装 | 对话里「未安装」提示上的安装按钮 |
+| `rename_conversation` | 三步，照抄网页端处理函数 `update_conversation_title`：`update_conversation_title_core`、`emit_conversation_upsert`（`pub(crate)`）、`sync_conversation_title_to_channels_core` | 侧栏里重命名会话 |
+| `pin_conversation` | 两步，照抄网页端处理函数 `update_conversation_pinned`：`update_conversation_pinned_core`、`emit_conversation_upsert` | 侧栏里置顶和取消置顶 |
+
+后两个包装和前面的不同：它们不是把一个函数原样转出来，而是把网页端处理函数里的几步照搬了一遍（那两个处理函数带着 HTTP 框架的参数，原生端调不了）。上游如果往那两个处理函数里加了步骤，这里不会编译失败，要靠对照发现。删除会话没有这个问题，核心有现成的 `delete_conversation_with_cleanup_core`。
 
 ## 没有改核心、而是在原生端绕过去的地方
 

@@ -473,8 +473,20 @@ def check_session() -> dict:
     run.link("codeg://dev/tab?index=0")
     time.sleep(0.6)
     run.screenshot("7b-tabs.png", shots)
+    # A prompt is still held in the second tab, so its close button asks
+    # first; the second press closes it.
+    run.link("codeg://dev/close-tab?index=1")
     run.link("codeg://dev/close-tab?index=1")
     time.sleep(0.6)
+
+    # The list's own actions: a new title, a pin, a search that finds it.
+    run.link("codeg://dev/rename?id=1&title=" + urllib.parse.quote("重构登录模块"))
+    run.link("codeg://dev/pin?id=1")
+    run.link("codeg://dev/search?text=" + urllib.parse.quote("登录"))
+    time.sleep(0.8)
+    run.screenshot("7c-list.png", shots)
+    run.link("codeg://dev/search?text=")
+    time.sleep(0.3)
 
     # Close the window the way a user does: the agent must go with it.
     run.kdo("windowclose")

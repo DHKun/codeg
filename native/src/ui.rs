@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codeg_lib::models::system::{AppLocale, LanguageMode, SystemLanguageSettings};
 use codeg_lib::db::entities::folder::FolderKind;
@@ -18,6 +18,8 @@ use codeg_lib::models::folder::OpenedTab;
 use codeg_lib::models::{AgentType, DbConversationSummary};
 use codeg_lib::web::event_bridge::WebEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -72,6 +74,8 @@ enum Page {
 /// One line of the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
+    /// The heading over the pinned conversations.
+    Pinned,
     Folder { folder: usize, conversations: usize },
     Conversation(usize),
 }
@@ -103,6 +107,15 @@ pub struct Shell {
     /// A tab whose close button was pressed while a turn runs in it. The
     /// button asks again; a second press closes.
     closing: Option<usize>,
+    /// The sidebar's search box, and what is typed in it.
+    search: Entity<InputState>,
+    query: String,
+    /// The conversation being renamed in place, with the box its new title
+    /// is typed into.
+    renaming: Option<(i32, Entity<InputState>)>,
+    renaming_since: Instant,
+    /// The conversation whose row asks whether it is really to be deleted.
+    deleting: Option<i32>,
     /// One save of the tab set at a time, so that an older set can never be
     /// stored after a newer one; a change made meanwhile is saved next.
     saving_tabs: bool,
@@ -159,9 +172,19 @@ impl Shell {
             }));
         }
         let pending_open = launch.open;
+        let catalog = Rc::new(Catalog::load(Locale::from_environment()));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Folder.sidebar.searchPlaceholder")));
+        cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.query = search.read(cx).value().to_string();
+                this.rebuild_rows();
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             launch,
-            catalog: Rc::new(Catalog::load(Locale::from_environment())),
+            catalog,
             core: None,
             status: Status::Booting,
             page: Page::Conversations,
@@ -174,6 +197,11 @@ impl Shell {
             sidebar_loaded: false,
             started: false,
             closing: None,
+            search,
+            query: String::new(),
+            renaming: None,
+            renaming_since: Instant::now(),
+            deleting: None,
             saving_tabs: false,
             save_tabs_again: false,
             window: window.window_handle(),
@@ -533,6 +561,92 @@ impl Shell {
         .detach();
     }
 
+    /// Turn a conversation's row into a box holding its title, to type a
+    /// new one into. Enter keeps it; leaving the box does not.
+    pub fn begin_rename(&mut self, id: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(summary) = self.sidebar.conversations.iter().find(|conversation| conversation.id == id) else { return };
+        let title = summary.title.clone().unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.subscribe(&input, move |this, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let title = input.read(cx).value().to_string();
+                this.rename_conversation(id, title, cx);
+            }
+            // Clicking elsewhere gives the rename up. Not in the first
+            // moments, though: the menu the rename was chosen from hands
+            // the focus about as it closes.
+            InputEvent::Blur => {
+                let settled = this.renaming_since.elapsed() > Duration::from_millis(300);
+                if settled && this.renaming.as_ref().is_some_and(|(renamed, _)| *renamed == id) {
+                    this.renaming = None;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        self.deleting = None;
+        self.renaming = Some((id, input));
+        self.renaming_since = Instant::now();
+        cx.notify();
+    }
+
+    /// Give a conversation a new title. An empty one changes nothing.
+    pub fn rename_conversation(&mut self, id: i32, title: String, cx: &mut Context<Self>) {
+        self.renaming = None;
+        let title = title.trim().to_string();
+        if !title.is_empty() {
+            self.change(cx, move |core| async move { core.rename_conversation(id, title).await });
+        }
+        cx.notify();
+    }
+
+    pub fn pin_conversation(&mut self, id: i32, pinned: bool, cx: &mut Context<Self>) {
+        self.change(cx, move |core| async move { core.pin_conversation(id, pinned).await });
+    }
+
+    /// Have a conversation's row ask whether it is really to be deleted.
+    pub fn ask_delete(&mut self, id: i32, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.deleting = Some(id);
+        cx.notify();
+    }
+
+    /// Delete a conversation. Its tab goes with it, and so the session in it.
+    pub fn delete_conversation(&mut self, id: i32, cx: &mut Context<Self>) {
+        self.deleting = None;
+        if let Some(index) = self.tabs.of_conversation(id) {
+            self.tabs.close(index);
+            self.tabs_changed(cx);
+        }
+        self.change(cx, move |core| async move { core.delete_conversation(id).await });
+        cx.notify();
+    }
+
+    /// Run a change to the stored conversations. The list follows through
+    /// the core's own events; only a failure needs saying here.
+    fn change<F>(&mut self, cx: &mut Context<Self>, call: impl FnOnce(Arc<Core>) -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let Some(core) = self.core.clone() else { return };
+        let done = core.spawn(call(core.clone()));
+        cx.spawn(async move |this, cx| {
+            let failure = match done.await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => error,
+                Err(error) => error.to_string(),
+            };
+            tracing::warn!("[native] a change to a conversation failed: {failure}");
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(failure.into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The conversation in front, if it has a row yet.
     fn selected(&self) -> Option<i32> {
         self.tabs.active_tab()?.spec.conversation_id
@@ -573,6 +687,10 @@ impl Shell {
             DevCommand::Select { .. } => "select",
             DevCommand::Attach(_) => "attach",
             DevCommand::Bench { .. } => "bench",
+            DevCommand::Rename { .. } => "rename",
+            DevCommand::Pin { .. } => "pin",
+            DevCommand::Delete(_) => "delete",
+            DevCommand::Search(_) => "search",
             DevCommand::Tab(_) => "tab",
             DevCommand::CloseTab(_) => "close-tab",
         });
@@ -595,6 +713,21 @@ impl Shell {
             DevCommand::Attach(path) => self.with_conversation(cx, |view, cx| view.attach_files(vec![path], cx)),
             DevCommand::Bench { messages, seconds } => {
                 self.with_conversation(cx, |view, cx| view.bench(messages, seconds, cx))
+            }
+            DevCommand::Rename { id, title } => self.rename_conversation(id, title, cx),
+            DevCommand::Pin { id, on } => self.pin_conversation(id, on, cx),
+            DevCommand::Delete(id) => self.delete_conversation(id, cx),
+            DevCommand::Search(text) => {
+                // Setting the box's text from here is not typing: the list
+                // is told directly.
+                self.query = text.clone();
+                self.rebuild_rows();
+                let (window, search) = (self.window, self.search.clone());
+                cx.spawn(async move |_, cx| {
+                    let _ = window.update(cx, |_, window, cx| search.update(cx, |state, cx| state.set_value(text, window, cx)));
+                })
+                .detach();
+                cx.notify();
             }
             DevCommand::Tab(index) => self.activate_tab(index, cx),
             DevCommand::CloseTab(index) => self.close_tab(index, cx),
@@ -647,7 +780,7 @@ impl Shell {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = flatten(&self.sidebar, &self.collapsed);
+        self.rows = flatten(&self.sidebar, &self.collapsed, &self.query);
     }
 
     fn import(&mut self, cx: &mut Context<Self>) {
@@ -710,6 +843,8 @@ impl Shell {
         self.language = settings;
         if locale != self.catalog.locale() {
             self.catalog = Rc::new(Catalog::load(locale));
+            let placeholder = self.catalog.t("Folder.sidebar.searchPlaceholder");
+            self.search.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
             for view in self.tabs.tabs().iter().filter_map(|tab| tab.content.clone()) {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, window, cx));
@@ -783,6 +918,16 @@ impl Shell {
             .filter_map(|index| {
                 let row = *self.rows.get(index)?;
                 Some(match row {
+                    Row::Pinned => div()
+                        .h(px(ROW_HEIGHT))
+                        .w_full()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.t("Folder.sidebar.sectionPinned"))
+                        .into_any_element(),
                     Row::Folder { folder, conversations } => self.folder_row(index, folder, conversations, cx),
                     Row::Conversation(conversation) => self.conversation_row(index, conversation, cx),
                 })
@@ -844,7 +989,7 @@ impl Shell {
             "pending_review" => cx.theme().warning,
             _ => cx.theme().border,
         };
-        h_flex()
+        let row = h_flex()
             .id(("conversation", index))
             .h(px(ROW_HEIGHT))
             .w_full()
@@ -852,11 +997,49 @@ impl Shell {
             .pr_3()
             .gap_2()
             .items_center()
-            .cursor_pointer()
             .when(selected, |row| row.bg(cx.theme().accent))
             .hover(|style| style.bg(cx.theme().accent))
+            .child(div().flex_none().size_2().rounded_full().bg(dot));
+
+        // Being renamed: the title is a box to type in.
+        if let Some((_, input)) = self.renaming.as_ref().filter(|(renamed, _)| *renamed == id) {
+            return row.child(div().flex_1().min_w_0().child(Input::new(input).small())).into_any_element();
+        }
+        // Asked whether to delete it.
+        if self.deleting == Some(id) {
+            return row
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(self.title_of(summary)))
+                .child(
+                    div().id(SharedString::from(format!("delete-confirm-{id}"))).test_support().flex_none().child(
+                        Button::new(("delete-confirm", index))
+                            .danger()
+                            .xsmall()
+                            .label(self.t("Folder.conversationCard.delete"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_conversation(id, cx))),
+                    ),
+                )
+                .child(
+                    Button::new(("delete-cancel", index))
+                        .ghost()
+                        .xsmall()
+                        .label(self.t("Folder.sidebar.folderHeaderMenu.setAliasCancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.deleting = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let pinned = summary.pinned_at.is_some();
+        let (rename, pin, delete) = (
+            self.t("Folder.conversationCard.rename"),
+            self.t(if pinned { "Folder.conversationCard.unpin" } else { "Folder.conversationCard.pin" }),
+            self.t("Folder.conversationCard.delete"),
+        );
+        let shell = cx.entity().downgrade();
+        row.cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id, cx)))
-            .child(div().flex_none().size_2().rounded_full().bg(dot))
             .child(div().flex_1().min_w_0().truncate().text_sm().child(self.title_of(summary)))
             .child(
                 div()
@@ -865,6 +1048,23 @@ impl Shell {
                     .text_color(cx.theme().muted_foreground)
                     .child(short_time(summary.updated_at)),
             )
+            .context_menu(move |menu, _, _| {
+                let (to_rename, to_pin, to_delete) = (shell.clone(), shell.clone(), shell.clone());
+                menu.item(PopupMenuItem::new(rename.clone()).on_click(move |_, window, cx| {
+                    // Once the menu has closed: it takes the focus back as it goes.
+                    let shell = to_rename.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |this, cx| this.begin_rename(id, window, cx));
+                    });
+                }))
+                .item(PopupMenuItem::new(pin.clone()).on_click(move |_, _, cx| {
+                    let _ = to_pin.update(cx, |this, cx| this.pin_conversation(id, !pinned, cx));
+                }))
+                .separator()
+                .item(PopupMenuItem::new(delete.clone()).on_click(move |_, _, cx| {
+                    let _ = to_delete.update(cx, |this, cx| this.ask_delete(id, cx));
+                }))
+            })
             .into_any_element()
     }
 
@@ -892,6 +1092,9 @@ impl Shell {
                     .label(self.t(if self.importing { "Folder.sidebar.importing" } else { "Folder.sidebar.importLocalSessions" }))
                     .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
             );
+        let search = div().flex_none().px_2().py_1().child(
+            div().id("sidebar-search").test_support().child(Input::new(&self.search).small().cleanable(true)),
+        );
         let body = if self.rows.is_empty() {
             let hint = match self.status {
                 Status::Booting => self.t("SystemSettings.loading"),
@@ -921,7 +1124,7 @@ impl Shell {
                     cx.notify();
                 })),
         );
-        v_flex().size_full().bg(cx.theme().sidebar).child(header).child(body).child(footer)
+        v_flex().size_full().bg(cx.theme().sidebar).child(header).child(search).child(body).child(footer)
     }
 
     /// The tabs' titles and states, read out of the views that exist.
@@ -992,8 +1195,8 @@ impl Shell {
                         Button::new(("tab-close", index))
                             .ghost()
                             .xsmall()
-                            // A turn is running in it: pressed once, it asks.
-                            .label(if armed { self.t("Folder.chat.asyncTasks.stop") } else { "×".into() })
+                            // Something is under way in it: pressed once, it asks.
+                            .label(if armed { self.t("Folder.tabs.close") } else { "×".into() })
                             .when(armed, |button| button.danger())
                             .on_click(cx.listener(move |this, _, _, cx| this.close_tab(index, cx))),
                     ),
@@ -1142,29 +1345,52 @@ impl Render for Shell {
     }
 }
 
-/// Flatten folders and their conversations into the sidebar's rows: folders
-/// by most recently opened, conversations by most recently updated,
-/// collapsed folders reduced to their header. A folder with nothing in it
-/// still has its header: that is where its first conversation is started.
-/// Chat folders are bookkeeping of the chat channels, not places to work in.
-fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>) -> Vec<Row> {
+/// Flatten folders and their conversations into the sidebar's rows.
+///
+/// Pinned conversations come first under their own heading, most recently
+/// pinned first, and are not repeated under their folder. Then the folders
+/// by most recently opened, each with its conversations by most recently
+/// updated; a collapsed folder is reduced to its header. A folder with
+/// nothing in it still has its header: that is where its first conversation
+/// is started. Chat folders are bookkeeping of the chat channels, not places
+/// to work in.
+///
+/// With a `query`, only conversations whose title contains it (in any
+/// case) are listed, folders without a match are left out, and a collapsed
+/// folder is opened: a match must not hide.
+fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str) -> Vec<Row> {
+    let query = query.trim().to_lowercase();
+    let matches = |index: &usize| {
+        query.is_empty() || sidebar.conversations[*index].title.as_deref().unwrap_or_default().to_lowercase().contains(&query)
+    };
+    let mut pinned: Vec<usize> =
+        (0..sidebar.conversations.len()).filter(|index| sidebar.conversations[*index].pinned_at.is_some()).filter(matches).collect();
+    pinned.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].pinned_at));
+
     let mut by_folder: HashMap<i32, Vec<usize>> = HashMap::new();
     for (index, conversation) in sidebar.conversations.iter().enumerate() {
-        by_folder.entry(conversation.folder_id).or_default().push(index);
+        if conversation.pinned_at.is_none() && matches(&index) {
+            by_folder.entry(conversation.folder_id).or_default().push(index);
+        }
     }
     let mut folders: Vec<usize> = (0..sidebar.folders.len()).collect();
     folders.sort_by_key(|index| std::cmp::Reverse(sidebar.folders[*index].last_opened_at));
 
     let mut rows = Vec::new();
+    if !pinned.is_empty() {
+        rows.push(Row::Pinned);
+        rows.extend(pinned.into_iter().map(Row::Conversation));
+    }
     for folder in folders {
         let id = sidebar.folders[folder].id;
         let mut conversations = by_folder.remove(&id).unwrap_or_default();
-        if conversations.is_empty() && sidebar.folders[folder].kind == FolderKind::Chat {
+        let hidden = if query.is_empty() { sidebar.folders[folder].kind == FolderKind::Chat } else { true };
+        if conversations.is_empty() && hidden {
             continue;
         }
         conversations.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
         rows.push(Row::Folder { folder, conversations: conversations.len() });
-        if !collapsed.contains(&id) {
+        if !query.is_empty() || !collapsed.contains(&id) {
             rows.extend(conversations.into_iter().map(Row::Conversation));
         }
     }
@@ -1421,6 +1647,84 @@ mod tests {
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
+    /// The list's own actions, through the window: a conversation renamed
+    /// in its row, pinned, found by searching, and deleted after being asked.
+    #[gpui_kit::test]
+    fn a_conversation_is_renamed_pinned_found_and_deleted_from_the_list(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, dir.path().to_str().unwrap()).await.unwrap().id;
+            let mut ids = Vec::new();
+            for title in ["甲", "乙"] {
+                let row = conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None);
+                ids.push(row.await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 2);
+        let title_of = |shell: &Shell, id: i32| {
+            shell.sidebar.conversations.iter().find(|row| row.id == id).and_then(|row| row.title.clone())
+        };
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+
+        // Renamed in place: the row becomes a box holding the title.
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.begin_rename(ids[0], window, cx));
+            window.render_frame(cx);
+            window.press("ctrl-a", cx);
+            window.input("重构登录", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the new title", |shell| title_of(shell, ids[0]).as_deref() == Some("重构登录"));
+        // Its tab is called the same.
+        let tab_title = shell.update(cx, |shell, cx| shell.tab_labels(cx)[0].0.clone());
+        assert_eq!(tab_title.as_ref(), "重构登录");
+
+        // Pinned: it moves under the heading at the top.
+        shell.update(cx, |shell, cx| shell.pin_conversation(ids[0], true, cx));
+        until(cx, &shell, "the pin", |shell| shell.rows.first() == Some(&Row::Pinned));
+        assert_eq!(shell.update(cx, |shell, _| shell.rows.len()), 4, "heading, the pinned one, the folder, the other");
+
+        // Found by typing in the search box.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-search", cx);
+            window.input("乙", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the search", |shell| shell.rows.len() == 2);
+        assert!(matches!(shell.update(cx, |shell, _| shell.rows.clone()).as_slice(), [Row::Folder { conversations: 1, .. }, Row::Conversation(_)]));
+        cx.update_window(window, |_, window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the whole list again", |shell| shell.rows.len() == 4);
+
+        // Deleted, after the row has asked: its tab closes with it.
+        shell.update(cx, |shell, cx| shell.ask_delete(ids[0], cx));
+        assert_eq!(shell.update(cx, |shell, _| shell.sidebar.conversations.len()), 2, "asking deletes nothing");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(gpui_kit::SharedString::from(format!("delete-confirm-{}", ids[0])), cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the deletion", |shell| shell.sidebar.conversations.len() == 1);
+        assert!(shell.update(cx, |shell, _| shell.tabs.is_empty()));
+        assert_eq!(shell.update(cx, |shell, _| title_of(shell, ids[1])).as_deref(), Some("乙"));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
     /// Built through the core itself, so the fixture is whatever the real
     /// tables and queries produce.
     #[tokio::test(flavor = "multi_thread")]
@@ -1449,7 +1753,8 @@ mod tests {
         let sidebar = core.sidebar().await.expect("the sidebar loads");
         assert_eq!(sidebar.folders.len(), 3);
         assert_eq!(sidebar.conversations.len(), 3);
-        let title_at = |row: &Row| match row {
+        let title_at = |sidebar: &crate::core::Sidebar, row: &Row| match row {
+            Row::Pinned => "[pinned]".to_string(),
             Row::Conversation(index) => sidebar.conversations[*index].title.clone().unwrap(),
             Row::Folder { folder, conversations } => format!("[{}:{conversations}]", sidebar.folders[*folder].name),
         };
@@ -1457,13 +1762,35 @@ mod tests {
         // The most recently opened folder first, its newest conversation
         // first; the folder with nothing in it keeps its header, which is
         // where a first conversation is started from.
-        let rows = flatten(&sidebar, &HashSet::new());
-        let shown: Vec<String> = rows.iter().map(title_at).collect();
+        let rows = flatten(&sidebar, &HashSet::new(), "");
+        let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
         assert_eq!(shown, ["[newer:2]", "c", "b", "[empty:0]", "[older:1]", "a"]);
 
         // A collapsed folder keeps its header and its count.
-        let rows = flatten(&sidebar, &HashSet::from([newer]));
-        let shown: Vec<String> = rows.iter().map(title_at).collect();
+        let rows = flatten(&sidebar, &HashSet::from([newer]), "");
+        let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
         assert_eq!(shown, ["[newer:2]", "[empty:0]", "[older:1]", "a"]);
+
+        // A search lists the titles that contain it, in any case, with the
+        // folders they are in and nothing else; a collapsed folder opens.
+        let rows = flatten(&sidebar, &HashSet::from([newer]), " B ");
+        let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
+        assert_eq!(shown, ["[newer:1]", "b"]);
+        assert!(flatten(&sidebar, &HashSet::new(), "nothing like this").is_empty());
+
+        // Pinned conversations move under their own heading, the one pinned
+        // last first, and leave their folders.
+        for id in [titles[0].0, titles[2].0] {
+            conversation_service::update_pin(conn, id, true).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let sidebar = core.sidebar().await.expect("the sidebar loads");
+        let rows = flatten(&sidebar, &HashSet::new(), "");
+        let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
+        assert_eq!(shown, ["[pinned]", "c", "a", "[newer:1]", "b", "[empty:0]", "[older:0]"]);
+        // A search reaches them too.
+        let rows = flatten(&sidebar, &HashSet::new(), "a");
+        let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
+        assert_eq!(shown, ["[pinned]", "a"]);
     }
 }

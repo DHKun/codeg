@@ -51,6 +51,14 @@ pub enum DevCommand {
     /// Fill the open conversation with made-up messages and scroll through
     /// them for some seconds, logging how the frames came.
     Bench { messages: usize, seconds: f32 },
+    /// Give a conversation a new title.
+    Rename { id: i32, title: String },
+    /// Pin a conversation, or unpin it.
+    Pin { id: i32, on: bool },
+    /// Delete a conversation, as confirming at its row does.
+    Delete(i32),
+    /// Type into the list's search box.
+    Search(String),
     /// Bring the tab at this place to the front.
     Tab(usize),
     /// Press the close button of the tab at this place.
@@ -77,6 +85,10 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "connect" => Some(DevCommand::Connect),
         "select" => Some(DevCommand::Select { id: value("id")?, value: value("value")? }),
         "attach" => value("path").map(|path| DevCommand::Attach(path.into())),
+        "rename" => Some(DevCommand::Rename { id: value("id")?.parse().ok()?, title: value("title")? }),
+        "pin" => Some(DevCommand::Pin { id: value("id")?.parse().ok()?, on: value("on").as_deref() != Some("0") }),
+        "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
+        "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
         "tab" => value("index")?.parse().ok().map(DevCommand::Tab),
         "close-tab" => value("index")?.parse().ok().map(DevCommand::CloseTab),
         "bench" => Some(DevCommand::Bench {
@@ -140,6 +152,14 @@ mod tests {
             Some(DevCommand::Select { id: "model".into(), value: "smart".into() })
         );
         assert_eq!(dev_command("codeg://dev/select?id=model"), None);
+        assert_eq!(
+            dev_command("codeg://dev/rename?id=3&title=%E6%96%B0%E5%90%8D"),
+            Some(DevCommand::Rename { id: 3, title: "新名".into() })
+        );
+        assert_eq!(dev_command("codeg://dev/pin?id=3"), Some(DevCommand::Pin { id: 3, on: true }));
+        assert_eq!(dev_command("codeg://dev/pin?id=3&on=0"), Some(DevCommand::Pin { id: 3, on: false }));
+        assert_eq!(dev_command("codeg://dev/delete?id=3"), Some(DevCommand::Delete(3)));
+        assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
         assert_eq!(dev_command("codeg://dev/tab?index=2"), Some(DevCommand::Tab(2)));
         assert_eq!(dev_command("codeg://dev/close-tab?index=0"), Some(DevCommand::CloseTab(0)));
         assert_eq!(dev_command("codeg://dev/tab?index=x"), None);

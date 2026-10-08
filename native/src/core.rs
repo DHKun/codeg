@@ -465,6 +465,31 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    pub async fn rename_conversation(&self, id: i32, title: String) -> Result<(), String> {
+        let state = &self.state;
+        native_api::rename_conversation(&state.db.conn, &state.emitter, &state.chat_channel_manager, id, title)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn pin_conversation(&self, id: i32, pinned: bool) -> Result<(), String> {
+        native_api::pin_conversation(&self.state.db.conn, &self.state.emitter, id, pinned)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Delete a conversation: it leaves the list and loses its tab. The
+    /// agent's own session file is not touched.
+    pub async fn delete_conversation(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::conversations::delete_conversation_with_cleanup_core(
+            &self.state.emitter,
+            &self.state.db.conn,
+            id,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
     /// The tabs left open by the last run, and the version of that set.
     pub async fn opened_tabs(&self) -> (Vec<OpenedTab>, i64) {
         match codeg_lib::commands::conversations::list_opened_tabs_core(&self.state.db.conn).await {
