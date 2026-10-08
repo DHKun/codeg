@@ -61,6 +61,9 @@ pub enum DevCommand {
     Search(String),
     /// Show the settings page, or go back to the conversations.
     Settings,
+    /// On the settings page: choose a font's family (an empty one is the
+    /// toolkit's own) and, when given, its size.
+    Font { slot: String, family: Option<String>, size: Option<f32> },
     /// Show or hide the panel of what changed in the front conversation's folder.
     Changes,
     /// Show or hide the panel of the files in the front conversation's folder.
@@ -108,6 +111,11 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "delete" => value("id")?.parse().ok().map(DevCommand::Delete),
         "search" => Some(DevCommand::Search(value("text").unwrap_or_default())),
         "settings" => Some(DevCommand::Settings),
+        "font" => Some(DevCommand::Font {
+            slot: value("slot")?,
+            family: value("family"),
+            size: value("size").and_then(|size| size.parse().ok()),
+        }),
         "changes" => Some(DevCommand::Changes),
         "files" => Some(DevCommand::Files),
         "file" => value("path").map(DevCommand::File),
@@ -188,6 +196,14 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
         assert_eq!(dev_command("codeg://dev/changes"), Some(DevCommand::Changes));
         assert_eq!(dev_command("codeg://dev/settings"), Some(DevCommand::Settings));
+        assert_eq!(
+            dev_command("codeg://dev/font?slot=editor&family=Noto%20Sans%20Mono&size=15"),
+            Some(DevCommand::Font { slot: "editor".into(), family: Some("Noto Sans Mono".into()), size: Some(15.) })
+        );
+        assert_eq!(
+            dev_command("codeg://dev/font?slot=terminal&size=16"),
+            Some(DevCommand::Font { slot: "terminal".into(), family: None, size: Some(16.) })
+        );
         assert_eq!(dev_command("codeg://dev/files"), Some(DevCommand::Files));
         assert_eq!(dev_command("codeg://dev/file?path=src%2F%E5%86%85%E9%83%A8"), Some(DevCommand::File("src/内部".into())));
         assert_eq!(dev_command("codeg://dev/file"), None);

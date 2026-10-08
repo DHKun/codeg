@@ -19,7 +19,6 @@ use gpui_kit::*;
 use crate::core::{Core, GitError};
 use crate::i18n::Catalog;
 
-const ROW_HEIGHT: f32 = 18.0;
 /// A file that is new to git has no change to show, so its content is
 /// shown instead, up to this much of it.
 const NEW_FILE_BYTES: u64 = 256 * 1024;
@@ -475,6 +474,7 @@ impl ChangesView {
     }
 
     fn render_diff(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let line_height = crate::fonts::code_line_height(cx);
         let theme = cx.theme();
         range
             .filter_map(|index| {
@@ -488,7 +488,7 @@ impl ChangesView {
                 };
                 Some(
                     div()
-                        .h(px(ROW_HEIGHT))
+                        .h(line_height)
                         .w_full()
                         .px_3()
                         .whitespace_nowrap()
@@ -560,7 +560,7 @@ impl Render for ChangesView {
                             .flex_1()
                             .min_h_0()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs(),
+                            .text_size(cx.theme().mono_font_size),
                     )
                     // What to call the commit, and the button that makes it.
                     .child(

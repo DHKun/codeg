@@ -9,6 +9,7 @@ pub mod changes;
 pub mod conversation;
 pub mod core;
 pub mod files;
+pub mod fonts;
 pub mod guard;
 pub mod i18n;
 pub mod instance;

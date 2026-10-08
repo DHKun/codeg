@@ -28,8 +28,9 @@ use crate::core::Core;
 use crate::i18n::Catalog;
 use crate::picture;
 
+/// The height of a line of the tree, at the interface's usual size; it
+/// grows with the interface's font.
 const ROW_HEIGHT: f32 = 24.0;
-const LINE_HEIGHT: f32 = 18.0;
 /// What is shown of one line. A file with everything on one line (a
 /// minified script) would otherwise be laid out whole for one row.
 const LINE_CHARS: usize = 2000;
@@ -452,7 +453,7 @@ impl FilesView {
                     h_flex()
                         .id(SharedString::from(format!("file-{}", row.path)))
                         .test_support()
-                        .h(px(ROW_HEIGHT))
+                        .h(rems(ROW_HEIGHT / 16.))
                         .w_full()
                         .pl(px(8. + 14. * row.depth as f32))
                         .pr_3()
@@ -488,16 +489,18 @@ impl FilesView {
     }
 
     fn render_lines(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let line_height = crate::fonts::code_line_height(cx);
         let theme = cx.theme();
         let Preview::Plain(lines) = &self.preview else { return Vec::new() };
         // Wide enough for the last line's number.
         let digits = lines.len().to_string().len().max(2) as f32;
+        let digit = f32::from(theme.mono_font_size) * 0.62;
         range
             .filter_map(|index| {
                 let line = lines.get(index)?;
                 Some(
                     h_flex()
-                        .h(px(LINE_HEIGHT))
+                        .h(line_height)
                         .w_full()
                         .gap_3()
                         .px_2()
@@ -505,7 +508,7 @@ impl FilesView {
                         .child(
                             h_flex()
                                 .flex_none()
-                                .w(px(8. * digits))
+                                .w(px(digit * digits))
                                 .justify_end()
                                 .text_color(theme.muted_foreground)
                                 .child((index + 1).to_string()),
@@ -581,7 +584,7 @@ impl Render for FilesView {
                     .flex_1()
                     .min_h_0()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
+                    .text_size(cx.theme().mono_font_size)
                     .into_any_element(),
             ),
         };

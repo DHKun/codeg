@@ -1351,6 +1351,9 @@ impl ConversationView {
         });
         v_flex()
             .flex_1()
+            // In a short window it gives way, not the box to type in under it.
+            .min_h_0()
+            .overflow_hidden()
             .items_center()
             .justify_center()
             .gap_4()

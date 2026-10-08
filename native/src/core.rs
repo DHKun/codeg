@@ -32,6 +32,10 @@ use tokio::sync::broadcast;
 /// The `app_metadata` key the Tauri build keeps the theme mode under
 /// (`commands/windows.rs`, which only exists in the Tauri build).
 const APPEARANCE_MODE_KEY: &str = "appearance_mode";
+/// The `app_metadata` key the font choices are stored under. The Tauri
+/// build keeps its own in the webview's local storage, as CSS font stacks;
+/// there is nothing of it to read from here.
+const FONTS_KEY: &str = "native_fonts";
 /// Where the selector choices are kept (see [`SelectorPrefs`]).
 const SELECTOR_PREFS_KEY: &str = "native_selector_prefs";
 
@@ -49,7 +53,12 @@ pub struct Core {
     /// system's own), kept here so that opening a terminal does not wait
     /// for the database.
     default_shell: Mutex<Option<String>>,
+    /// The way into the queue of [`Core::in_order`].
+    ordered: tokio::sync::mpsc::UnboundedSender<Ordered>,
 }
+
+/// One piece of work in the queue of [`Core::in_order`].
+type Ordered = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// What the user last picked in an agent's selectors (model, mode, and
 /// whatever else the agent offers), applied to that agent's next session
@@ -345,8 +354,16 @@ impl Core {
             });
         }
 
+        let (ordered, mut queue) = tokio::sync::mpsc::unbounded_channel::<Ordered>();
+        tokio::spawn(async move {
+            while let Some(work) = queue.recv().await {
+                work.await;
+            }
+        });
+
         Ok(Arc::new(Core {
             state,
+            ordered,
             runtime: tokio::runtime::Handle::current(),
             events: Mutex::new(Some(events)),
             selector_prefs: tokio::sync::Mutex::new(()),
@@ -359,6 +376,22 @@ impl Core {
     /// the UI's executor.
     pub fn spawn<T: Send + 'static>(&self, future: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         self.runtime.spawn(future)
+    }
+
+    /// Run `future` on the core's runtime once everything handed in before
+    /// it has finished.
+    ///
+    /// For storing what the user chose. Two writes of one setting that are
+    /// under way at once may land in either order, and when the older one
+    /// lands last it is what the next start reads: the choice made second
+    /// is shown, the one made first is kept. Handed in here, they land in
+    /// the order they were made.
+    pub fn in_order<T: Send + 'static>(&self, future: impl Future<Output = T> + Send + 'static) -> tokio::sync::oneshot::Receiver<T> {
+        let (done, result) = tokio::sync::oneshot::channel();
+        let _ = self.ordered.send(Box::pin(async move {
+            let _ = done.send(future.await);
+        }));
+        result
     }
 
     /// The core's event stream. `None` after the first call.
@@ -909,6 +942,19 @@ impl Core {
             &settings,
         );
         Ok(())
+    }
+
+    /// The fonts the user chose. What cannot be read is no choice.
+    pub async fn fonts(&self) -> crate::fonts::Fonts {
+        match app_metadata_service::get_value(&self.state.db.conn, FONTS_KEY).await {
+            Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+            _ => Default::default(),
+        }
+    }
+
+    pub async fn set_fonts(&self, fonts: &crate::fonts::Fonts) -> Result<(), String> {
+        let raw = serde_json::to_string(fonts).map_err(|error| error.to_string())?;
+        app_metadata_service::upsert_value(&self.state.db.conn, FONTS_KEY, &raw).await.map_err(|error| error.to_string())
     }
 
     pub async fn appearance(&self) -> Appearance {

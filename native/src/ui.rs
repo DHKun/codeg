@@ -29,6 +29,7 @@ use gpui_kit::*;
 use crate::agents::{AgentsView, Progress};
 use crate::changes::ChangesView;
 use crate::files::FilesView;
+use crate::fonts::{self, Fonts, FontsView};
 use crate::shell_setting::ShellSettingView;
 use crate::conversation::{ConversationEvent, ConversationView, Subject};
 use crate::tabs::{TabSet, TabSpec};
@@ -38,6 +39,8 @@ use crate::i18n::{Catalog, Locale};
 use crate::link::DevCommand;
 
 const APP_ID: &str = "codeg-native";
+/// The height of a line of the sidebar, at the interface's usual size; it
+/// grows with the interface's font.
 const ROW_HEIGHT: f32 = 34.0;
 /// Channels whose events mean the sidebar's data changed.
 const SIDEBAR_CHANNELS: [&str; 5] = [
@@ -104,6 +107,9 @@ pub struct Shell {
     agents: Option<Entity<AgentsView>>,
     /// The part of the settings page that names the shell of new terminals.
     shell_setting: Option<Entity<ShellSettingView>>,
+    /// The fonts in force, and the part of the settings page that chooses them.
+    fonts: Fonts,
+    fonts_view: Option<Entity<FontsView>>,
     status: Status,
     page: Page,
     sidebar: Sidebar,
@@ -224,6 +230,8 @@ impl Shell {
             choices: Vec::new(),
             agents: None,
             shell_setting: None,
+            fonts: Fonts::default(),
+            fonts_view: None,
             sidebar: Sidebar::default(),
             rows: Vec::new(),
             collapsed: HashSet::new(),
@@ -288,11 +296,12 @@ impl Shell {
         let load = cx.spawn_in(window, async move |this, cx| {
             let task = settings.spawn({
                 let core = settings.clone();
-                async move { (core.language_settings().await, core.appearance().await, core.opened_tabs().await) }
+                async move { (core.language_settings().await, core.appearance().await, core.fonts().await, core.opened_tabs().await) }
             });
-            if let Ok((language, appearance, (tabs, version))) = task.await {
+            if let Ok((language, appearance, chosen, (tabs, version))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.apply_language(language, window, cx);
+                    this.fonts = chosen;
                     this.apply_appearance(appearance, window, cx);
                     this.tabs_version = version;
                     this.restore = Some(tabs);
@@ -406,9 +415,14 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 let Some(core) = core else { return };
                 let _ = window.update(cx, |_, window, cx| {
-                    let view = cx.new(|cx| ShellSettingView::new(core, catalog, window, cx));
+                    let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
+                    let chosen = this.read_with(cx, |this, _| this.fonts.clone()).unwrap_or_default();
+                    let fonts_view = cx.new(|cx| FontsView::new(core, catalog, chosen, window, cx));
                     let _ = this.update(cx, |this, cx| {
+                        // What is chosen on the page is what a change of theme puts back.
+                        cx.observe(&fonts_view, |this, view, cx| this.fonts = view.read(cx).fonts().clone()).detach();
                         this.shell_setting = Some(view);
+                        this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
                 });
@@ -428,6 +442,10 @@ impl Shell {
 
     pub fn terminal_views(&self) -> &[Entity<TerminalView>] {
         &self.terminals
+    }
+
+    pub fn fonts_view(&self) -> Option<Entity<FontsView>> {
+        self.fonts_view.clone()
     }
 
     pub fn agent_choices(&self) -> &[AgentType] {
@@ -1149,6 +1167,7 @@ impl Shell {
             DevCommand::Delete(_) => "delete",
             DevCommand::Search(_) => "search",
             DevCommand::Settings => "settings",
+            DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
             DevCommand::Files => "files",
             DevCommand::File(_) => "file",
@@ -1195,6 +1214,23 @@ impl Shell {
                 cx.notify();
             }
             DevCommand::Settings => self.toggle_settings(cx),
+            DevCommand::Font { slot, family, size } => {
+                let (window, view) = (self.window, self.fonts_view.clone());
+                cx.spawn(async move |_, cx| {
+                    let (Some(view), Some(slot)) = (view, fonts::Slot::parse(&slot)) else { return };
+                    let _ = window.update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            if let Some(family) = family {
+                                view.set_family(slot, Some(family), window, cx);
+                            }
+                            if size.is_some() {
+                                view.set_size(slot, size, cx);
+                            }
+                        })
+                    });
+                })
+                .detach();
+            }
             DevCommand::Changes => self.toggle_changes(cx),
             DevCommand::Files => self.toggle_files(cx),
             DevCommand::File(path) => {
@@ -1347,6 +1383,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.fonts_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
         }
         cx.notify();
     }
@@ -1354,7 +1394,7 @@ impl Shell {
     fn choose_language(&mut self, settings: SystemLanguageSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_language(settings.clone(), window, cx);
         if let Some(core) = self.core.clone() {
-            let stored = core.spawn({
+            let stored = core.in_order({
                 let core = core.clone();
                 async move { core.set_language_settings(settings).await }
             });
@@ -1373,13 +1413,17 @@ impl Shell {
             Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
             Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
         }
+        // A theme may name fonts of its own: the user's choice goes over them.
+        if self.fonts != Fonts::default() {
+            self.fonts = fonts::apply(&self.fonts, cx);
+        }
         cx.notify();
     }
 
     fn choose_appearance(&mut self, appearance: Appearance, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_appearance(appearance, window, cx);
         if let Some(core) = self.core.clone() {
-            let stored = core.spawn({
+            let stored = core.in_order({
                 let core = core.clone();
                 async move { core.set_appearance(appearance).await }
             });
@@ -1417,7 +1461,7 @@ impl Shell {
                 let row = *self.rows.get(index)?;
                 Some(match row {
                     Row::Pinned => div()
-                        .h(px(ROW_HEIGHT))
+                        .h(rems(ROW_HEIGHT / 16.))
                         .w_full()
                         .px_3()
                         .flex()
@@ -1456,7 +1500,7 @@ impl Shell {
             .child(div().w_3().text_xs().text_color(cx.theme().muted_foreground).child(if collapsed { "▸" } else { "▾" }))
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name));
         h_flex()
-            .h(px(ROW_HEIGHT))
+            .h(rems(ROW_HEIGHT / 16.))
             .w_full()
             .pl_3()
             .pr_1()
@@ -1489,7 +1533,7 @@ impl Shell {
         };
         let row = h_flex()
             .id(("conversation", index))
-            .h(px(ROW_HEIGHT))
+            .h(rems(ROW_HEIGHT / 16.))
             .w_full()
             .pl_7()
             .pr_3()
@@ -1793,6 +1837,7 @@ impl Shell {
             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(self.t("SettingsShell.title")))
             .child(section(self.t("AppearanceSettings.themeMode")))
             .child(h_flex().gap_2().children(appearance))
+            .children(self.fonts_view.clone().map(|view| div().max_w(px(860.)).child(view)))
             .child(section(self.t("SystemSettings.languageTitle")))
             .child(h_flex().gap_2().flex_wrap().child(follow_system).children(languages))
             .children(self.shell_setting.clone().map(|view| div().pt_2().max_w(px(860.)).child(view)))

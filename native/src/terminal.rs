@@ -11,14 +11,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codeg_lib::web::event_bridge::WebEvent;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 use crate::core::{terminal_channels, Core, TerminalControl};
+use crate::fonts::TerminalFont;
 use crate::term::{self, Emulator, Key, Snapshot};
 
-const FONT_SIZE: f32 = 13.0;
-const LINE_HEIGHT: f32 = 18.0;
+/// A line's height for a font size: 18 pixels at 13.
+fn line_height_for(size: f32) -> f32 {
+    (size * 18.0 / 13.0).round()
+}
 /// Lines moved by one notch of the wheel.
 const WHEEL_LINES: i32 = 3;
 
@@ -269,7 +271,7 @@ impl TerminalView {
         }
         let lines = match event.delta {
             ScrollDelta::Lines(delta) => (delta.y * WHEEL_LINES as f32).round() as i32,
-            ScrollDelta::Pixels(delta) => (f32::from(delta.y) / LINE_HEIGHT).round() as i32,
+            ScrollDelta::Pixels(delta) => (f32::from(delta.y) / line_height_for(TerminalFont::current(cx).size)).round() as i32,
         };
         if lines != 0 {
             self.screen.scroll(lines);
@@ -343,17 +345,16 @@ struct Metrics {
     cell_width: Pixels,
     line_height: Pixels,
     font: Font,
+    size: Pixels,
 }
 
-fn metrics(family: SharedString, window: &Window) -> Metrics {
-    let font = font(family);
+fn metrics(chosen: TerminalFont, window: &Window) -> Metrics {
+    let font = font(chosen.family);
+    let size = px(chosen.size);
     let text_system = window.text_system();
     let font_id = text_system.resolve_font(&font);
-    let cell_width = text_system
-        .advance(font_id, px(FONT_SIZE), 'm')
-        .map(|advance| advance.width)
-        .unwrap_or(px(FONT_SIZE * 0.6));
-    Metrics { cell_width, line_height: px(LINE_HEIGHT), font }
+    let cell_width = text_system.advance(font_id, size, 'm').map(|advance| advance.width).unwrap_or(size * 0.6);
+    Metrics { cell_width, line_height: px(line_height_for(chosen.size)), font, size }
 }
 
 /// Draw the grid. Runs of narrow cells with the same style are shaped
@@ -396,7 +397,7 @@ fn paint_grid(
             underline: style.underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(colour(style.fg)), wavy: false }),
             strikethrough: None,
         };
-        let line = window.text_system().shape_line(text.into(), px(FONT_SIZE), &[run], None);
+        let line = window.text_system().shape_line(text.into(), metrics.size, &[run], None);
         let _ = line.paint(cell(col, row), metrics.line_height, TextAlign::Left, None, window, cx);
     };
 
@@ -448,7 +449,7 @@ fn paint_grid(
             underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
             strikethrough: None,
         };
-        let line = window.text_system().shape_line(marked.to_string().into(), px(FONT_SIZE), &[run], None);
+        let line = window.text_system().shape_line(marked.to_string().into(), metrics.size, &[run], None);
         let _ = line.paint(cursor.origin, metrics.line_height, TextAlign::Left, None, window, cx);
     }
     Some(cursor)
@@ -461,7 +462,7 @@ impl Render for TerminalView {
         let focused = self.focus.is_focused(window);
         let snapshot = self.screen.snapshot();
         let marked = self.marked.clone();
-        let family = cx.theme().mono_font_family.clone();
+        let chosen = TerminalFont::current(cx);
 
         div()
             .id("terminal")
@@ -474,7 +475,7 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
             .child(
                 canvas(
-                    move |_, window, _| metrics(family, window),
+                    move |_, window, _| metrics(chosen, window),
                     move |bounds, metrics, window, cx| {
                         let cols = (bounds.size.width / metrics.cell_width).floor().max(2.0) as usize;
                         let rows = (bounds.size.height / metrics.line_height).floor().max(1.0) as usize;

@@ -10,6 +10,11 @@
 //! The shell of new terminals: a path typed into the page is stored by the
 //! core, a terminal opened afterwards starts that program, and the system's
 //! own shell can be gone back to.
+//!
+//! Fonts: a size stepped on the page is on the theme at once and stored, a
+//! family that is not installed changes nothing (the toolkit would panic on
+//! it), one that is installed is taken from what the page offers, and
+//! everything can be put back.
 
 mod common;
 
@@ -18,8 +23,10 @@ use std::time::{Duration, Instant};
 use codeg_lib::models::AgentType;
 use codeg_native::agents::{AgentRow, Kind, Standing};
 use codeg_native::core::Core;
+use codeg_native::fonts::{Fonts, Slot, TerminalFont};
 use codeg_native::ui::{Booted, Launch, Shell};
 use common::{register_fake_agent, register_missing_agent, Sandbox};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
 
@@ -198,6 +205,99 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     until(cx, &shell, "the choice to be cleared", |_, cx| setting.read(cx).stored().is_none());
     assert_eq!(runtime.block_on(core.terminal_shell()).0, None);
     assert!(setting.update(cx, |setting, _| !setting.is_custom()));
+
+    // ---- fonts --------------------------------------------------------------
+
+    let fonts = shell.update(cx, |shell, _| shell.fonts_view()).expect("the fonts part of the page");
+    let chosen = |cx: &mut TestAppContext| fonts.update(cx, |fonts, _| fonts.fonts().clone());
+    let on_theme = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let theme = cx.theme();
+            (f32::from(theme.font_size), theme.font_family.to_string(), f32::from(theme.mono_font_size), theme.mono_font_family.to_string())
+        })
+    };
+    let (size, family, mono_size, mono_family) = on_theme(cx);
+    assert_eq!(chosen(cx), Fonts::default());
+
+    // The interface a pixel larger: on the theme at once, and stored.
+    press(cx, "font-larger-interface");
+    assert_eq!(chosen(cx).interface.size, Some(size + 1.));
+    assert_eq!(on_theme(cx).0, size + 1.);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime.block_on(core.fonts()).interface.size != Some(size + 1.) {
+        assert!(Instant::now() < deadline, "the size was never stored");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Many changes in one breath: what ends up stored is the last of them.
+    // (Each is saved on its own; saved side by side they landed in any order.)
+    fonts.update(cx, |fonts, cx| {
+        for _ in 0..8 {
+            fonts.step(Slot::Editor, 1., cx);
+        }
+        fonts.step(Slot::Editor, -3., cx);
+    });
+    assert_eq!(on_theme(cx).2, mono_size + 5.);
+    // After everything handed to the core before this has been done:
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert_eq!(runtime.block_on(core.fonts()).editor.size, Some(mono_size + 5.));
+    fonts.update(cx, |fonts, cx| fonts.set_size(Slot::Editor, None, cx));
+    assert_eq!(on_theme(cx).2, mono_size);
+    // The terminal has a size of its own.
+    let terminal_size = cx.update(|cx| TerminalFont::current(cx).size);
+    press(cx, "font-smaller-terminal");
+    assert_eq!(cx.update(|cx| TerminalFont::current(cx).size), terminal_size - 1.);
+    assert_eq!(on_theme(cx).2, mono_size, "code keeps its own");
+
+    // A family this machine does not have: said so, and nothing changes.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("font-family-editor", cx);
+        window.input("No Such Family 4711", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(fonts.update(cx, |fonts, _| fonts.is_unknown(Slot::Editor)));
+    assert_eq!(chosen(cx).editor.family, None);
+    assert_eq!(on_theme(cx).3, mono_family);
+
+    // One it has, picked from what the page offers for the first letters
+    // typed. (The toolkit's test platform has no fonts at all, so here this
+    // part is skipped; it runs where there are fonts, and the smoke check
+    // of the settings page does it in a real window.)
+    let installed = fonts.update(cx, |fonts, _| fonts.installed().to_vec());
+    let wanted = installed.iter().find(|name| name.len() > 4 && name.is_ascii() && **name != mono_family).cloned();
+    if let Some(wanted) = wanted {
+        let begins: String = wanted.chars().take(wanted.len() - 1).collect();
+        cx.update_window(window, |_, window, cx| {
+            window.click("font-family-editor", cx);
+            window.press("ctrl-a", cx);
+            window.input(&begins, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (slot, offered) = fonts.update(cx, |fonts, _| fonts.offered()).expect("families are offered");
+        assert_eq!(slot, Slot::Editor);
+        let at = offered.iter().position(|name| *name == wanted).expect("the family is among those offered");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(gpui_kit::SharedString::from(format!("font-offer-editor-{at}")), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(chosen(cx).editor.family.as_deref(), Some(wanted.as_str()));
+        assert_eq!(on_theme(cx).3, wanted);
+        assert!(!fonts.update(cx, |fonts, _| fonts.is_unknown(Slot::Editor)));
+    }
+
+    // Everything back to what it was.
+    press(cx, "fonts-reset");
+    assert_eq!(chosen(cx), Fonts::default());
+    assert_eq!(on_theme(cx), (size, family, mono_size, mono_family));
+    assert_eq!(cx.update(|cx| TerminalFont::current(cx).size), terminal_size);
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert_eq!(runtime.block_on(core.fonts()), Fonts::default());
 
     runtime.block_on(core.shut_down());
     runtime.shutdown_timeout(Duration::from_secs(2));
