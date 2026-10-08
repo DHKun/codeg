@@ -1590,6 +1590,7 @@ impl Shell {
             DevCommand::Changes => "changes",
             DevCommand::Files => "files",
             DevCommand::Fork => "fork",
+            DevCommand::StopTask(_) => "stop-task",
             DevCommand::Log => "log",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -1688,6 +1689,11 @@ impl Shell {
             DevCommand::Changes => self.toggle_changes(cx),
             DevCommand::Files => self.toggle_files(cx),
             DevCommand::Fork => self.with_conversation(cx, |view, cx| view.fork(None, cx)),
+            DevCommand::StopTask(index) => self.with_conversation(cx, |view, cx| {
+                if let Some((task, _)) = view.background_tasks().into_iter().nth(index) {
+                    view.stop_task(task, cx);
+                }
+            }),
             DevCommand::Log => self.toggle_log(cx),
             DevCommand::Commit { index, file } => {
                 if let Some(panel) = self.log_panel() {

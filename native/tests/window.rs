@@ -283,6 +283,21 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     drive(cx, window, |_, _| {});
     until(cx, &view, "the files turn to be over", |view| !view.is_busy());
 
+    // Work left running behind a turn is listed over the transcript, and
+    // outlives the turn. One stops when asked to; one will not be stopped,
+    // and that is said. Word of a task never announced makes no row.
+    assert!(view.update(cx, |view, _| view.background_tasks()).is_empty());
+    view.update(cx, |view, cx| view.submit("放到后台跑".into(), cx));
+    until(cx, &view, "the background turn to be over", |view| !view.is_busy() && view.transcript().last() == Some(&said("放到后台了。")));
+    let running = |pairs: &[(&str, &str)]| pairs.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect::<Vec<_>>();
+    assert_eq!(view.update(cx, |view, _| view.background_tasks()), running(&[("exec-1", "sleep 400"), ("wf-1", "nightly")]));
+    drive(cx, window, |window, cx| window.click(("task-stop", 0usize), cx));
+    until(cx, &view, "the shell to stop", |view| view.background_tasks() == running(&[("wf-1", "nightly")]));
+    assert_eq!(view.update(cx, |view, _| view.side_notice()), None, "it stopped: nothing to say");
+    drive(cx, window, |window, cx| window.click(("task-stop", 0usize), cx));
+    until(cx, &view, "word that it will not stop", |view| view.side_notice().as_deref() == Some("无法停止该任务，它可能已经结束。"));
+    assert_eq!(view.update(cx, |view, _| view.background_tasks()), running(&[("wf-1", "nightly")]));
+
     // Closing the window closes the session, and with it the agent.
     drop(view);
     cx.update_window(window, |_, window, _| window.remove_window()).expect("close the window");

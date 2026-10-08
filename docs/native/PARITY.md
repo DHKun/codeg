@@ -129,7 +129,7 @@
 | 1.21 | 运行中反馈（中途给 agent 留言） | `chat/feedback-dialog`、`feedback-notes-display` | `submit_session_feedback`、`get_feedback_settings` | `feedback-settings://changed` | — | 完成。见第 7 组旁的说明：agent 拿到看留言的工具时，干活期间发出去的话成为留言，显示在输入框上方并标明是否已读。带图片的留言、一轮结束后没读到的留言改发为消息没做 |
 | 1.22 | 分叉会话 | `chat/` | `acp_fork` | — | — | 完成。标题栏的「分叉会话」（从末尾）和回复上右键的「从此处分叉」；没连上的会话先连再分。从中间分只对着假 agent 验证了「定位不了就不分」，没在真 agent 上分过 |
 | 1.23 | 目标控制（goal） | `message/goal-tool-call`、`goal-control-context` | `acp_goal_control` | `acp://event` | — | 未开始 |
-| 1.24 | 后台任务条、停止异步任务 | `chat/async-task-strip`、`message/background-task-card` | `acp_stop_async_task` | `acp://event` | — | 未开始 |
+| 1.24 | 后台任务条、停止异步任务 | `chat/async-task-strip`、`message/background-task-card` | `acp_stop_async_task` | `acp://event` | — | 进行中。标题栏下的任务条和「停止」做了；打开输出文件、记录里的后台任务卡片没做。只对着假 agent 验证过 |
 | 1.25 | 生成的图片、HTML 文件预览、回复产物 | `message/generated-images-block`、`html-file-previews`、`reply-artifacts` | `read_file_base64` | — | 图片；HTML 预览要走浏览器辅助进程 | 未开始 |
 | 1.26 | 选中文字后的操作气泡、引用到输入框 | `message/selection-action-bubble`、`composer/quote-decoration` | — | — | 文本选择 | 未开始 |
 | 1.27 | 从消息创建待办任务 | `message/use-create-task-from-message` | `work_task_create` | — | — | 未开始 |

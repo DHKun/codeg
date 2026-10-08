@@ -670,6 +670,12 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// Ask the agent to stop work it left running behind its turns. `false`
+    /// is the agent declining: it does not know the task, or it has ended.
+    pub async fn stop_task(&self, connection_id: &str, task: &str) -> Result<bool, String> {
+        self.state.connection_manager.stop_async_task(connection_id, task).await.map_err(|error| error.to_string())
+    }
+
     pub async fn respond_permission(&self, connection_id: &str, request_id: &str, option_id: &str) -> Result<(), String> {
         self.state
             .connection_manager

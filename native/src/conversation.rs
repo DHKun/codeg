@@ -378,6 +378,9 @@ pub struct ConversationView {
     /// A branch asked for when no session was open: made once one is, at
     /// the place named.
     fork_wanted: Option<Option<usize>>,
+    /// The background tasks the agent has been asked to stop and has not
+    /// answered about yet.
+    stopping: HashSet<String>,
     /// How much handed-on work was last logged: all of it, and what has ended.
     logged_handed_on: (usize, usize),
     /// The tool cards the user opened to see all of, by place in the list.
@@ -458,6 +461,7 @@ impl ConversationView {
             plan_opened: false,
             forking: false,
             fork_wanted: None,
+            stopping: HashSet::new(),
             logged_handed_on: (0, 0),
             opened: HashSet::new(),
             bench: None,
@@ -566,6 +570,48 @@ impl ConversationView {
     /// Whether the view has a session open with its agent.
     pub fn is_connected(&self) -> bool {
         self.connection.is_some() && self.live.status == Some(ConnectionStatus::Connected)
+    }
+
+    /// What the agent has running behind its turns: `(its id, its name)`.
+    pub fn background_tasks(&self) -> Vec<(String, String)> {
+        self.live.running_tasks().into_iter().map(|task| (task.task_id.clone(), task.name.clone())).collect()
+    }
+
+    /// Ask the agent to stop one of them. It goes from the list when the
+    /// agent says it has stopped; a refusal is said, or nothing would show
+    /// that the button was pressed at all.
+    pub fn stop_task(&mut self, task: String, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.as_ref().map(|connection| connection.id.clone()) else { return };
+        if !self.stopping.insert(task.clone()) {
+            return;
+        }
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = core.spawn({
+                let (core, task) = (core.clone(), task.clone());
+                async move { core.stop_task(&connection, &task).await }
+            });
+            let result = asked.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.stopping.remove(&task);
+                tracing::info!("[native] background task stop asked: {}", match &result {
+                    Ok(true) => "stopped",
+                    Ok(false) => "declined",
+                    Err(_) => "failed",
+                });
+                let said = match result {
+                    Ok(true) => None,
+                    Ok(false) => Some((this.t("Folder.chat.asyncTasks.stopDeclined"), false)),
+                    Err(error) => Some((this.catalog.tf("Folder.chat.asyncTasks.stopFailed", &[("error", error.as_str().into())]).into(), true)),
+                };
+                if let Some((text, grave)) = said {
+                    this.live.notice = Some(crate::live::Notice { text, grave });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Whether the agent can branch this session, as far as is known: with
@@ -1926,6 +1972,56 @@ impl ConversationView {
             .into_any_element()
     }
 
+    /// Under the header: what the agent has running behind its turns, each
+    /// with the way to stop it. It stays put while the transcript scrolls.
+    fn render_tasks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tasks = self.live.running_tasks();
+        if tasks.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let rows = tasks.into_iter().enumerate().map(|(index, task)| {
+            // What it is doing now, as far as the agent says.
+            let doing = [task.phase.as_deref(), task.current_agent.as_deref(), task.summary.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|said| !said.is_empty())
+                .or(task.last_tool_name.as_deref())
+                .or(Some(task.description.as_str()).filter(|description| !description.is_empty() && *description != task.name));
+            let id = task.task_id.clone();
+            let stopping = self.stopping.contains(&task.task_id);
+            h_flex()
+                .h_7()
+                .px_6()
+                .gap_3()
+                .items_center()
+                .text_xs()
+                .child(div().flex_none().font_family(theme.mono_font_family.clone()).text_color(muted).child(task.task_type.clone()))
+                .child(div().flex_none().max_w_1_2().truncate().child(task.name.clone()))
+                .when(task.state != "running", |row| row.child(div().flex_none().text_color(theme.warning).child(task.state.clone())))
+                .child(div().flex_1().min_w_0().truncate().text_color(muted).children(doing.map(|doing| clip(doing, 1))))
+                .children(task.usage.as_ref().map(|usage| {
+                    let count = crate::i18n::Arg::Number(usage.total_tokens as f64);
+                    div().flex_none().text_color(muted).child(self.catalog.tf("Folder.chat.asyncTasks.tokens", &[("count", count)]))
+                }))
+                .when(task.can_stop, |row| {
+                    row.child(
+                        div().id(("task-stop", index)).test_support().flex_none().child(
+                            Button::new(("task-stop-button", index))
+                                .ghost()
+                                .xsmall()
+                                .label(self.t("Folder.chat.asyncTasks.stop"))
+                                .loading(stopping)
+                                .disabled(stopping || self.connection.is_none())
+                                .on_click(cx.listener(move |this, _, _, cx| this.stop_task(id.clone(), cx))),
+                        ),
+                    )
+                })
+        });
+        Some(v_flex().flex_none().border_b_1().border_color(theme.border).bg(theme.muted.opacity(0.3)).children(rows).into_any_element())
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .flex_none()
@@ -2719,7 +2815,12 @@ impl Render for ConversationView {
                 .into_any_element(),
         };
         let question = self.render_question(cx);
-        v_flex().size_full().child(self.render_header(cx)).child(body).child(self.render_composer(question, cx))
+        v_flex()
+            .size_full()
+            .child(self.render_header(cx))
+            .children(self.render_tasks(cx))
+            .child(body)
+            .child(self.render_composer(question, cx))
     }
 }
 

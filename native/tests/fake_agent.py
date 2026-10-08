@@ -33,6 +33,10 @@ starts with a slash is answered with the command and what followed it. A
 prompt containing "计划" works through a plan of three steps, reporting
 each as it goes, and how full its context is.
 
+A prompt containing "后台" leaves two things running behind its turn: a
+shell, which stops when asked to, and a workflow, which reports how far it
+is and declines to be stopped.
+
 A prompt containing "委托" hands a question ("which model?") to another
 agent through `delegate_to_agent` (to this same scripted agent, under the
 name the server lists it by), waits for it with `get_delegation_status`,
@@ -54,6 +58,7 @@ cancelled = threading.Event()
 next_id = [1000]
 config = {"model": "fast"}
 mcp_servers = {}  # session id -> the MCP servers handed over with it
+background = {}  # id of something left running behind a turn -> its session
 
 
 class Mcp:
@@ -167,6 +172,23 @@ def run_prompt(request_id, params):
     if said.startswith("/"):
         name, _, rest = said[1:].partition(" ")
         text(session, f"命令：{name}；后面是：{rest.strip() or '（没有）'}")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "后台" in said:
+        call = {"toolCallId": "exec-1", "title": "sleep 400", "kind": "execute", "status": "in_progress",
+                "rawInput": {"command": "sleep 400"}}
+        update(session, {"sessionUpdate": "tool_call", **call})
+        update(session, {"sessionUpdate": "async_task_spawned", "asyncTaskId": "exec-1", "name": "sleep 400",
+                         "taskType": "shell", "showInTranscript": False, "canStop": True, "toolCallId": "exec-1"})
+        update(session, {"sessionUpdate": "async_task_spawned", "asyncTaskId": "wf-1", "name": "nightly",
+                         "taskType": "workflow", "description": "跑一遍夜间检查", "showInTranscript": True, "canStop": True})
+        update(session, {"sessionUpdate": "async_task_progress", "asyncTaskId": "wf-1", "summary": "第 2 步，共 5 步",
+                         "usage": {"totalTokens": 1200, "toolUses": 3, "durationMs": 4000}})
+        # Word of something never announced: to be ignored.
+        update(session, {"sessionUpdate": "async_task_progress", "asyncTaskId": "ghost", "summary": "不该出现"})
+        background["exec-1"] = background["wf-1"] = session
+        text(session, "放到后台了。")
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
@@ -406,6 +428,15 @@ def main():
             mcp_servers[session] = mcp_servers.get(params["sessionId"], [])
             send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": session, "configOptions": config_options()}})
             offer_commands(session)
+        elif method == "_session/async_task/stop":
+            task = params.get("asyncTaskId")
+            # The shell stops; the workflow will not be stopped.
+            session = background.pop(task, None) if task == "exec-1" else None
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopped": session is not None}})
+            if session is not None:
+                update(session, {"sessionUpdate": "async_task_state_update", "asyncTaskId": task, "state": "stopped",
+                                 "toolCallId": task})
+                update(session, {"sessionUpdate": "tool_call_update", "toolCallId": task, "status": "failed"})
         elif method == "session/prompt":
             threading.Thread(target=run_prompt, args=(request_id, params), daemon=True).start()
         elif method == "session/cancel":

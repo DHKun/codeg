@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use codeg_lib::acp::types::{
-    ConnectionStatus, DelegationResultSummary, PermissionOptionInfo, SessionConfigKindInfo, SessionConfigOptionInfo,
+    async_task_state_is_terminal, AsyncTaskRecord, ConnectionStatus, DelegationResultSummary, PermissionOptionInfo, SessionConfigKindInfo, SessionConfigOptionInfo,
     SessionModeStateInfo,
 };
 use codeg_lib::models::AgentType;
@@ -142,6 +142,10 @@ pub struct Live {
     pub accepts_images: Option<bool>,
     /// Whether the agent can branch a session off this one.
     pub can_fork: bool,
+    /// Work the agent left running behind its turns (a shell, a workflow,
+    /// a monitor), by the agent's id for it. The ones that have ended stay,
+    /// since a late word about one must not bring it back as running.
+    tasks: std::collections::BTreeMap<String, AsyncTaskRecord>,
     tool_at: HashMap<String, usize>,
     /// The kind each tool call was first reported as: its input can arrive
     /// later, and is read for that kind.
@@ -204,6 +208,7 @@ impl Live {
             .collect();
         live.takes_notes = snapshot.feedback_tool_available;
         live.can_fork = snapshot.fork_supported;
+        live.tasks = snapshot.async_tasks.iter().map(|task| (task.task_id.clone(), task.clone())).collect();
         live.commands = snapshot.available_commands.iter().map(Command::of).collect();
         live.usage = snapshot.usage.as_ref().map(|usage| (usage.used, usage.size));
         live
@@ -236,6 +241,11 @@ impl Live {
     /// Everything handed on in this session, in no particular order.
     pub fn delegations(&self) -> Vec<&Delegation> {
         self.delegations.values().collect()
+    }
+
+    /// The work still running behind the turns, in the order of its ids.
+    pub fn running_tasks(&self) -> Vec<&AsyncTaskRecord> {
+        self.tasks.values().filter(|task| !async_task_state_is_terminal(&task.state)).collect()
     }
 
     /// Drop what this session streamed: the view shows the stored history
@@ -272,6 +282,7 @@ impl Live {
         self.notes = fresh.notes;
         self.takes_notes = fresh.takes_notes;
         self.can_fork = fresh.can_fork;
+        self.tasks = fresh.tasks;
         self.commands = fresh.commands;
         self.usage = fresh.usage.or(self.usage);
         self.turn_active = fresh.turn_active;
@@ -473,7 +484,21 @@ impl Live {
             }
             AcpEvent::StatusChanged { status } => self.status = Some(status.clone()),
             AcpEvent::ConversationLinked { conversation_id, .. } => self.conversation_id = Some(*conversation_id),
-            AcpEvent::SessionStarted { session_id } => self.session_id = Some(session_id.clone()),
+            AcpEvent::SessionStarted { session_id } => {
+                // What ran behind the session that was left is not heard of here again.
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    self.tasks.clear();
+                }
+                self.session_id = Some(session_id.clone());
+            }
+            // The core's own rule: only the word that announces a task makes one.
+            AcpEvent::AsyncTask { delta } => match self.tasks.get_mut(&delta.task_id) {
+                Some(task) => delta.apply_to(task),
+                None if delta.spawned => {
+                    self.tasks.insert(delta.task_id.clone(), delta.to_record());
+                }
+                None => return false,
+            },
             AcpEvent::ForkSupported { supported } => self.can_fork = *supported,
             AcpEvent::SessionModes { modes } => self.modes = Some(modes.clone()),
             AcpEvent::ModeChanged { mode_id } => match self.modes.as_mut() {
@@ -886,5 +911,47 @@ mod tests {
         assert_eq!(live.error.as_deref(), Some("agent exited"));
         // Whether the session can be branched is something the view shows.
         assert!(live.apply(&AcpEvent::ForkSupported { supported: true }) && live.can_fork);
+    }
+
+    #[test]
+    fn work_behind_the_turns_is_listed_while_it_runs_and_only_once_announced() {
+        use codeg_lib::acp::types::AsyncTaskDelta;
+        let word = |id: &str, spawned: bool, state: Option<&str>| AcpEvent::AsyncTask {
+            delta: AsyncTaskDelta {
+                task_id: id.into(),
+                spawned,
+                name: spawned.then(|| format!("task {id}")),
+                task_type: spawned.then(|| "shell".to_string()),
+                description: None,
+                show_in_transcript: None,
+                can_stop: spawned.then_some(true),
+                state: state.map(str::to_string),
+                summary: None,
+                last_tool_name: None,
+                usage: None,
+                output_file_path: None,
+                tool_call_id: None,
+                phase: None,
+                current_agent: None,
+            },
+        };
+        let mut live = Live::default();
+        let names = |live: &Live| live.running_tasks().iter().map(|task| (task.name.clone(), task.state.clone())).collect::<Vec<_>>();
+        // Progress of something never announced makes nothing, and changes nothing.
+        assert!(!live.apply(&word("ghost", false, Some("running"))));
+        assert!(live.apply(&word("a", true, None)) && live.apply(&word("b", true, None)));
+        assert!(live.apply(&word("b", false, Some("paused"))));
+        assert_eq!(names(&live), [("task a".to_string(), "running".to_string()), ("task b".to_string(), "paused".to_string())]);
+        // Ended: off the list, and a late word about it does not bring it back.
+        live.apply(&word("a", false, Some("completed")));
+        live.apply(&word("a", false, None));
+        assert_eq!(names(&live), [("task b".to_string(), "paused".to_string())]);
+        // The same session said again keeps them; another session has none of them.
+        live.apply(&AcpEvent::SessionStarted { session_id: "s1".into() });
+        live.apply(&word("c", true, None));
+        live.apply(&AcpEvent::SessionStarted { session_id: "s1".into() });
+        assert_eq!(live.running_tasks().len(), 1, "the first session id clears what came before it had one");
+        live.apply(&AcpEvent::SessionStarted { session_id: "s2".into() });
+        assert!(live.running_tasks().is_empty());
     }
 }

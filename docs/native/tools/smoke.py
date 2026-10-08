@@ -585,6 +585,17 @@ def check_session() -> dict:
     time.sleep(0.8)
     run.screenshot("5f-image.png", shots)
 
+    # Work left running behind the turn: listed over the transcript. The
+    # shell stops when asked to; the workflow stays.
+    send("放到后台跑")
+    result["background_turn_over"] = run.wait_for_count("[native] turn over", 7)
+    time.sleep(0.8)
+    run.screenshot("5g-background.png", shots)
+    run.link("codeg://dev/stop-task?index=0")
+    result["background_task_stopped"] = run.wait_for("background task stop asked: stopped")
+    time.sleep(0.5)
+    run.screenshot("5h-background-stopped.png", shots)
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()
