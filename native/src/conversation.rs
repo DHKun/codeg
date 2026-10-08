@@ -22,6 +22,8 @@ use gpui_kit::component::input::{Escape, IndentInline, InputEvent, MoveDown, Mov
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, Theme};
+use gpui_kit::base::TextSelection;
+use gpui_kit::InputEvent as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -485,6 +487,10 @@ pub struct ConversationView {
     /// The background tasks the agent has been asked to stop and has not
     /// answered about yet.
     stopping: HashSet<String>,
+    /// What is selected in the transcript, as last seen: kept after the
+    /// selection itself goes, so that pressing a button to use it (which
+    /// takes the selection away) still finds it.
+    selected: Option<SharedString>,
     /// When the turn that is running began, and how long the last one took.
     turn_began: Option<Instant>,
     last_took: Option<Duration>,
@@ -571,6 +577,7 @@ impl ConversationView {
             forking: false,
             fork_wanted: None,
             stopping: HashSet::new(),
+            selected: None,
             turn_began: None,
             last_took: None,
             _clock: None,
@@ -1189,6 +1196,164 @@ impl ConversationView {
     /// Put the keyboard in the composer.
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// What is in the composer.
+    pub fn draft(&self, cx: &App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    /// What is selected in the transcript, as far as the view has seen.
+    pub fn selected_text(&self) -> Option<SharedString> {
+        self.selected.clone()
+    }
+
+    /// Take note of what the window has selected. Drawing does this; it is
+    /// its own step so that it can be said without a mouse, where none can
+    /// select (the headless test window has no fonts to hit).
+    pub fn note_selection(&mut self, text: String, cx: &mut Context<Self>) {
+        let selected = (!text.trim().is_empty()).then(|| SharedString::from(text));
+        if self.selected != selected {
+            // Whether there is one, when that changes: not what it says.
+            if self.selected.is_some() != selected.is_some() {
+                tracing::info!("[native] selection noted: {}", if selected.is_some() { "some" } else { "none" });
+            }
+            self.selected = selected;
+            cx.notify();
+        }
+    }
+
+    /// Drag the mouse across the answer that is `back` answers from the
+    /// last, the way a user selecting its text does: the same events, sent
+    /// to the window. (For the smoke test, which has no mouse.)
+    ///
+    /// The answer has to have enough under it to be scrolled to: a list
+    /// resting at its end does not say where its items are.
+    pub fn drag_across_answer(&mut self, back: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let answers: Vec<usize> =
+            self.transcript().iter().enumerate().filter(|(_, item)| matches!(item, Item::Assistant { .. })).map(|(index, _)| index).collect();
+        let Some(index) = answers.iter().rev().nth(back).copied() else { return };
+        // The item before it at the top: the answer is then clear of the
+        // edge, where a drag would scroll the list instead.
+        self.jump_to(index.saturating_sub(1), cx);
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let pause = |cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(40));
+            // Until it has been drawn there.
+            pause(cx).await;
+            pause(cx).await;
+            let Ok(Some(bounds)) = this.update(cx, |this, _| this.list.bounds_for_item(index)) else {
+                tracing::warn!("[native] no answer on screen to drag across");
+                return;
+            };
+            // Inside the item's padding, from its first line to its last.
+            let from = bounds.origin + point(px(26.), px(14.));
+            let to = bounds.origin + point(bounds.size.width - px(26.), bounds.size.height - px(14.));
+            let modifiers = Modifiers::default();
+            let moved = move |position, pressed_button| MouseMoveEvent { position, pressed_button, modifiers }.to_platform_input();
+            let mut events = vec![
+                moved(from, None),
+                MouseDownEvent { button: MouseButton::Left, position: from, modifiers, click_count: 1, first_mouse: false }.to_platform_input(),
+            ];
+            events.extend((1..=8).map(|step| {
+                let part = step as f32 / 8.;
+                moved(point(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part), Some(MouseButton::Left))
+            }));
+            events.push(MouseUpEvent { button: MouseButton::Left, position: to, modifiers, click_count: 1 }.to_platform_input());
+            // One event to a frame, as a hand would send them: what a press
+            // starts is only listening for the drag once it has been drawn.
+            for event in events {
+                let sent = handle.update(cx, |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                    window.refresh();
+                });
+                if sent.is_err() {
+                    return;
+                }
+                pause(cx).await;
+            }
+            let _ = handle.update(cx, |_, window, cx| {
+                tracing::info!(
+                    "[native] dragged {:.0}×{:.0}; selected: {}",
+                    f32::from(to.x - from.x),
+                    f32::from(to.y - from.y),
+                    TextSelection::has_selection(window, cx)
+                );
+                window.refresh();
+            });
+        })
+        .detach();
+    }
+
+    /// Put what is selected in the transcript into the composer as a
+    /// quote, after whatever is there, with the cursor under it.
+    pub fn quote_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let live = TextSelection::selected_text(window, cx);
+        let text = if live.trim().is_empty() { self.selected.clone().unwrap_or_default().to_string() } else { live };
+        let quoted = attach::quote(&text);
+        self.selected = None;
+        if quoted.is_empty() {
+            cx.notify();
+            return;
+        }
+        TextSelection::clear(window, cx);
+        let draft = self.composer.read(cx).value().to_string();
+        let draft = draft.trim_end();
+        // A blank line after it, or what is typed next would be part of the quote.
+        let both = if draft.is_empty() { format!("{quoted}\n\n") } else { format!("{draft}\n\n{quoted}\n\n") };
+        self.compose(both, window, cx);
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Copy what is selected in the transcript.
+    pub fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let live = TextSelection::selected_text(window, cx);
+        let text = if live.trim().is_empty() { self.selected.clone().unwrap_or_default().to_string() } else { live };
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Above the composer while something in the transcript is selected:
+    /// what can be done with it.
+    fn render_selection(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let selected = self.selected.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let first = selected.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim().to_string();
+        Some(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .child(div().flex_1().min_w_0().truncate().text_color(muted).child(format!("“{first}”")))
+                .child(
+                    div().id("selection-quote").test_support().flex_none().child(
+                        Button::new("selection-quote-button")
+                            .outline()
+                            .xsmall()
+                            .label(self.t("Folder.chat.messageList.selectionQuote"))
+                            .on_click(cx.listener(|this, _, window, cx| this.quote_selection(window, cx))),
+                    ),
+                )
+                .child(
+                    div().id("selection-copy").test_support().flex_none().child(
+                        Button::new("selection-copy-button")
+                            .ghost()
+                            .xsmall()
+                            .label(self.t("Folder.chat.messageList.selectionCopy"))
+                            .on_click(cx.listener(|this, _, window, cx| this.copy_selection(window, cx))),
+                    ),
+                )
+                .child(
+                    Button::new("selection-dismiss").ghost().xsmall().label("×").on_click(cx.listener(|this, _, window, cx| {
+                        this.selected = None;
+                        TextSelection::clear(window, cx);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Put `text` in the composer as if it had been typed, the cursor after
@@ -1943,6 +2108,7 @@ impl ConversationView {
                 let (markdown, forks, this) = (markdown.clone(), self.forks() && streaming.is_none(), cx.entity().downgrade());
                 div()
                     .id(("answer", index))
+                    .test_support()
                     .w_full()
                     .child(answer)
                     .context_menu(move |menu, _, _| {
@@ -2859,11 +3025,12 @@ impl ConversationView {
         let mut line = vec![self.catalog.t(key)];
         match (self.turn_began, self.last_took) {
             (Some(began), _) => line.push(how_long(&self.catalog, began.elapsed().as_secs())),
-            (None, Some(took)) => {
+            // Under a second is not worth a word.
+            (None, Some(took)) if took.as_secs() > 0 => {
                 let took = how_long(&self.catalog, took.as_secs());
                 line.push(self.catalog.tf("Folder.chat.messageList.workedFor", &[("duration", took.as_str().into())]));
             }
-            (None, None) => {}
+            (None, _) => {}
         }
         if let Some(share) = self.context_used() {
             line.push(self.catalog.tf("Folder.chat.contentParts.agentProgressContext", &[("pct", share.into())]));
@@ -2914,6 +3081,7 @@ impl ConversationView {
             .children(self.render_plan(cx))
             .children(self.render_notes(cx))
             .children(self.render_notice(cx))
+            .children(self.render_selection(cx))
             .when(!self.attachments.is_empty(), |column| {
                 column.child(h_flex().gap_2().flex_wrap().children(self.attachments.iter().enumerate().map(
                     |(index, image)| {
@@ -3055,6 +3223,24 @@ impl Render for ConversationView {
                 .flex_1()
                 .into_any_element(),
         };
+        // What is selected in the window's text, which here is the
+        // transcript's: the composer and the terminal keep their own.
+        if TextSelection::has_selection(window, cx) {
+            let text = TextSelection::selected_text(window, cx);
+            self.note_selection(text, cx);
+        }
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // A press in the transcript starts a selection over, or ends it.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.selected.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .child(body);
         let question = self.render_question(cx);
         v_flex()
             .size_full()

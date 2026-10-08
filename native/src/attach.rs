@@ -224,6 +224,26 @@ pub fn matching<'a>(paths: &'a [String], query: &str, limit: usize) -> Vec<&'a s
     ranked.into_iter().map(|(_, _, path)| path).collect()
 }
 
+/// `text` as a Markdown quote for the composer: every line marked `> `.
+/// The blank lines around it are dropped, the ones inside it kept inside
+/// the quote (a bare `>`), and what trails a line cut off, so that two
+/// spaces at an end do not become a line break. Empty when there is
+/// nothing to see in `text`.
+pub fn quote(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let Some(first) = lines.iter().position(|line| !line.trim().is_empty()) else { return String::new() };
+    let last = lines.iter().rposition(|line| !line.trim().is_empty()).unwrap_or(first);
+    lines[first..=last]
+        .iter()
+        .map(|line| match line.trim_end() {
+            "" => ">".to_string(),
+            line => format!("> {line}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{command_at, file_uri, matching, mention_at, path_of, split_references, FileRef};
@@ -301,5 +321,13 @@ mod tests {
         assert_eq!(matching(&paths, "src/", 10), ["src/main.rs", "src/domain/mod.rs"]);
         assert_eq!(matching(&paths, "", 2), ["README.md", "src/main.rs"]);
         assert!(matching(&paths, "nothing-like-it", 10).is_empty());
+    }
+
+    #[test]
+    fn a_selection_is_quoted_line_by_line_as_one_quote() {
+        use super::quote;
+        assert_eq!(quote("第一行  \r\n\r\n第二行\n"), "> 第一行\n>\n> 第二行");
+        assert_eq!(quote("\n\n  一句话\n\n"), ">   一句话");
+        assert_eq!(quote("  \n\t\n"), "", "nothing to see, nothing to quote");
     }
 }

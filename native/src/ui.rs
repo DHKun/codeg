@@ -1597,6 +1597,8 @@ impl Shell {
             DevCommand::Files => "files",
             DevCommand::Fork => "fork",
             DevCommand::StopTask(_) => "stop-task",
+            DevCommand::DragAcross(_) => "drag-across",
+            DevCommand::Quote => "quote",
             DevCommand::Log => "log",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -1663,6 +1665,22 @@ impl Shell {
                 cx.spawn(async move |_, cx| {
                     let Some(view) = view else { return };
                     let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.compose(text, window, cx)));
+                })
+                .detach();
+            }
+            DevCommand::DragAcross(back) => {
+                let (window, view) = (self.window, self.front_conversation());
+                cx.spawn(async move |_, cx| {
+                    let Some(view) = view else { return };
+                    let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.drag_across_answer(back, window, cx)));
+                })
+                .detach();
+            }
+            DevCommand::Quote => {
+                let (window, view) = (self.window, self.front_conversation());
+                cx.spawn(async move |_, cx| {
+                    let Some(view) = view else { return };
+                    let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.quote_selection(window, cx)));
                 })
                 .detach();
             }

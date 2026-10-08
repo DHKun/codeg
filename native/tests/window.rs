@@ -313,6 +313,38 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     drive(cx, window, |window, cx| window.click(("message-more", at), cx));
     assert!(!view.update(cx, |view, _| view.is_opened(at)));
 
+    // What is selected in the transcript can be put in the composer as a
+    // quote, after what is already typed there. (The headless window has
+    // no fonts, so no drag selects text in it: the selection is told to
+    // the view as drawing would tell it.)
+    assert_eq!(view.update(cx, |view, _| view.selected_text()), None);
+    drive(cx, window, |window, cx| {
+        window.click("composer", cx);
+        window.input("先看这个", cx);
+    });
+    view.update(cx, |view, cx| view.note_selection("\n选中的第一行  \n\n第二行\n".into(), cx));
+    drive(cx, window, |window, cx| window.click("selection-quote", cx));
+    assert_eq!(view.update(cx, |view, cx| view.draft(cx)), "先看这个\n\n> 选中的第一行\n>\n> 第二行\n\n");
+    assert_eq!(view.update(cx, |view, _| view.selected_text()), None, "used, so no longer offered");
+    // Typed after it and sent, it goes out as one message.
+    let before = view.update(cx, |view, _| view.transcript().len());
+    drive(cx, window, |window, cx| {
+        window.input("which model?", cx);
+        window.press("enter", cx);
+    });
+    until(cx, &view, "the quoting turn", |view| !view.is_busy() && view.transcript().len() == before + 2);
+    let transcript = view.update(cx, |view, _| view.transcript());
+    assert!(
+        matches!(&transcript[transcript.len() - 2], Item::User { text, .. } if text.as_ref() == "先看这个\n\n> 选中的第一行\n>\n> 第二行\n\nwhich model?"),
+        "{:?}",
+        transcript[transcript.len() - 2]
+    );
+    // A press in the transcript puts the offer away.
+    view.update(cx, |view, cx| view.note_selection("别的".into(), cx));
+    let answer = transcript.len() - 1;
+    drive(cx, window, |window, cx| window.click(("answer", answer), cx));
+    assert_eq!(view.update(cx, |view, _| view.selected_text()), None);
+
     // Work left running behind a turn is listed over the transcript, and
     // outlives the turn. One stops when asked to; one will not be stopped,
     // and that is said. Word of a task never announced makes no row.

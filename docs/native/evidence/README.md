@@ -52,6 +52,7 @@
 | `5f-image.png` | 图片随「看图」发出去，显示在用户消息里；假 agent 回答它收到了一张 PNG |
 | `6-reopened.png` | 关掉窗口重新启动，从历史里打开同一个会话。没有启动 agent 进程 |
 | `5g-background.png`、`5h-background-stopped.png` | 后台任务条（离屏窗口里截的，在 `offscreen/phase3/`）：标题栏下面两行，一个 shell（`sleep 400`）和一个 workflow（带进度和 token 数），各有「停止」；第二张是停掉 shell 之后只剩 workflow |
+| `5i-selected.png`、`5j-quoted.png` | 选中与引用（离屏窗口里截的，在 `offscreen/phase3/`）：一条回复被选中（蓝底），输入框上方一行是选中的内容和「引用」「复制文本」；第二张是点了引用之后，输入框里是 `> 四个工具都跑完了。` |
 | `6c-branched.png` | 分叉之后（离屏窗口里截的，在 `offscreen/phase3/`）：标签和标题变成「[Fork] 重构登录模块」，侧栏里另有一行原名的会话，标题栏右边是「分叉会话」按钮，输入框上方一行「会话分叉成功」 |
 | `6b-connected.png` | 点「连接」之后：不发话也连上了，模型选择器是上次选的 Smart |
 | `7-not-installed.png` | 在第二个标签里选了一个哪里都没装的 agent：话先留着，给出安装按钮 |

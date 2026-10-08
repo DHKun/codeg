@@ -596,6 +596,18 @@ def check_session() -> dict:
     time.sleep(0.5)
     run.screenshot("5h-background-stopped.png", shots)
 
+    # The mouse dragged across an answer selects its text (the same
+    # events a drag sends, made inside the window: nothing here can move
+    # the real pointer). What is selected is then quoted into the composer.
+    run.link("codeg://dev/drag-across?answer=3")
+    result["selection_seen"] = run.wait_for("selection noted: some", 5)
+    time.sleep(0.5)
+    run.screenshot("5i-selected.png", shots)
+    run.link("codeg://dev/quote")
+    time.sleep(0.6)
+    run.screenshot("5j-quoted.png", shots)
+    run.link("codeg://dev/compose?text=")
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()

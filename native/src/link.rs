@@ -85,6 +85,11 @@ pub enum DevCommand {
     Fork,
     /// Press the stop button of the background task at this place.
     StopTask(usize),
+    /// Drag the mouse across the answer this many answers from the last,
+    /// selecting its text.
+    DragAcross(usize),
+    /// Put what is selected in the transcript into the composer as a quote.
+    Quote,
     /// Show or hide the commits of the front conversation's folder.
     Log,
     /// In that panel: click the commit at this place, or, with a file
@@ -148,6 +153,8 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "file" => value("path").map(DevCommand::File),
         "fork" => Some(DevCommand::Fork),
         "stop-task" => value("index")?.parse().ok().map(DevCommand::StopTask),
+        "drag-across" => Some(DevCommand::DragAcross(value("answer").and_then(|back| back.parse().ok()).unwrap_or(0))),
+        "quote" => Some(DevCommand::Quote),
         "log" => Some(DevCommand::Log),
         "commit" => Some(DevCommand::Commit {
             index: value("index").and_then(|index| index.parse().ok()).unwrap_or(0),
@@ -252,6 +259,9 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/log"), Some(DevCommand::Log));
         assert_eq!(dev_command("codeg://dev/fork"), Some(DevCommand::Fork));
         assert_eq!(dev_command("codeg://dev/stop-task?index=1"), Some(DevCommand::StopTask(1)));
+        assert_eq!(dev_command("codeg://dev/drag-across?answer=2"), Some(DevCommand::DragAcross(2)));
+        assert_eq!(dev_command("codeg://dev/drag-across"), Some(DevCommand::DragAcross(0)));
+        assert_eq!(dev_command("codeg://dev/quote"), Some(DevCommand::Quote));
         assert_eq!(dev_command("codeg://dev/commit?index=2"), Some(DevCommand::Commit { index: 2, file: None }));
         assert_eq!(dev_command("codeg://dev/commit?file=1"), Some(DevCommand::Commit { index: 0, file: Some(1) }));
         assert_eq!(dev_command("codeg://dev/file?path=src%2F%E5%86%85%E9%83%A8"), Some(DevCommand::File("src/内部".into())));
