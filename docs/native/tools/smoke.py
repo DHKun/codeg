@@ -47,6 +47,8 @@ are never committed. Needs kdotool and spectacle.
             left for an agent at work; then work handed to another agent and
             its card; and the companions gone with the window.
             Needs `codeg-mcp` beside the binary (docs/native/tools/build.sh)
+  attach    files with a prompt: the list an `@` opens, the chip of the
+            file taken, a second file attached, and both in the message sent
   fonts     the fonts part of the settings page: an installed family and
             sizes chosen, a family that is not installed refused without a
             crash, and the choice still in force after a restart
@@ -1110,6 +1112,45 @@ def check_ask() -> dict:
     return result
 
 
+def check_attach() -> dict:
+    """Files that go with a prompt: by `@` and by attaching."""
+    data, folder = REPO / ".native-work" / "attach-data", REPO / ".native-work" / "attach-workspace"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, folder):
+        shutil.rmtree(scratch, ignore_errors=True)
+    (folder / "src" / "domain").mkdir(parents=True)
+    (folder / "docs").mkdir()
+    for name, body in (("src/main.rs", "fn main() {}\n"), ("src/remain.rs", "// 剩下的\n"), ("src/domain/mod.rs", "// 领域\n"),
+                       ("docs/main-notes.md", "# 笔记\n"), ("docs/设计 (1).md", "# 设计\n"), ("README.md", "# demo\n")):
+        (folder / name).write_text(body)
+    setup = subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(folder)], capture_output=True, text=True, timeout=60, check=False)
+    made = dict(re.findall(r"(\w+)=(\S+)", setup.stdout))
+    if "folder" not in made:
+        return {"error": "the setup did not finish", "stderr": setup.stderr[-400:]}
+    quote = lambda text: urllib.parse.quote(text, safe="")
+
+    run = Run("attach", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['agent']}")
+    result: dict = {"connected": run.wait_for("connected as")}
+    run.link("codeg://dev/compose?text=" + quote("对照 @ma"))
+    result["folder_read"] = run.wait_for("[native] folder files for @: ", timeout=8)
+    result["files_known"] = run.number(r"folder files for @: (\d+)")
+    time.sleep(0.6)
+    run.screenshot("10-mention.png", shots)
+    run.link("codeg://dev/mention?index=0")
+    run.link("codeg://dev/attach?path=" + quote(str(folder / "docs" / "设计 (1).md")))
+    time.sleep(0.8)
+    run.screenshot("10-attached.png", shots)
+    run.link("codeg://dev/send?text=" + quote("对照 @src/main.rs 和设计文档"))
+    time.sleep(1.5)
+    run.screenshot("10-sent.png", shots)
+    result["children"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
+    run.stop()
+    return result
+
+
 def check_fonts() -> dict:
     """Fonts chosen on the settings page, seen in code, in the terminal
     and after a restart."""
@@ -1185,7 +1226,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "claude": check_claude}
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "claude": check_claude}
 
 
 def main() -> int:
