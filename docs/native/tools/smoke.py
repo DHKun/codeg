@@ -43,7 +43,8 @@ are never committed. Needs kdotool and spectacle.
             long for the editor
   ask       an agent's questions through the companion program: the card
             above the composer, a choice clicked, several picked, the answer
-            back at the agent, and the companion gone with the window.
+            back at the agent; then notes switched on in the settings and one
+            left for an agent at work; and the companions gone with the window.
             Needs `codeg-mcp` beside the binary (docs/native/tools/build.sh)
   fonts     the fonts part of the settings page: an installed family and
             sizes chosen, a family that is not installed refused without a
@@ -1064,6 +1065,24 @@ def check_ask() -> dict:
     result["answered"] = run.wait_for("[native] question answered declined=false answers=2", timeout=5)
     time.sleep(1.5)
     run.screenshot("7-question-answered.png", shots)
+    # Notes for an agent at work: the tool for them is switched on at the
+    # settings page, and a session opened after that is given it.
+    run.link("codeg://dev/settings")
+    time.sleep(0.8)
+    run.link("codeg://dev/tools?group=feedback")
+    time.sleep(0.6)
+    run.screenshot("8-tools-settings.png", shots)
+    run.link("codeg://dev/settings")
+    sessions = run.count("connected as")
+    run.link(f"codeg://dev/new?folder={made['folder']}&agent={made['agent']}")
+    result["second_session"] = run.wait_for_count("connected as", sessions + 1, timeout=10)
+    time.sleep(0.5)
+    run.link("codeg://dev/send?text=" + quote("干活，听反馈"))
+    time.sleep(1.0)
+    run.link("codeg://dev/send?text=" + quote("先看 README 再动手"))
+    result["note_left"] = run.wait_for("[native] note left", timeout=5)
+    time.sleep(1.5)
+    run.screenshot("8-note.png", shots)
     result["children_before_closing"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
     run.stop()
     time.sleep(0.5)
