@@ -33,6 +33,9 @@ starts with a slash is answered with the command and what followed it. A
 prompt containing "计划" works through a plan of three steps, reporting
 each as it goes, and how full its context is.
 
+A prompt containing "画图" makes a picture: a tool call that comes back
+with an image in its content.
+
 A prompt containing "后台" leaves two things running behind its turn: a
 shell, which stops when asked to, and a workflow, which reports how far it
 is and declines to be stopped.
@@ -42,15 +45,18 @@ agent through `delegate_to_agent` (to this same scripted agent, under the
 name the server lists it by), waits for it with `get_delegation_status`,
 and says what came back.
 """
+import base64
 import json
 import os
 import queue
 import re
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import zlib
 
 out_lock = threading.Lock()
 replies = {}  # id of a request we sent -> queue for its response
@@ -104,6 +110,17 @@ def companion(session):
         server = next((server for server in mcp_servers.get(session, []) if server.get("name") == "codeg-mcp"), None)
         mcp_clients[session] = Mcp(server) if server else None
     return mcp_clients[session]
+
+
+def picture(width, height):
+    """A PNG to look at: a gradient with a grid over it."""
+    rows = b"".join(
+        b"\0" + bytes(channel for x in range(width) for channel in (
+            (40, 40, 48) if x % 16 == 0 or y % 16 == 0 else (255 * x // width, 255 * y // height, 160)))
+        for y in range(height))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def offer_commands(session):
@@ -172,6 +189,17 @@ def run_prompt(request_id, params):
     if said.startswith("/"):
         name, _, rest = said[1:].partition(" ")
         text(session, f"命令：{name}；后面是：{rest.strip() or '（没有）'}")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "画图" in said:
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "img-1", "title": "Image generation", "kind": "other",
+                         "status": "in_progress", "rawInput": {"prompt": "一张带格子的渐变图"}})
+        time.sleep(0.05)
+        drawn = {"type": "content", "content": {"type": "image", "mimeType": "image/png",
+                                                "data": base64.b64encode(picture(192, 128)).decode()}}
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "img-1", "status": "completed", "content": [drawn]})
+        text(session, "画好了。")
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return

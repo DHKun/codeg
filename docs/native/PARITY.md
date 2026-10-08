@@ -130,7 +130,7 @@
 | 1.22 | 分叉会话 | `chat/` | `acp_fork` | — | — | 完成。标题栏的「分叉会话」（从末尾）和回复上右键的「从此处分叉」；没连上的会话先连再分。从中间分只对着假 agent 验证了「定位不了就不分」，没在真 agent 上分过 |
 | 1.23 | 目标控制（goal） | `message/goal-tool-call`、`goal-control-context` | `acp_goal_control` | `acp://event` | — | 未开始 |
 | 1.24 | 后台任务条、停止异步任务 | `chat/async-task-strip`、`message/background-task-card` | `acp_stop_async_task` | `acp://event` | — | 进行中。标题栏下的任务条和「停止」做了；打开输出文件、记录里的后台任务卡片没做。只对着假 agent 验证过 |
-| 1.25 | 生成的图片、HTML 文件预览、回复产物 | `message/generated-images-block`、`html-file-previews`、`reply-artifacts` | `read_file_base64` | — | 图片；HTML 预览要走浏览器辅助进程 | 未开始 |
+| 1.25 | 生成的图片、HTML 文件预览、回复产物 | `message/generated-images-block`、`html-file-previews`、`reply-artifacts` | `read_file_base64` | — | 图片；HTML 预览要走浏览器辅助进程 | 进行中。工具调用带回来的图片（读图片文件、生成图片）显示在卡片下面，实时和历史都有，右键复制。另存为、HTML 文件预览、回复产物没做 |
 | 1.26 | 选中文字后的操作气泡、引用到输入框 | `message/selection-action-bubble`、`composer/quote-decoration` | — | — | 文本选择 | 进行中。选中后输入框上方出现「引用」「复制文本」，引用写成 `> ` 进输入框。对选中内容提问、存为便签、输入框里引用块的特殊显示没做 |
 | 1.27 | 从消息创建待办任务 | `message/use-create-task-from-message` | `work_task_create` | — | — | 未开始 |
 | 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 进行中。连接状态、未安装、错误显示在输入框下面那行；重试中、agent 没接受的设置、会话加载失败显示在输入框上方。配置过期的提示没做 |

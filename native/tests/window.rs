@@ -345,6 +345,17 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     drive(cx, window, |window, cx| window.click(("answer", answer), cx));
     assert_eq!(view.update(cx, |view, _| view.selected_text()), None);
 
+    // A tool that comes back with a picture: the picture is with its card.
+    view.update(cx, |view, cx| view.submit("画图".into(), cx));
+    until(cx, &view, "the picture", |view| !view.is_busy() && view.transcript().last() == Some(&said("画好了。")));
+    let transcript = view.update(cx, |view, _| view.transcript());
+    assert!(
+        matches!(&transcript[transcript.len() - 2], Item::Tool { name, images, done: true, failed: false, .. } if name == "Image generation" && images.len() == 1),
+        "{:?}",
+        transcript[transcript.len() - 2]
+    );
+    drive(cx, window, |_, _| {});
+
     // Work left running behind a turn is listed over the transcript, and
     // outlives the turn. One stops when asked to; one will not be stopped,
     // and that is said. Word of a task never announced makes no row.

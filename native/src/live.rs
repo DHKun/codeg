@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use codeg_lib::acp::types::{
-    async_task_state_is_terminal, AsyncTaskRecord, ConnectionStatus, DelegationResultSummary, PermissionOptionInfo, SessionConfigKindInfo, SessionConfigOptionInfo,
+    async_task_state_is_terminal, AsyncTaskRecord, ConnectionStatus, ToolCallImageInfo, DelegationResultSummary, PermissionOptionInfo, SessionConfigKindInfo, SessionConfigOptionInfo,
     SessionModeStateInfo,
 };
 use codeg_lib::models::AgentType;
@@ -412,7 +412,7 @@ impl Live {
             // Text of a sub-agent belongs inside its tool card; not shown yet.
             AcpEvent::ContentDelta { text, parent_tool_use_id: None } => self.push_text(text),
             AcpEvent::Thinking { text, parent_tool_use_id: None } => self.push_thought(text),
-            AcpEvent::ToolCall { tool_call_id, title, kind, status, content, raw_input, raw_output, .. } => {
+            AcpEvent::ToolCall { tool_call_id, title, kind, status, content, raw_input, raw_output, images, .. } => {
                 self.close_streams();
                 let output = raw_output.clone().or_else(|| content.clone());
                 let tool_kind = tool::kind_of_live(kind, title);
@@ -425,16 +425,21 @@ impl Live {
                     output: output.map(Into::into),
                     failed: status == "failed",
                     done: matches!(status.as_str(), "completed" | "failed"),
+                    images: pictures(images.as_deref().unwrap_or_default()),
                 });
             }
             AcpEvent::ToolCallUpdate {
-                tool_call_id, title, status, content, raw_input, raw_output, raw_output_append, ..
+                tool_call_id, title, status, content, raw_input, raw_output, raw_output_append, images, ..
             } => {
                 let Some(at) = self.tool_at.get(tool_call_id).copied() else { return false };
                 self.touch(at);
-                let Some(Item::Tool { name, input, output, failed, done }) = self.items.get_mut(at) else {
+                let Some(Item::Tool { name, input, output, failed, done, images: shown }) = self.items.get_mut(at) else {
                     return false;
                 };
+                // Said again, they take the place of what was there; not said, those stay.
+                if let Some(images) = images {
+                    *shown = pictures(images);
+                }
                 if let Some(title) = title.as_ref().filter(|title| !title.is_empty()) {
                     *name = title.clone().into();
                 }
@@ -590,8 +595,14 @@ impl Live {
             output: output.map(Into::into),
             failed: matches!(call.status, ToolCallStatus::Failed),
             done: matches!(call.status, ToolCallStatus::Completed | ToolCallStatus::Failed),
+            images: pictures(&call.images),
         });
     }
+}
+
+/// The pictures a tool call came with, those of them that can be drawn.
+fn pictures(images: &[ToolCallImageInfo]) -> Vec<std::sync::Arc<gpui_kit::Image>> {
+    images.iter().filter_map(|image| crate::picture::from_base64(&image.data, &image.mime_type)).collect()
 }
 
 /// The name of the value a selector is set to, for its button.
@@ -715,6 +726,7 @@ mod tests {
                     output: Some("running 3 tests\ntest result: ok\n".into()),
                     failed: false,
                     done: true,
+                    images: vec![],
                 },
                 // … but text after a tool call starts a new item.
                 Item::Assistant { markdown: "全部通过。".into() },

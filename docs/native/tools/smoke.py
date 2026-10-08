@@ -608,6 +608,12 @@ def check_session() -> dict:
     run.screenshot("5j-quoted.png", shots)
     run.link("codeg://dev/compose?text=")
 
+    # A tool that comes back with a picture.
+    send("画图")
+    result["picture_turn_over"] = run.wait_for_count("[native] turn over", 8)
+    time.sleep(0.8)
+    run.screenshot("5k-picture.png", shots)
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()

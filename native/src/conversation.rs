@@ -53,7 +53,15 @@ pub enum Item {
     Thinking { text: SharedString },
     /// `output` is everything the tool returned; how much of it is shown is
     /// the card's business.
-    Tool { name: SharedString, input: Option<ToolInput>, output: Option<SharedString>, failed: bool, done: bool },
+    Tool {
+        name: SharedString,
+        input: Option<ToolInput>,
+        output: Option<SharedString>,
+        failed: bool,
+        done: bool,
+        /// Pictures the tool gave back: a picture file it read, one it made.
+        images: Vec<Arc<Image>>,
+    },
     System { text: SharedString },
     /// Under a reply read from the store: what it cost.
     Stats(Stats),
@@ -175,8 +183,16 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
                 }
                 ContentBlock::Text { text } => texts.push(text),
                 ContentBlock::Image { data, mime_type, .. } => images.extend(picture::from_base64(data, mime_type)),
-                // Shown with the tool call that made them; not yet.
-                ContentBlock::ImageGeneration { .. } => {}
+                // A picture the agent made: a tool call of its own, with what
+                // it was asked to draw (as the agent reworded it) as its output.
+                ContentBlock::ImageGeneration { revised_prompt, image } => items.push(Item::Tool {
+                    name: "Image generation".into(),
+                    input: None,
+                    output: revised_prompt.clone().filter(|prompt| !prompt.trim().is_empty()).map(Into::into),
+                    failed: false,
+                    done: image.is_some(),
+                    images: image.iter().filter_map(|image| picture::from_base64(&image.data, &image.mime_type)).collect(),
+                }),
                 ContentBlock::Thinking { text } => {
                     if !text.trim().is_empty() {
                         items.push(Item::Thinking { text: text.clone().into() });
@@ -192,16 +208,20 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
                         output: None,
                         failed: status.as_deref() == Some("failed"),
                         done: false,
+                        images: vec![],
                     });
                 }
-                ContentBlock::ToolResult { tool_use_id, output_preview, is_error, .. } => {
+                ContentBlock::ToolResult { tool_use_id, output_preview, is_error, images: pictures, .. } => {
                     let shown: Option<SharedString> = output_preview.clone().map(Into::into);
+                    let pictures: Vec<Arc<Image>> =
+                        pictures.iter().filter_map(|image| picture::from_base64(&image.data, &image.mime_type)).collect();
                     let call = tool_use_id.as_ref().and_then(|id| calls.get(id)).copied();
                     match call.and_then(|index| items.get_mut(index)) {
-                        Some(Item::Tool { output, failed, done, .. }) => {
+                        Some(Item::Tool { output, failed, done, images, .. }) => {
                             *output = shown;
                             *failed = *failed || *is_error;
                             *done = true;
+                            *images = pictures;
                         }
                         // A result whose call is not on this page.
                         _ => items.push(Item::Tool {
@@ -210,6 +230,7 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
                             output: shown,
                             failed: *is_error,
                             done: true,
+                            images: pictures,
                         }),
                     }
                 }
@@ -409,6 +430,7 @@ pub fn sample_items(count: usize) -> Vec<Item> {
                 output: Some((0..30).map(|line| format!("test case_{n}_{line} ... ok\n")).collect::<String>().into()),
                 failed: false,
                 done: true,
+                images: vec![],
             },
             4 => Item::Tool {
                 name: "Edit".into(),
@@ -420,6 +442,7 @@ pub fn sample_items(count: usize) -> Vec<Item> {
                 output: None,
                 failed: n % 40 == 4,
                 done: true,
+                images: vec![],
             },
             5 => Item::Tool {
                 name: "Read".into(),
@@ -427,6 +450,7 @@ pub fn sample_items(count: usize) -> Vec<Item> {
                 output: Some("fn retry() {}\n".into()),
                 failed: false,
                 done: true,
+                images: vec![],
             },
             _ => Item::Assistant { markdown: format!("第 {n} 段的结论：改好了，测试通过。").into() },
         })
@@ -2134,9 +2158,29 @@ impl ConversationView {
                 .text_color(theme.muted_foreground)
                 .child(clip(text, 4))
                 .into_any_element(),
-            Item::Tool { name, input, output, failed, done } => {
+            Item::Tool { name, input, output, failed, done, images } => {
                 let opened = self.opened.contains(&index);
                 let card = self.render_tool(index, name, input.as_ref(), output.as_ref(), (*failed, *done), opened, cx);
+                // What the tool gave back to look at, under its card.
+                let card = match images.is_empty() {
+                    true => card,
+                    false => {
+                        let copy = self.t("Folder.chat.messageList.copyImage");
+                        let pictures = images.iter().enumerate().map(|(place, image)| {
+                            let (copy, copied) = (copy.clone(), image.clone());
+                            div()
+                                .id(SharedString::from(format!("tool-image-{index}-{place}")))
+                                .child(img(image.clone()).max_h(px(320.)).max_w(px(480.)).rounded_md())
+                                .context_menu(move |menu, _, _| {
+                                    let copied = copied.clone();
+                                    menu.item(PopupMenuItem::new(copy.clone()).on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_image(&copied));
+                                    }))
+                                })
+                        });
+                        v_flex().gap_2().child(card).child(h_flex().gap_2().flex_wrap().children(pictures)).into_any_element()
+                    }
+                };
                 // A tool call that handed work to another agent: who has
                 // it, how it stands, and the way to its conversation.
                 match index.checked_sub(stored).and_then(|at| self.live.delegation_at(at)) {
@@ -3331,6 +3375,47 @@ mod tests {
     }
 
     #[test]
+    fn pictures_a_tool_gave_back_are_kept_with_its_call() {
+        // One transparent pixel.
+        const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        use codeg_lib::models::message::ImageData;
+        let image = || ImageData { data: PIXEL.into(), mime_type: "image/png".into(), uri: None };
+        let turns = [turn(
+            TurnRole::Assistant,
+            vec![
+                ContentBlock::ToolUse { tool_use_id: Some("r".into()), tool_name: "Read".into(), input_preview: None, status: None, meta: None },
+                ContentBlock::ToolResult {
+                    tool_use_id: Some("r".into()),
+                    output_preview: None,
+                    is_error: false,
+                    agent_stats: None,
+                    // One that can be drawn, one of a kind that cannot.
+                    images: vec![image(), ImageData { mime_type: "application/pdf".into(), ..image() }],
+                },
+                ContentBlock::ImageGeneration { revised_prompt: Some("一只猫".into()), image: Some(image()) },
+                // Asked for, not made yet.
+                ContentBlock::ImageGeneration { revised_prompt: None, image: None },
+            ],
+        )];
+        let items = items_from_turns(&turns);
+        let seen: Vec<(String, usize, bool, Option<String>)> = items
+            .iter()
+            .map(|item| match item {
+                Item::Tool { name, images, done, output, .. } => (name.to_string(), images.len(), *done, output.as_ref().map(|output| output.to_string())),
+                other => panic!("not a tool call: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Read".to_string(), 1, true, None),
+                ("Image generation".to_string(), 1, true, Some("一只猫".to_string())),
+                ("Image generation".to_string(), 0, false, None),
+            ]
+        );
+    }
+
+    #[test]
     fn a_length_of_time_is_said_in_two_units_at_most() {
         let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
         let said = [5, 65, 120, 3725, 7200].map(|seconds| super::how_long(&catalog, seconds));
@@ -3412,6 +3497,7 @@ mod tests {
                     output: Some("a.rs\nb.rs".into()),
                     failed: false,
                     done: true,
+                    images: vec![],
                 },
                 Item::Assistant { markdown: "有两个文件。".into() },
             ]
