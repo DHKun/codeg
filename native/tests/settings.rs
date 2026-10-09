@@ -11,6 +11,10 @@
 //! core, a terminal opened afterwards starts that program, and the system's
 //! own shell can be gone back to.
 //!
+//! The proxy: one switched on needs an address, an address the core refuses
+//! is said to be refused, one it takes is stored with its scheme and is in
+//! the environment from then on, and switching it off takes it out again.
+//!
 //! Fonts: a size stepped on the page is on the theme at once and stored, a
 //! family that is not installed changes nothing (the toolkit would panic on
 //! it), one that is installed is taken from what the page offers, and
@@ -24,6 +28,7 @@ use codeg_lib::models::AgentType;
 use codeg_native::agents::{AgentRow, Kind, Standing};
 use codeg_native::core::Core;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
+use codeg_native::proxy::Proxy;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
 use common::{register_fake_agent, register_missing_agent, Sandbox};
 use gpui_kit::component::ActiveTheme as _;
@@ -206,6 +211,64 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     until(cx, &shell, "the choice to be cleared", |_, cx| setting.read(cx).stored().is_none());
     assert_eq!(runtime.block_on(core.terminal_shell()).0, None);
     assert!(setting.update(cx, |setting, _| !setting.is_custom()));
+
+    // ---- the proxy ------------------------------------------------------------
+
+    let proxy = shell.update(cx, |shell, _| shell.proxy_view()).expect("the proxy's part of the page");
+    until(cx, &shell, "the proxy as stored", |_, cx| proxy.read(cx).is_loaded());
+    assert_eq!(proxy.update(cx, |proxy, _| proxy.stored().clone()), Proxy::default());
+    let said = |cx: &mut TestAppContext| proxy.update(cx, |proxy, _| proxy.said());
+    let type_into = |cx: &mut TestAppContext, id: &'static str, text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.press("ctrl-a", cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+    };
+    let exported = |name: &str| std::env::var(name).ok();
+    // Whatever this run was started with stays until a proxy is stored.
+    let inherited = exported("HTTPS_PROXY");
+
+    // Switched on with nowhere to go through: said, and nothing stored.
+    press(cx, "proxy-enabled");
+    press(cx, "proxy-save");
+    assert_eq!(said(cx), Some((true, "启用代理时必须填写代理地址".to_string())));
+    assert_eq!(runtime.block_on(core.proxy()).unwrap(), Proxy::default());
+
+    // An address with no host in it: the core's refusal is said, nothing stored.
+    type_into(cx, "proxy-address", "socks5://");
+    assert_eq!(said(cx), None, "typing takes away what was said of the last try");
+    press(cx, "proxy-save");
+    until(cx, &shell, "the refusal", |_, cx| !proxy.read(cx).is_saving() && proxy.read(cx).said().is_some());
+    let (failed, words) = said(cx).unwrap();
+    assert!(failed && words.starts_with("保存失败"), "{words}");
+    assert_eq!(runtime.block_on(core.proxy()).unwrap(), Proxy::default());
+    assert_eq!(exported("HTTPS_PROXY"), inherited);
+
+    // A bare host and port, and a list with spaces in it: kept the way the
+    // core writes them, and in the environment of whatever starts from now on.
+    type_into(cx, "proxy-address", "127.0.0.1:7890");
+    type_into(cx, "proxy-around", "a.example, 10.0.0.0/8");
+    press(cx, "proxy-save");
+    until(cx, &shell, "the proxy to be stored", |_, cx| proxy.read(cx).stored().enabled);
+    let kept = Proxy { enabled: true, address: "http://127.0.0.1:7890".into(), around: "a.example,10.0.0.0/8".into() };
+    assert_eq!(proxy.update(cx, |proxy, _| proxy.stored().clone()), kept);
+    assert_eq!(runtime.block_on(core.proxy()).unwrap(), kept);
+    assert_eq!(said(cx), Some((false, "系统代理设置已保存".to_string())));
+    assert_eq!(exported("HTTPS_PROXY").as_deref(), Some("http://127.0.0.1:7890"));
+    assert_eq!(exported("all_proxy").as_deref(), Some("http://127.0.0.1:7890"));
+    let around = exported("NO_PROXY").unwrap();
+    assert!(around.starts_with("localhost,127.0.0.1") && around.ends_with("a.example,10.0.0.0/8"), "{around}");
+
+    // Switched off: out of the environment, and the address kept for next time.
+    press(cx, "proxy-enabled");
+    assert!(!proxy.update(cx, |proxy, _| proxy.is_enabled()));
+    press(cx, "proxy-save");
+    until(cx, &shell, "the proxy to be off", |_, cx| !proxy.read(cx).stored().enabled);
+    assert_eq!(runtime.block_on(core.proxy()).unwrap(), Proxy { enabled: false, ..kept.clone() });
+    assert_eq!((exported("HTTPS_PROXY"), exported("NO_PROXY")), (None, None));
 
     // ---- fonts --------------------------------------------------------------
 

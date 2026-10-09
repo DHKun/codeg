@@ -907,6 +907,27 @@ impl Core {
         Ok((stored, effective))
     }
 
+    /// The proxy the app's own requests and the agents it starts go
+    /// through: whether it is on, its address, and the hosts that go
+    /// around it (comma-separated).
+    pub async fn proxy(&self) -> Result<crate::proxy::Proxy, String> {
+        let stored = native_api::load_proxy_settings(&self.state.db.conn).await.map_err(words!())?;
+        Ok(crate::proxy::Proxy { enabled: stored.enabled, address: stored.proxy_url.unwrap_or_default(), around: stored.no_proxy.unwrap_or_default() })
+    }
+
+    /// Store the proxy and put it into this process's environment, which
+    /// every agent started from now on inherits. Returns it as the core
+    /// keeps it (an address gets its scheme, the list loses its spaces).
+    pub async fn set_proxy(&self, proxy: crate::proxy::Proxy) -> Result<crate::proxy::Proxy, String> {
+        let wanted = codeg_lib::models::system::SystemProxySettings {
+            enabled: proxy.enabled,
+            proxy_url: Some(proxy.address).filter(|address| !address.trim().is_empty()),
+            no_proxy: Some(proxy.around).filter(|around| !around.trim().is_empty()),
+        };
+        let stored = native_api::set_proxy_settings(&self.state.db.conn, wanted).await.map_err(words!())?;
+        Ok(crate::proxy::Proxy { enabled: stored.enabled, address: stored.proxy_url.unwrap_or_default(), around: stored.no_proxy.unwrap_or_default() })
+    }
+
     /// Whether `path` (or a name looked up on the search path) is a program here.
     pub fn shell_exists(&self, path: &str) -> bool {
         native_api::terminal_shell_exists(path)

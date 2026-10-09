@@ -26,6 +26,7 @@ pub mod mcp;
 pub mod notify;
 pub mod picture;
 pub mod pointer;
+pub mod proxy;
 pub mod quick;
 pub mod shell_setting;
 pub mod tabs;

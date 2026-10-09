@@ -270,6 +270,7 @@ pub struct Shell {
     agents: Option<Entity<AgentsView>>,
     /// The part of the settings page that names the shell of new terminals.
     shell_setting: Option<Entity<ShellSettingView>>,
+    proxy_view: Option<Entity<crate::proxy::ProxyView>>,
     /// The part of the settings page that says which of the companion's
     /// tools agents are given.
     tools_setting: Option<Entity<ToolsSettingView>>,
@@ -473,6 +474,7 @@ impl Shell {
             choices: Vec::new(),
             agents: None,
             shell_setting: None,
+            proxy_view: None,
             tools_setting: None,
             fonts_view: None,
             window_state,
@@ -971,11 +973,13 @@ impl Shell {
                 let Some(core) = core else { return };
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
+                    let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
                     let quick_view = cx.new(|cx| crate::quick::QuickView::new(core.clone(), catalog.clone(), window, cx));
                     let mcp_view = cx.new(|cx| crate::mcp::McpView::new(core.clone(), catalog.clone(), window, cx));
                     let fonts_view = cx.new(|cx| FontsView::new(core, catalog, window, cx));
                     let _ = this.update(cx, |this, cx| {
                         this.shell_setting = Some(view);
+                        this.proxy_view = Some(proxy_view);
                         this.quick_view = Some(quick_view);
                         // Asked for while it was being made: now it can be read.
                         if this.section == Section::Mcp {
@@ -994,6 +998,10 @@ impl Shell {
 
     pub fn agents_view(&self) -> Option<Entity<AgentsView>> {
         self.agents.clone()
+    }
+
+    pub fn proxy_view(&self) -> Option<Entity<crate::proxy::ProxyView>> {
+        self.proxy_view.clone()
     }
 
     pub fn shell_setting_view(&self) -> Option<Entity<ShellSettingView>> {
@@ -3248,6 +3256,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.proxy_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(view) = &self.fonts_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
@@ -3970,7 +3982,9 @@ impl Shell {
                 .children(self.fonts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Agents => page.children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
-            Section::System => page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::System => page
+                .children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))
+                .children(self.proxy_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::QuickMessages => page.children(self.quick_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Logs => page.children(self.logs_view.clone().map(|view| div().max_w(px(980.)).child(view))),
             Section::Mcp => page.children(self.mcp_view.clone().map(|view| div().max_w(px(980.)).child(view))),

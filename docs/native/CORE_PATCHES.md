@@ -39,9 +39,11 @@
 | `pin_conversation` | 两步，照抄网页端处理函数 `update_conversation_pinned`：`update_conversation_pinned_core`、`emit_conversation_upsert` | 侧栏里置顶和取消置顶 |
 | `git_commit` | `commands::folders::git_commit_core`（`pub(crate)`） | 「变更」面板里的提交 |
 | `git_clone` | `commands::folders::clone_repository_core`（`pub(crate)`） | 侧栏的「克隆仓库」 |
+| `load_proxy_settings` | `commands::system_settings::load_system_proxy_settings`（`pub(crate)`） | 设置页「系统」里的网络代理 |
+| `set_proxy_settings` | 三步，照抄网页端处理函数 `update_system_proxy_settings`：`normalize_proxy_settings`（`pub(crate)`）、按 `SYSTEM_PROXY_SETTINGS_KEY`（`pub(crate)`）存库、`network::proxy::apply_system_proxy_settings`。没照搬的一步是通知内置浏览器换代理，那一步本来就只在 Tauri 构建里有 | 保存网络代理 |
 | `spawn_terminal` | 照抄网页端处理函数 `terminal_spawn`：`prepare_credential_env`（`pub(crate)`）加 `TerminalManager::spawn_with_id`。`terminal` 整个模块是私有的，它的启动参数结构在包外写不出来，所以只能在这里组装。多了一个参数：调用方可以再加环境变量 | 终端面板里开一个 shell |
 
-后两个包装和前面的不同：它们不是把一个函数原样转出来，而是把网页端处理函数里的几步照搬了一遍（那两个处理函数带着 HTTP 框架的参数，原生端调不了）。上游如果往那两个处理函数里加了步骤，这里不会编译失败，要靠对照发现。删除会话没有这个问题，核心有现成的 `delete_conversation_with_cleanup_core`。
+`rename_conversation`、`pin_conversation`、`set_proxy_settings`、`spawn_terminal` 这几个包装和其余的不同：它们不是把一个函数原样转出来，而是把网页端处理函数里的几步照搬了一遍（那些处理函数带着 HTTP 框架的参数，原生端调不了）。上游如果往那些处理函数里加了步骤，这里不会编译失败，要靠对照发现。删除会话没有这个问题，核心有现成的 `delete_conversation_with_cleanup_core`。
 
 ## 没有改核心、而是在原生端绕过去的地方
 
