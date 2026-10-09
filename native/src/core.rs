@@ -551,6 +551,54 @@ impl Core {
         }))
     }
 
+    /// Look through every installed agent's session files: what is there,
+    /// by the directory it was worked in, and how each stands against the
+    /// database; and how many have no directory to their name. Reads only.
+    pub async fn scan_local_sessions(&self) -> Result<(Vec<crate::importing::FoundFolder>, u32), String> {
+        use crate::importing::{Found, FoundFolder, Standing};
+        let state = &self.state;
+        let scan = codeg_lib::commands::conversations::scan_importable_sessions_core(&state.db.conn, &state.emitter, &state.chat_channel_manager)
+            .await
+            .map_err(|error| error.to_string())?;
+        let folders = scan
+            .folders
+            .into_iter()
+            .map(|folder| FoundFolder {
+                path: folder.path,
+                name: folder.name,
+                known: folder.exists_in_codeg,
+                sessions: folder
+                    .sessions
+                    .into_iter()
+                    .map(|session| Found {
+                        agent: session.agent_type,
+                        id: session.external_id,
+                        title: session.title,
+                        messages: session.message_count,
+                        started: session.started_at,
+                        standing: match session.status {
+                            ScanSessionStatus::New => Standing::New,
+                            ScanSessionStatus::Imported => Standing::Imported,
+                            ScanSessionStatus::Deleted => Standing::Deleted,
+                        },
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok((folders, scan.no_folder_count))
+    }
+
+    /// Bring in the sessions named: `(agent, the agent's id for the session)`.
+    pub async fn import_sessions(&self, picked: Vec<(AgentType, String)>) -> Result<ImportSummary, String> {
+        let state = &self.state;
+        let selections = picked.into_iter().map(|(agent_type, external_id)| SelectedSessionKey { agent_type, external_id }).collect::<Vec<_>>();
+        let found = selections.len() as u32;
+        let result = codeg_lib::commands::conversations::import_selected_sessions_core(&state.db.conn, &state.emitter, selections)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(ImportSummary { found, imported: result.imported + result.restored, skipped: result.skipped, failed: result.failed, new_folders: result.created_folders })
+    }
+
     /// Bring in every session the installed agents have on disk that is not
     /// in the database yet. Reads the agents' files; writes only our database.
     pub async fn import_local_sessions(&self) -> Result<ImportSummary, String> {

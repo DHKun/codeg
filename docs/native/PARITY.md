@@ -145,7 +145,7 @@
 | 2.1 | 侧栏会话列表，按文件夹和分组聚合 | `conversations/sidebar-conversation-list`、`sidebar-conversation-grouping` | `get_sidebar_data`、`list_all_conversations` | `conversation://changed`、`conversations://bulk-changed` | 虚拟列表 | 进行中。按文件夹聚合，空文件夹也显示，置顶区在最上面；没有文件夹分组、聊天区 |
 | 2.2 | 运行状态点、悬停详情 | `conversations/conversation-status-dot`、`sidebar-conversation-hover-details` | — | `conversation://changed` | 悬浮卡片 | 进行中。侧栏状态点三种颜色；标签上有「进行中」「等你处理」的圆点；没有悬停详情 |
 | 2.3 | 搜索会话 | `conversations/search-command-dialog` | `list_conversations` | — | 命令面板式弹窗 | 完成。按标题搜索，不分大小写，即打即出；没有按状态、agent、标签筛选 |
-| 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 进行中。能一键导入全部可导入的会话；没有勾选界面 |
+| 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 完成。「导入本地会话」打开一页：扫描、按文件夹分组、勾选（全选、清空、按文件夹）、导入所选、已删除的可恢复、导入后重新扫描。按 agent 筛选、搜索标题没做 |
 | 2.5 | 查看各 agent 的历史会话（15 个解析器） | `message/session-viewer-host` | `get_conversation`、`get_folder_conversation` | — | — | 进行中。Claude Code 和自定义 agent 的历史已在界面里看过；其余解析器走的是同一条路，还没逐个在界面上核对 |
 | 2.6 | 重命名、置顶、改状态、删除 | `conversations/conversation-manage-dialog` | `update_conversation_title`、`update_conversation_pinned`、`update_conversation_status`、`delete_conversation` | `conversation://changed` | — | 进行中。重命名（行内输入框）、置顶、标记为已完成或重新打开、删除（先确认）都在右键菜单里；批量操作没做 |
 | 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 未开始 |

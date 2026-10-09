@@ -16,6 +16,7 @@ pub mod fonts;
 pub mod gitlog;
 pub mod guard;
 pub mod i18n;
+pub mod importing;
 pub mod instance;
 pub mod keys;
 pub mod link;

@@ -94,6 +94,8 @@ enum Status {
 enum Page {
     Conversations,
     Settings,
+    /// The sessions the agents keep on this machine, to pick from.
+    Import,
 }
 
 /// The main window the application's keys act on: the one made last.
@@ -251,6 +253,7 @@ pub struct Shell {
     files: Option<Entity<FilesView>>,
     log: Option<Entity<LogView>>,
     details: Option<Entity<DetailsView>>,
+    import_view: Option<Entity<crate::importing::ImportView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
@@ -389,6 +392,7 @@ impl Shell {
             files: None,
             log: None,
             details: None,
+            import_view: None,
             side: None,
             terminals: Vec::new(),
             front_terminal: 0,
@@ -1083,7 +1087,7 @@ impl Shell {
                     }
                 }
             }
-            Some(Go::Import) => self.import(cx),
+            Some(Go::Import) => self.toggle_import_page(cx),
             Some(Go::Conversation(id)) => self.open_conversation(id, cx),
             Some(Go::NewIn(folder)) => self.new_conversation(folder, None, cx),
             Some(Go::File(path)) => {
@@ -2277,6 +2281,38 @@ impl Shell {
         self.rows = flatten(&self.sidebar, &self.collapsed, &self.query);
     }
 
+    /// Show the page that lists what the agents keep on this machine, to
+    /// pick what is brought in; or go back to the conversations. Showing it
+    /// looks through the agents' session files, each time.
+    pub fn toggle_import_page(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Import {
+            self.page = Page::Conversations;
+            self.import_view = None;
+            self.focus_front = true;
+            cx.notify();
+            return;
+        }
+        let Some(core) = self.core.clone() else { return };
+        let catalog = self.catalog.clone();
+        let view = cx.new(|cx| crate::importing::ImportView::new(core, catalog, cx));
+        cx.subscribe(&view, |this, _, event: &crate::importing::ImportEvent, cx| match event {
+            crate::importing::ImportEvent::Imported => this.reload_sidebar(cx),
+            crate::importing::ImportEvent::Closed => {
+                if this.page == Page::Import {
+                    this.toggle_import_page(cx);
+                }
+            }
+        })
+        .detach();
+        self.import_view = Some(view);
+        self.page = Page::Import;
+        cx.notify();
+    }
+
+    pub fn import_page(&self) -> Option<Entity<crate::importing::ImportView>> {
+        self.import_view.clone().filter(|_| self.page == Page::Import)
+    }
+
     fn import(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.clone() else { return };
         if self.importing {
@@ -2358,6 +2394,10 @@ impl Shell {
             if let Some(panel) = &self.details {
                 let catalog = self.catalog.clone();
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.import_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(agents) = &self.agents {
                 let catalog = self.catalog.clone();
@@ -2720,7 +2760,7 @@ impl Shell {
                     .ghost()
                     .small()
                     .label(self.t(if self.importing { "Folder.sidebar.importing" } else { "Folder.sidebar.importLocalSessions" }))
-                    .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_import_page(cx))),
             );
         let search = div().flex_none().px_2().py_1().child(
             div().id("sidebar-search").test_support().child(Input::new(&self.search).small().cleanable(true)),
@@ -3053,6 +3093,10 @@ impl Render for Shell {
         let page = match self.page {
             Page::Conversations => self.render_conversation(cx),
             Page::Settings => self.render_settings(cx),
+            Page::Import => match &self.import_view {
+                Some(view) => div().size_full().child(view.clone()).into_any_element(),
+                None => div().into_any_element(),
+            },
         };
         // The conversation with what changed in its folder, or the files
         // of its folder, beside it.
