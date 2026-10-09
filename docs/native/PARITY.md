@@ -180,7 +180,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
 | 4.1 | 终端面板，多标签 | `terminal/terminal-panel`、`terminal-tab-bar` | `terminal_spawn`、`terminal_list`、`terminal_kill` | `terminal://exit/{id}` | — | 进行中。底部面板，多个终端，开关、新建、关闭；shell 退出自动关标签；没有改名、关闭其它 |
-| 4.2 | 终端渲染与输入：`vim`、`htop`、宽字符、输入法 | `terminal/terminal-view`、`lib/terminal/` | `terminal_write`、`terminal_resize`、`terminal_snapshot` | `terminal://output/{id}` | 终端模拟与渲染 | 进行中。颜色、粗体斜体下划线、宽字符对齐、全屏程序、输入法、粘贴、滚动历史、鼠标选择（拖选、双击选词、三击选行）和复制都有；鼠标上报没做 |
+| 4.2 | 终端渲染与输入：`vim`、`htop`、宽字符、输入法 | `terminal/terminal-view`、`lib/terminal/` | `terminal_write`、`terminal_resize`、`terminal_snapshot` | `terminal://output/{id}` | 终端模拟与渲染 | 进行中。颜色、粗体斜体下划线、宽字符对齐、全屏程序、输入法、粘贴、滚动历史、鼠标选择（拖选、双击选词、三击选行）和复制都有。程序要鼠标时（vim、htop、tmux）点击、拖动、滚轮上报给程序，按住 Shift 仍是选择；`less`、`man` 这类没要鼠标的全屏程序里滚轮当方向键 |
 | 4.3 | 链接识别与菜单 | `terminal/terminal-link-menu` | `browser::service_url` | `browser://service-detected` | — | 进行中。按住 Ctrl 点终端里的网址用浏览器打开，悬停时加下划线。文件路径、本机服务的识别和菜单没做 |
 | 4.4 | 终端设置：默认 shell、命令着色 | `settings/system-network-settings` | `get_system_terminal_settings`、`get_available_terminal_shells`、`probe_terminal_shell_path` | `app://terminal-settings-updated` | — | 进行中。默认 shell 在设置页（系统默认或自定义路径）。命令着色的开关没有界面 |
 | 4.5 | 屏幕按键条 | `terminal/term-keybar` | — | — | 触屏用，桌面上可省 | 未开始 |

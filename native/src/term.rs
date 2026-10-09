@@ -216,6 +216,25 @@ impl Emulator {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// What the program asked to be told of the mouse, when it asked for
+    /// anything (vim with `mouse=a`, htop, tmux).
+    pub fn mouse_wanted(&self) -> Option<MouseWanted> {
+        let mode = self.term.mode();
+        mode.intersects(TermMode::MOUSE_MODE).then(|| MouseWanted {
+            drags: mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+            motion: mode.contains(TermMode::MOUSE_MOTION),
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+            utf8: mode.contains(TermMode::UTF8_MOUSE),
+        })
+    }
+
+    /// Whether the wheel, over a full-screen program that did not ask for
+    /// the mouse, is to be sent as the arrow keys (less, man).
+    pub fn wheel_as_arrows(&self) -> bool {
+        let mode = self.term.mode();
+        mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !mode.intersects(TermMode::MOUSE_MODE)
+    }
+
     /// Move the view through the history by `lines`, upwards when positive.
     pub fn scroll(&mut self, lines: i32) {
         self.term.scroll_display(Scroll::Delta(lines));
@@ -368,6 +387,77 @@ pub enum Key {
     Delete,
 }
 
+/// What a program asked to be told of the mouse. Presses and releases
+/// are always among it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseWanted {
+    /// Movement while a button is held.
+    pub drags: bool,
+    /// Movement with no button held too.
+    pub motion: bool,
+    /// Reports in the SGR form, which has no limit on the grid's size.
+    pub sgr: bool,
+    /// In the old form, places past column 223 as UTF-8.
+    pub utf8: bool,
+}
+
+/// What of the mouse is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseKey {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    /// Movement with nothing held.
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAct {
+    Press,
+    Release,
+    Move,
+}
+
+/// The keys held with the mouse: `(shift, alt, ctrl)`.
+pub type MouseHeld = (bool, bool, bool);
+
+/// What a terminal writes to a program for something the mouse did at a
+/// cell (counted from zero), the way xterm does. `None` when the old form
+/// was asked for and the place is past what it can say.
+pub fn mouse_report(wanted: MouseWanted, key: MouseKey, act: MouseAct, held: MouseHeld, col: usize, row: usize) -> Option<Vec<u8>> {
+    let button = match key {
+        MouseKey::Left => 0,
+        MouseKey::Middle => 1,
+        MouseKey::Right => 2,
+        MouseKey::None => 3,
+        MouseKey::WheelUp => 64,
+        MouseKey::WheelDown => 65,
+    };
+    let held = u32::from(held.0) * 4 + u32::from(held.1) * 8 + u32::from(held.2) * 16;
+    let moving = if act == MouseAct::Move { 32 } else { 0 };
+    if wanted.sgr {
+        // The button is named on release too; the last letter tells them apart.
+        let last = if act == MouseAct::Release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{};{};{}{last}", button + held + moving, col + 1, row + 1).into_bytes());
+    }
+    // The old form: three bytes, each 32 more than what it says, and a
+    // release that does not say which button.
+    let code = if act == MouseAct::Release { 3 } else { button } + held + moving;
+    let mut report = b"\x1b[M".to_vec();
+    report.push(32 + code as u8);
+    for place in [col + 1, row + 1] {
+        let value = 32 + place as u32;
+        match (value, wanted.utf8) {
+            (0..=255, false) | (0..=127, true) => report.push(value as u8),
+            (128..=2047, true) => report.extend(char::from_u32(value)?.to_string().as_bytes()),
+            _ => return None,
+        }
+    }
+    Some(report)
+}
+
 /// The bytes a key sends. `app_cursor` is [`Emulator::app_cursor`].
 pub fn key_bytes(key: Key, app_cursor: bool) -> &'static [u8] {
     match (key, app_cursor) {
@@ -414,6 +504,61 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_says_what_it_wants_of_the_mouse_and_takes_it_back() {
+        let mut screen = Emulator::new(40, 5);
+        assert_eq!(screen.mouse_wanted(), None);
+        // Clicks only, in the old form.
+        screen.feed(b"\x1b[?1000h");
+        assert_eq!(screen.mouse_wanted(), Some(MouseWanted { drags: false, motion: false, sgr: false, utf8: false }));
+        // Drags too, in the SGR form (what vim asks for).
+        screen.feed(b"\x1b[?1002h\x1b[?1006h");
+        assert_eq!(screen.mouse_wanted(), Some(MouseWanted { drags: true, motion: false, sgr: true, utf8: false }));
+        screen.feed(b"\x1b[?1003h");
+        assert_eq!(screen.mouse_wanted().map(|wanted| (wanted.drags, wanted.motion)), Some((true, true)));
+        screen.feed(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        assert_eq!(screen.mouse_wanted(), None);
+
+        // The wheel is the arrow keys over a full-screen program that
+        // asked for nothing, and only there.
+        assert!(!screen.wheel_as_arrows(), "the shell's own screen has its history to scroll");
+        screen.feed(b"\x1b[?1049h");
+        assert!(screen.wheel_as_arrows());
+        screen.feed(b"\x1b[?1000h");
+        assert!(!screen.wheel_as_arrows(), "it asked for the mouse: it is told of the wheel itself");
+        screen.feed(b"\x1b[?1000l\x1b[?1007l");
+        assert!(!screen.wheel_as_arrows(), "it asked for the wheel to be left alone");
+    }
+
+    #[test]
+    fn the_mouse_is_reported_the_way_xterm_reports_it() {
+        let sgr = MouseWanted { drags: true, motion: true, sgr: true, utf8: false };
+        let old = MouseWanted { sgr: false, ..sgr };
+        let none = (false, false, false);
+        let says = |wanted, key, act, held, col, row| mouse_report(wanted, key, act, held, col, row).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        // SGR: the button, the place counted from one, and M or m.
+        assert_eq!(says(sgr, MouseKey::Left, MouseAct::Press, none, 0, 0).as_deref(), Some("\x1b[<0;1;1M"));
+        assert_eq!(says(sgr, MouseKey::Left, MouseAct::Release, none, 9, 4).as_deref(), Some("\x1b[<0;10;5m"));
+        assert_eq!(says(sgr, MouseKey::Right, MouseAct::Press, none, 2, 3).as_deref(), Some("\x1b[<2;3;4M"));
+        assert_eq!(says(sgr, MouseKey::Middle, MouseAct::Press, (false, false, true), 2, 3).as_deref(), Some("\x1b[<17;3;4M"));
+        assert_eq!(says(sgr, MouseKey::Left, MouseAct::Move, none, 5, 5).as_deref(), Some("\x1b[<32;6;6M"));
+        assert_eq!(says(sgr, MouseKey::None, MouseAct::Move, none, 5, 5).as_deref(), Some("\x1b[<35;6;6M"));
+        assert_eq!(says(sgr, MouseKey::WheelUp, MouseAct::Press, none, 0, 0).as_deref(), Some("\x1b[<64;1;1M"));
+        assert_eq!(says(sgr, MouseKey::WheelDown, MouseAct::Press, (false, true, false), 0, 0).as_deref(), Some("\x1b[<73;1;1M"));
+        assert_eq!(says(sgr, MouseKey::Left, MouseAct::Press, none, 500, 300).as_deref(), Some("\x1b[<0;501;301M"), "no limit on the place");
+
+        // The old form: three bytes, each 32 more than what it says; a release does not say which button.
+        assert_eq!(mouse_report(old, MouseKey::Left, MouseAct::Press, none, 0, 0), Some(b"\x1b[M\x20\x21\x21".to_vec()));
+        assert_eq!(mouse_report(old, MouseKey::Right, MouseAct::Release, none, 9, 4), Some(b"\x1b[M\x23\x2a\x25".to_vec()));
+        assert_eq!(mouse_report(old, MouseKey::WheelUp, MouseAct::Press, none, 0, 0), Some(b"\x1b[M\x60\x21\x21".to_vec()));
+        // Past what a byte holds it says nothing, unless places were asked for as UTF-8.
+        assert_eq!(mouse_report(old, MouseKey::Left, MouseAct::Press, none, 222, 0).map(|bytes| bytes[4]), Some(255));
+        assert_eq!(mouse_report(old, MouseKey::Left, MouseAct::Press, none, 223, 0), None);
+        let utf8 = MouseWanted { utf8: true, ..old };
+        assert_eq!(mouse_report(utf8, MouseKey::Left, MouseAct::Press, none, 223, 0), Some([b"\x1b[M\x20".as_slice(), "\u{100}".as_bytes(), b"\x21"].concat()));
+        assert_eq!(mouse_report(utf8, MouseKey::Left, MouseAct::Press, none, 0, 0), Some(b"\x1b[M\x20\x21\x21".to_vec()));
+    }
 
     #[test]
     fn wide_characters_take_two_columns() {

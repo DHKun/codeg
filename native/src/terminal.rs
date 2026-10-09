@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use crate::core::{terminal_channels, Core, TerminalControl};
 use crate::fonts::TerminalFont;
-use crate::term::{self, Emulator, Key, Select, Snapshot};
+use crate::term::{self, Emulator, Key, MouseAct, MouseKey, Select, Snapshot};
 
 /// A line's height for a font size: 18 pixels at 13.
 fn line_height_for(size: f32) -> f32 {
@@ -61,6 +61,11 @@ pub struct TerminalView {
     /// The web address under the pointer while Ctrl is held: its row and
     /// columns, to draw it as something that can be clicked.
     link: Option<(usize, Range<usize>)>,
+    /// The button whose press the program was told of: it is told of the
+    /// release too, whatever has changed meanwhile.
+    reported: Option<MouseKey>,
+    /// The cell the program was last told the mouse is over.
+    mouse_cell: Option<(usize, usize)>,
     /// The count of the last piece of output taken in.
     seen: u64,
     exited: bool,
@@ -129,6 +134,8 @@ impl TerminalView {
             grid: None,
             selecting: false,
             link: None,
+            reported: None,
+            mouse_cell: None,
             seen: 0,
             exited: false,
             _pump: pump,
@@ -150,6 +157,8 @@ impl TerminalView {
             grid: None,
             selecting: false,
             link: None,
+            reported: None,
+            mouse_cell: None,
             seen: 0,
             exited: true,
             _pump: Task::ready(()),
@@ -258,9 +267,39 @@ impl TerminalView {
         .detach();
     }
 
+    /// Whether the program in it asked to be told of the mouse.
+    pub fn takes_the_mouse(&self) -> bool {
+        self.screen.mouse_wanted().is_some()
+    }
+
     /// What the mouse has selected.
     pub fn selected_text(&self) -> Option<String> {
         self.screen.selected_text()
+    }
+
+    /// Tell the program something the mouse did, when it asked to be told
+    /// of the mouse at all. Whether it was told.
+    fn tell_mouse(&mut self, key: MouseKey, act: MouseAct, modifiers: Modifiers, position: Point<Pixels>) -> bool {
+        let (Some(wanted), Some((col, row, _))) = (self.screen.mouse_wanted(), self.cell_at(position)) else { return false };
+        let (cols, rows) = self.screen.size();
+        let (col, row) = (col.min(cols - 1), row.min(rows - 1));
+        self.mouse_cell = Some((col, row));
+        // Shift is never passed on: held, the mouse is the terminal's own.
+        if let Some(report) = term::mouse_report(wanted, key, act, (false, modifiers.alt, modifiers.control), col, row) {
+            self.write(report);
+        }
+        true
+    }
+
+    /// A button goes down over a program that asked for the mouse: the
+    /// program is told, unless Shift is held, which keeps the mouse for
+    /// selecting as terminals have it. Whether the program took it.
+    fn press_for_program(&mut self, key: MouseKey, event: &MouseDownEvent) -> bool {
+        if event.modifiers.shift || !self.tell_mouse(key, MouseAct::Press, event.modifiers, event.position) {
+            return false;
+        }
+        self.reported = Some(key);
+        true
     }
 
     /// The left button goes down: once starts a selection by the cell,
@@ -268,6 +307,12 @@ impl TerminalView {
     /// selection there is carries on to here instead.
     fn on_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.press_for_program(MouseKey::Left, event) {
+            // What was selected before the program took the mouse is let go.
+            self.screen.clear_selection();
+            cx.notify();
+            return;
+        }
         let Some((col, row, right)) = self.cell_at(event.position) else { return };
         // With Ctrl, a web address is opened and nothing is selected.
         if event.modifiers.control && !event.modifiers.shift {
@@ -292,6 +337,24 @@ impl TerminalView {
     }
 
     fn on_drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A program that asked for the mouse is told where it goes: with a
+        // button it was told of held, or with none when it asked for that too.
+        if let (Some(wanted), false) = (self.screen.mouse_wanted(), self.selecting) {
+            let told = match self.reported {
+                Some(_) => wanted.drags,
+                None => wanted.motion && event.pressed_button.is_none() && !event.modifiers.shift,
+            };
+            let here = self.cell_at(event.position).map(|(col, row, _)| (col, row));
+            if told && here.is_some() && here != self.mouse_cell {
+                self.tell_mouse(self.reported.unwrap_or(MouseKey::None), MouseAct::Move, event.modifiers, event.position);
+            }
+            if self.reported.is_some() || !event.modifiers.shift {
+                if self.link.take().is_some() {
+                    cx.notify();
+                }
+                return;
+            }
+        }
         // With Ctrl held and nothing pressed: is there an address here to click?
         let link = match (event.modifiers.control && event.pressed_button.is_none(), self.cell_at(event.position)) {
             (true, Some((col, row, _))) => self.screen.snapshot().link_at(col, row).map(|(_, columns)| (row, columns)),
@@ -312,7 +375,12 @@ impl TerminalView {
 
     /// The button comes up: what is selected is what a middle click
     /// elsewhere pastes, as terminals on this desktop have it.
-    fn on_release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // The program was told of the press: it is told of the release.
+        if let Some(key) = self.reported.take() {
+            self.tell_mouse(key, MouseAct::Release, event.modifiers, event.position);
+            return;
+        }
         if std::mem::take(&mut self.selecting) {
             if let Some(text) = self.screen.selected_text() {
                 cx.write_to_primary(ClipboardItem::new_string(text));
@@ -321,8 +389,11 @@ impl TerminalView {
     }
 
     /// The middle button pastes what was last selected, here or elsewhere.
-    fn on_middle(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_middle(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.press_for_program(MouseKey::Middle, event) {
+            return;
+        }
         if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
             self.screen.scroll_to_bottom();
             self.write(term::paste_bytes(&text, self.screen.bracketed_paste()));
@@ -394,19 +465,43 @@ impl TerminalView {
         // below, whether typed directly or committed by the input method.
     }
 
+    /// The right button is the program's when it asked for the mouse, and
+    /// nothing's otherwise.
+    fn on_right(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.press_for_program(MouseKey::Right, event);
+    }
+
     fn on_wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        // A full-screen program has no history; the wheel is its own business.
-        if self.screen.alternate_screen() {
-            return;
-        }
         let lines = match event.delta {
             ScrollDelta::Lines(delta) => (delta.y * WHEEL_LINES as f32).round() as i32,
             ScrollDelta::Pixels(delta) => (f32::from(delta.y) / line_height_for(TerminalFont::current(cx).size)).round() as i32,
         };
-        if lines != 0 {
-            self.screen.scroll(lines);
-            cx.notify();
+        if lines == 0 {
+            return;
         }
+        let steps = lines.unsigned_abs() as usize;
+        // A program that asked for the mouse is told of the wheel, a
+        // notch at a time (Shift keeps it for the history).
+        if !event.modifiers.shift && self.screen.mouse_wanted().is_some() {
+            let key = if lines > 0 { MouseKey::WheelUp } else { MouseKey::WheelDown };
+            for _ in 0..steps {
+                self.tell_mouse(key, MouseAct::Press, event.modifiers, event.position);
+            }
+            return;
+        }
+        // A full-screen program that did not (less, man) has no history
+        // here to scroll: it gets the arrow keys, which move what it shows.
+        if self.screen.wheel_as_arrows() {
+            let key = if lines > 0 { Key::Up } else { Key::Down };
+            self.write(term::key_bytes(key, self.screen.app_cursor()).repeat(steps));
+            return;
+        }
+        if self.screen.alternate_screen() {
+            return;
+        }
+        self.screen.scroll(lines);
+        cx.notify();
     }
 }
 
@@ -645,9 +740,14 @@ impl Render for TerminalView {
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right))
             .on_mouse_move(cx.listener(Self::on_drag))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_release))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_release))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_release))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_release))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_release))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_release))
             .child(
                 canvas(
                     move |_, window, _| metrics(chosen, window),

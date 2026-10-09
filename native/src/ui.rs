@@ -4943,6 +4943,67 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/x?y=1"));
         assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()), None);
 
+        // A program that asks for the mouse is told of it instead. `cat -v`
+        // shows what it is sent: a click is reported with its place and
+        // selects nothing, and the wheel is the program's too.
+        terminal.update(cx, |terminal, _| terminal.type_text("clear; printf '\\033[?1000h\\033[?1006h'; cat -v\r"));
+        let mouse_is = |cx: &mut TestAppContext, the_programs: bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while terminal.update(cx, |terminal, _| terminal.takes_the_mouse()) != the_programs {
+                assert!(Instant::now() < deadline, "the mouse never changed hands; the terminal shows:\n{}", screen(cx));
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        mouse_is(cx, true);
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        let over = terminal.update(cx, |terminal, _| terminal.cell_bounds(8, 2)).expect("the grid is drawn");
+        let position = point(over.origin.x + over.size.width * 0.5, over.origin.y + over.size.height * 0.5);
+        let click_with = |cx: &mut TestAppContext, modifiers: gpui_kit::Modifiers| {
+            cx.update_window(window, |_, window, cx| {
+                let down = gpui_kit::MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false };
+                window.dispatch_event(down.to_platform_input(), cx);
+                window.dispatch_event(gpui_kit::MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }.to_platform_input(), cx);
+            })
+            .unwrap();
+        };
+        click_with(cx, gpui_kit::Modifiers::default());
+        wait_for(cx, "^[[<0;9;3M^[[<0;9;3m");
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()), None, "the click was the program's");
+        cx.update_window(window, |_, window, cx| {
+            let wheel = gpui_kit::ScrollWheelEvent {
+                position,
+                delta: gpui_kit::ScrollDelta::Lines(point(0., 1.)),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+            };
+            window.dispatch_event(wheel.to_platform_input(), cx);
+        })
+        .unwrap();
+        wait_for(cx, "^[[<64;9;3M^[[<64;9;3M^[[<64;9;3M");
+        // With Shift the mouse is the terminal's own again: the click
+        // selects, and the program hears nothing of it.
+        let before = screen(cx);
+        click_with(cx, gpui_kit::Modifiers { shift: true, ..Default::default() });
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(screen(cx), before);
+        // The program ends and takes its asking back.
+        // (Ctrl+C throws away what was typed behind it, so the next line
+        // waits for the shell to be back.)
+        terminal.update(cx, |terminal, _| terminal.type_text("\x03"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !screen(cx).trim_end().ends_with('$') {
+            assert!(Instant::now() < deadline, "the shell never came back; the terminal shows:\n{}", screen(cx));
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        terminal.update(cx, |terminal, _| terminal.type_text("printf '\\033[?1000l\\033[?1006l'; clear\r"));
+        mouse_is(cx, false);
+
         // The shell is told to go: its tab goes with it, and the panel.
         terminal.update(cx, |terminal, _| terminal.type_text("exit\r"));
         until(cx, &shell, "the terminal to close", |shell| shell.terminals.is_empty());
