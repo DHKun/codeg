@@ -339,6 +339,44 @@ pub async fn set_agent_enabled(
     db: &AppDatabase,
     emitter: &EventEmitter,
 ) -> Result<(), AcpError> {
+    patch_agent_setting(agent_type, db, |patch| patch.enabled = enabled).await?;
+    crate::commands::acp::emit_acp_agents_updated(emitter, "preferences_updated", Some(agent_type));
+    Ok(())
+}
+
+/// Store the environment an agent is started with, leaving the rest of its
+/// settings as they are.
+///
+/// The settings page does this through `acp_update_agent_env_core`, which
+/// with a model provider bound to the agent also rewrites the agent's own
+/// config files from that provider. The native shell binds no providers, so
+/// it writes the one column, through the same service and in the same form
+/// (`None` for an empty map), and announces it the same way. A session that
+/// is running keeps the environment it was started with.
+pub async fn set_agent_env(
+    agent_type: AgentType,
+    env: BTreeMap<String, String>,
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+) -> Result<(), AcpError> {
+    let env_json = if env.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&env).map_err(|error| AcpError::protocol(error.to_string()))?)
+    };
+    patch_agent_setting(agent_type, db, |patch| patch.env_json = env_json).await?;
+    crate::commands::acp::emit_acp_agents_updated(emitter, "env_updated", Some(agent_type));
+    Ok(())
+}
+
+/// Change some of an agent's stored settings: what is there is read (made
+/// first, with the defaults, when the agent has no row yet), handed to
+/// `change`, and written back.
+async fn patch_agent_setting(
+    agent_type: AgentType,
+    db: &AppDatabase,
+    change: impl FnOnce(&mut crate::db::service::agent_setting_service::AgentSettingsUpdate),
+) -> Result<(), AcpError> {
     use crate::acp::registry;
     use crate::db::service::agent_setting_service::{self, AgentDefaultInput, AgentSettingsUpdate};
     let protocol = |error: crate::db::error::DbError| AcpError::protocol(error.to_string());
@@ -352,12 +390,12 @@ pub async fn set_agent_enabled(
         .await
         .map_err(protocol)?
         .ok_or_else(|| AcpError::protocol("agent setting not found"))?;
-    let patch = AgentSettingsUpdate {
-        enabled,
+    let mut patch = AgentSettingsUpdate {
+        enabled: current.enabled,
         env_json: current.env_json,
         model_provider_id: current.model_provider_id,
     };
+    change(&mut patch);
     agent_setting_service::update(&db.conn, agent_type, patch).await.map_err(protocol)?;
-    crate::commands::acp::emit_acp_agents_updated(emitter, "preferences_updated", Some(agent_type));
     Ok(())
 }
