@@ -236,6 +236,43 @@ impl Render for DraggedTab {
     }
 }
 
+/// The tips of the welcome page that are true of this shell (the catalog
+/// has more, about parts that are not here).
+const TIPS: [&str; 7] = ["slashAtMention", "pasteDropFiles", "queueMessage", "forkFromTurn", "taskBoard", "automations", "tokenUsage"];
+
+/// The tip for a day, counted from the start of the year: another each
+/// day, and the same all day.
+pub fn tip_key(day: u32) -> String {
+    format!("Folder.chat.welcomePanel.tips.{}", TIPS[day as usize % TIPS.len()])
+}
+
+fn today() -> u32 {
+    use chrono::Datelike as _;
+    chrono::Local::now().ordinal()
+}
+
+/// A catalog string without the marks the web page styles parts of it
+/// by (`<highlight>…</highlight>`): what is between them stays.
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        match rest[open..].find('>') {
+            // Only what looks like a tag: `<name>` or `</name>`.
+            Some(close) if rest[open + 1..open + close].trim_start_matches('/').chars().all(|letter| letter.is_ascii_alphanumeric()) && close > 1 => {
+                rest = &rest[open + close + 1..];
+            }
+            _ => {
+                out.push('<');
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// How a thing said in passing is meant: a remark, word that something was
 /// done, or word that it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4199,27 +4236,68 @@ impl Shell {
     fn render_conversation(&self, cx: &mut Context<Self>) -> AnyElement {
         let front = self.tabs.active_tab().and_then(|tab| tab.content.clone());
         if self.tabs.is_empty() {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Codeg"))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.catalog.tf(
-                            "Folder.sidebar.conversationCountUnit",
-                            &[("count", self.listed_conversations().len().into())],
-                        )),
-                )
-                .into_any_element();
+            return self.render_welcome(cx);
         }
         v_flex()
             .size_full()
             .child(self.render_tab_bar(cx))
             .child(div().flex_1().min_h_0().children(front))
+            .into_any_element()
+    }
+
+    /// With no conversation open: a greeting, the ways to begin, and one
+    /// thing worth knowing about the application.
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let start = |id: &'static str, label: SharedString| Button::new(SharedString::from(format!("{id}-button"))).small().outline().label(label);
+        let ways = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .justify_center()
+            .child(
+                div()
+                    .id("welcome-open-folder")
+                    .test_support()
+                    .child(start("welcome-open-folder", self.t("Folder.sidebar.openFolder")).on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)))),
+            )
+            .child(
+                div()
+                    .id("welcome-chat")
+                    .test_support()
+                    .child(start("welcome-chat", self.t("Folder.sidebar.newChatAction")).on_click(cx.listener(|this, _, _, cx| this.new_chat(None, cx)))),
+            )
+            .child(
+                div().id("welcome-clone").test_support().child(start("welcome-clone", self.t("Folder.cloneDialog.title")).on_click(cx.listener(|this, _, window, cx| {
+                    if !this.is_cloning() {
+                        this.toggle_clone(window, cx);
+                    }
+                }))),
+            )
+            .child(
+                div()
+                    .id("welcome-tasks")
+                    .test_support()
+                    .child(start("welcome-tasks", self.t("Tasks.title")).on_click(cx.listener(|this, _, _, cx| this.toggle_tasks_page(cx)))),
+            )
+            .child(
+                div()
+                    .id("welcome-automations")
+                    .test_support()
+                    .child(start("welcome-automations", self.t("Automations.title")).on_click(cx.listener(|this, _, _, cx| this.toggle_automations_page(cx)))),
+            );
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .p_6()
+            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(plain(&self.catalog.t("Folder.chat.welcomePanel.greeting"))))
+            .child(div().text_sm().text_color(muted).child(self.catalog.tf(
+                "Folder.sidebar.conversationCountUnit",
+                &[("count", self.listed_conversations().len().into())],
+            )))
+            .child(ways)
+            .child(div().max_w(px(560.)).text_xs().text_color(muted).child(plain(&self.catalog.t(&tip_key(today())))))
             .into_any_element()
     }
 
@@ -5437,6 +5515,53 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         cx.run_until_parked();
         assert_eq!(shell.update(cx, |shell, _| shell.sidebar.folders.len()), 1);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// With nothing open, the main area greets, offers the ways to begin,
+    /// and says one thing worth knowing; the ways lead where they say.
+    #[gpui_kit::test]
+    fn with_nothing_open_the_window_offers_the_ways_to_begin(cx: &mut TestAppContext) {
+        use super::{plain, tip_key};
+        // The catalog's marks for the web page are left out; what looks like one and is none stays.
+        assert_eq!(plain("今天准备<highlight>做些什么</highlight>呢？"), "今天准备做些什么呢？");
+        assert_eq!(plain("<shortcut>Ctrl+T</shortcut> 新建"), "Ctrl+T 新建");
+        assert_eq!(plain("a < b 且 b > c"), "a < b 且 b > c");
+        assert_eq!(plain("没有记号"), "没有记号");
+        // A tip a day, the same all day, and every one of them in the catalog.
+        assert_eq!(tip_key(3), tip_key(3));
+        assert_ne!(tip_key(3), tip_key(4));
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        for day in 0..7 {
+            let tip = shell.update(cx, |shell, _| shell.catalog.t(&tip_key(day)));
+            assert!(!tip.is_empty() && !tip.starts_with("Folder."), "day {day}: {tip}");
+        }
+        let tap = |cx: &mut TestAppContext, id: &'static str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+        };
+        // To the board of tasks, and back to the welcome when it is left.
+        tap(cx, "welcome-tasks");
+        assert_eq!(shell.update(cx, |shell, _| shell.page_name()), "tasks");
+        shell.update(cx, |shell, cx| shell.toggle_tasks_page(cx));
+        tap(cx, "welcome-automations");
+        assert_eq!(shell.update(cx, |shell, _| shell.page_name()), "automations");
+        shell.update(cx, |shell, cx| shell.toggle_automations_page(cx));
+        // The form a repository is cloned through comes up in the sidebar.
+        tap(cx, "welcome-clone");
+        assert!(shell.update(cx, |shell, _| shell.is_cloning()));
+        // A conversation that belongs to no folder: the welcome gives way to its tab.
+        tap(cx, "welcome-chat");
+        until(cx, &shell, "the chat's tab", |shell| !shell.tabs.is_empty());
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

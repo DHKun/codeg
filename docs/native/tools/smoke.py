@@ -1389,6 +1389,9 @@ def check_automations() -> dict:
     run.wait_for("[native] sidebar folders=")
     run.find_window()
     result: dict = {"engine": run.wait_for("[native] automation engine up", 5)}
+    # Nothing is open yet: the welcome.
+    time.sleep(0.8)
+    run.screenshot("0-welcome.png", shots)
     make = lambda **fields: run.link("codeg://dev/automations?" + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
     make(name="工作日晨间检查", prompt="which model? 看一下昨天的改动。", folder=1, agent="custom:codeg-fake-agent", cron="0 9 * * 1-5")
     time.sleep(0.5)

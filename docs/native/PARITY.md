@@ -135,7 +135,7 @@
 | 1.27 | 从消息创建待办任务 | `message/use-create-task-from-message` | `work_task_create` | — | — | 完成。右键一条回答 →「由此消息创建任务」：打开待办任务页并把表单填好（标题取第一行，描述是整条回答，文件夹是会话所在的） |
 | 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 进行中。连接状态、未安装、错误显示在输入框下面那行；重试中、agent 没接受的设置、会话加载失败显示在输入框上方。配置过期的提示没做 |
 | 1.29 | Pi 项目信任提示 | `chat/pi-project-trust-banner` | `acp_pi_project_trust_state` 等 | — | — | 未开始 |
-| 1.30 | 欢迎页与快捷操作 | `chat/welcome-hero`、`quick-actions` | `quick_messages_list` | — | — | 未开始 |
+| 1.30 | 欢迎页与快捷操作 | `chat/welcome-hero`、`quick-actions` | `quick_messages_list` | — | — | 进行中。没有打开会话时主区显示欢迎页：问候语、会话数、五个起步按钮（打开文件夹、新建聊天、克隆仓库、待办任务、自动化）、每天一条用法提示。旧版的「代码开发 / 日常办公」快捷卡片没做（它们依赖专家和办公工具） |
 | 1.31 | 把内容导出为图片 | `html-to-image` 的调用处 | — | — | 离屏渲染成图 | 未开始 |
 
 ## 2. 会话
