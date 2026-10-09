@@ -66,6 +66,87 @@ pub enum Item {
     Stats(Stats),
 }
 
+/// The words an exported conversation is headed and divided with.
+pub struct ExportLabels {
+    pub agent: String,
+    pub model: String,
+    pub tokens: String,
+    /// The names of the four counts: read, written, read from the cache, written to it.
+    pub counts: [String; 4],
+    pub user: String,
+    pub assistant: String,
+    pub system: String,
+    pub result: String,
+    pub error: String,
+}
+
+/// How much of what a tool returned goes into an export.
+const EXPORTED_OUTPUT_LINES: usize = 40;
+
+/// A fence long enough to hold `text`, which may have fences of its own.
+fn fence_for(text: &str) -> String {
+    let longest = text.lines().map(|line| line.trim_start().chars().take_while(|letter| *letter == '`').count()).max().unwrap_or(0);
+    "`".repeat(longest.max(2) + 1)
+}
+
+/// A conversation as a Markdown document: its title, who answered and
+/// what it cost, then what was said and done, in order. What the agent
+/// thought to itself is left out, and so are pictures; what a tool
+/// returned is cut to its first lines.
+pub fn markdown_of(title: &str, agent: &str, items: &[Item], labels: &ExportLabels) -> String {
+    let mut out = format!("# {title}\n\n- {}: {agent}\n", labels.agent);
+    let stats: Vec<&Stats> = items.iter().filter_map(|item| if let Item::Stats(stats) = item { Some(stats) } else { None }).collect();
+    if let Some(model) = stats.iter().rev().find_map(|stats| stats.model.clone()) {
+        out.push_str(&format!("- {}: {model}\n", labels.model));
+    }
+    let mut total = [0u64; 4];
+    for tokens in stats.iter().filter_map(|stats| stats.tokens) {
+        for (sum, count) in total.iter_mut().zip(tokens) {
+            *sum += count;
+        }
+    }
+    if total.iter().any(|count| *count > 0) {
+        let counts: Vec<String> = labels.counts.iter().zip(total).map(|(name, count)| format!("{name} {count}")).collect();
+        out.push_str(&format!("- {}: {}\n", labels.tokens, counts.join(" · ")));
+    }
+    for item in items {
+        match item {
+            Item::User { text, .. } => out.push_str(&format!("\n## {}\n\n{}\n", labels.user, text.trim_end())),
+            Item::Assistant { markdown } => out.push_str(&format!("\n## {}\n\n{}\n", labels.assistant, markdown.trim_end())),
+            Item::System { text } => out.push_str(&format!("\n> {}: {}\n", labels.system, text.trim().replace('\n', "\n> "))),
+            Item::Tool { name, input, output, failed, .. } => {
+                let about = match input {
+                    Some(ToolInput::Command(command)) => command.to_string(),
+                    Some(ToolInput::Read { path }) | Some(ToolInput::Edit { path, .. }) => path.to_string(),
+                    Some(ToolInput::Search { query, .. }) => query.to_string(),
+                    Some(ToolInput::Fetch(address)) => address.to_string(),
+                    Some(ToolInput::Companion { about, .. }) => about.to_string(),
+                    Some(ToolInput::Other(_)) | None => String::new(),
+                };
+                let about = about.lines().next().unwrap_or_default();
+                out.push_str(&format!("\n**{name}**"));
+                if !about.is_empty() {
+                    let fence = "`".repeat(about.matches('`').count().min(1) + 1);
+                    out.push_str(&format!(" {fence}{about}{fence}"));
+                }
+                out.push('\n');
+                if let Some(output) = output.as_ref().filter(|output| !output.trim().is_empty()) {
+                    let lines: Vec<&str> = output.trim_end().lines().collect();
+                    let shown = lines.iter().take(EXPORTED_OUTPUT_LINES).copied().collect::<Vec<_>>().join("\n");
+                    let fence = fence_for(&shown);
+                    out.push_str(&format!("\n{}:\n\n{fence}\n{shown}\n", if *failed { &labels.error } else { &labels.result }));
+                    if lines.len() > EXPORTED_OUTPUT_LINES {
+                        out.push_str(&format!("… (+{})\n", lines.len() - EXPORTED_OUTPUT_LINES));
+                    }
+                    out.push_str(&format!("{fence}\n"));
+                }
+            }
+            Item::Thinking { .. } | Item::Stats(_) => {}
+        }
+    }
+    out
+}
+
 /// What a reply cost, as the agent's own record of it says: every part an
 /// agent may or may not keep.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -689,6 +770,50 @@ impl ConversationView {
     /// an install to accept.
     pub fn needs_attention(&self) -> bool {
         self.live.permission.is_some() || self.live.question.is_some() || matches!(self.phase, Phase::NotInstalled(_))
+    }
+
+    /// The conversation as a Markdown document, in the reader's language.
+    pub fn export_markdown(&self) -> String {
+        let label = |key: &str| self.catalog.t(&format!("Folder.conversation.exportLabels.{key}"));
+        let labels = ExportLabels {
+            agent: label("agent"),
+            model: label("model"),
+            tokens: label("tokens"),
+            counts: ["inputTokens", "outputTokens", "cacheRead", "cacheWrite"].map(label),
+            user: label("user"),
+            assistant: label("assistant"),
+            system: label("system"),
+            result: label("toolResult"),
+            error: label("toolError"),
+        };
+        markdown_of(self.title().as_ref(), &self.subject.agent.to_string(), &self.transcript(), &labels)
+    }
+
+    /// Write the conversation to `path` as Markdown, and say how that went.
+    pub fn export_to(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let document = self.export_markdown();
+        let written = std::fs::write(&path, document);
+        tracing::info!("[native] conversation exported: {}", written.is_ok());
+        let (text, grave) = match written {
+            Ok(()) => (self.t("Folder.conversation.exportSuccess").to_string(), false),
+            Err(error) => (format!("{}: {error}", self.t("Folder.conversation.exportFailed")), true),
+        };
+        self.live.notice = Some(crate::live::Notice { text: text.into(), grave });
+        cx.notify();
+    }
+
+    /// Ask where the conversation is to be written, and write it there.
+    pub fn export(&mut self, cx: &mut Context<Self>) {
+        // Offered next to the folder's files, under the conversation's title.
+        let name: String = self.title().chars().map(|letter| if matches!(letter, '/' | '\\' | ':' | '\n') { '-' } else { letter }).take(80).collect();
+        let home = || std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+        let directory = std::path::PathBuf::from(self.subject.working_dir.clone().unwrap_or_else(home));
+        let picked = cx.prompt_for_new_path(&directory, Some(&format!("{name}.md")));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else { return };
+            let _ = this.update(cx, |this, cx| this.export_to(path, cx));
+        })
+        .detach();
     }
 
     /// Ask for a task to be made out of the answer at `index` of what is
@@ -2566,6 +2691,18 @@ impl ConversationView {
                     ),
                 )
             })
+            // What has been said so far, as a Markdown file.
+            .when(self.subject.conversation_id.is_some(), |header| {
+                header.child(
+                    div().id("export").test_support().flex_none().child(
+                        Button::new("export-button")
+                            .ghost()
+                            .xsmall()
+                            .label(self.t("Folder.conversation.exportConversation"))
+                            .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
+                    ),
+                )
+            })
             // Only where the agent can do it; greyed while a turn runs.
             .when(self.forks(), |header| {
                 header.child(
@@ -3540,6 +3677,48 @@ mod tests {
         let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
         let said = [5, 65, 120, 3725, 7200].map(|seconds| super::how_long(&catalog, seconds));
         assert_eq!(said, ["5 秒", "1 分钟 5 秒", "2 分钟", "1 小时 2 分钟", "2 小时"]);
+    }
+
+    #[test]
+    fn a_conversation_is_written_out_as_markdown() {
+        use super::{markdown_of, ExportLabels, Stats};
+        let labels = ExportLabels {
+            agent: "代理".into(),
+            model: "模型".into(),
+            tokens: "令牌统计".into(),
+            counts: ["输入", "输出", "缓存读取", "缓存写入"].map(String::from),
+            user: "用户".into(),
+            assistant: "助手".into(),
+            system: "系统".into(),
+            result: "结果".into(),
+            error: "错误".into(),
+        };
+        let long: String = (0..60).map(|line| format!("line {line}\n")).collect();
+        let items = vec![
+            Item::User { text: "改一下问候\n".into(), images: vec![] },
+            Item::Thinking { text: "想一想".into() },
+            Item::Assistant { markdown: "好的。\n\n```rust\nfn main() {}\n```".into() },
+            Item::Tool { name: "Bash".into(), input: Some(ToolInput::Command("cargo test\n--all".into())), output: Some(long.into()), failed: false, done: true, images: vec![] },
+            Item::Tool { name: "Read".into(), input: Some(ToolInput::Read { path: "src/a.rs".into() }), output: Some("```\nno such file\n```".into()), failed: true, done: true, images: vec![] },
+            Item::Tool { name: "Idle".into(), input: None, output: None, failed: false, done: true, images: vec![] },
+            Item::Stats(Stats { model: Some("fast".into()), took_ms: Some(900), tokens: Some([10, 20, 30, 0]), ended: None }),
+            Item::System { text: "重试中\n第二行".into() },
+            Item::Stats(Stats { model: None, took_ms: None, tokens: Some([1, 2, 0, 4]), ended: None }),
+        ];
+        let document = markdown_of("问候", "Fake agent", &items, &labels);
+        assert!(document.starts_with("# 问候\n\n- 代理: Fake agent\n- 模型: fast\n- 令牌统计: 输入 11 · 输出 22 · 缓存读取 30 · 缓存写入 4\n"), "{document}");
+        assert!(document.contains("\n## 用户\n\n改一下问候\n"));
+        assert!(document.contains("\n## 助手\n\n好的。\n\n```rust\nfn main() {}\n```\n"));
+        assert!(!document.contains("想一想"), "what the agent thought to itself is left out");
+        // A tool call: its name, what it was about in a line, and the first lines of what came back.
+        assert!(document.contains("\n**Bash** `cargo test`\n\n结果:\n\n```\nline 0\n"));
+        assert!(document.contains("line 39\n… (+20)\n```\n") && !document.contains("line 40"));
+        // What came back has fences of its own: the one around it is longer.
+        assert!(document.contains("\n**Read** `src/a.rs`\n\n错误:\n\n````\n```\nno such file\n```\n````\n"), "{document}");
+        assert!(document.contains("\n**Idle**\n"));
+        assert!(document.contains("\n> 系统: 重试中\n> 第二行\n"));
+        // Nothing spent is not said.
+        assert!(!markdown_of("t", "a", &[Item::User { text: "x".into(), images: vec![] }], &labels).contains("令牌统计"));
     }
 
     #[test]

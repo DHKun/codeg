@@ -127,6 +127,19 @@ fn a_conversation_started_in_the_window_is_back_in_its_tab_after_a_restart(cx: &
         "the tab is stored under the conversation's row"
     );
 
+    // What was said is written out as Markdown, where asked: who said
+    // what, in order, under the conversation's title.
+    let exported = sandbox.workspace.join("导出.md");
+    view.update(cx, |view, cx| view.export_to(exported.clone(), cx));
+    assert_eq!(view.update(cx, |view, _| view.side_notice()).as_deref(), Some("会话已导出"));
+    let document = std::fs::read_to_string(&exported).unwrap();
+    assert!(document.starts_with("# ") && document.contains("- 代理: Fake agent"), "{document}");
+    let (asked, answered) = (document.find("## 用户\n\nwhich model?").expect("the prompt"), document.rfind("## 助手\n\nmodel=fast").expect("the answer"));
+    assert!(asked < answered);
+    // Somewhere that cannot be written: said, and nothing else happens.
+    view.update(cx, |view, cx| view.export_to(sandbox.workspace.join("没有这个目录/x.md"), cx));
+    assert!(view.update(cx, |view, _| view.side_notice()).is_some_and(|said| said.starts_with("导出失败")));
+
     // The window closes: the agent goes. It opens again: the tab is back,
     // with what was said, and no agent is started to show it.
     drop(view);

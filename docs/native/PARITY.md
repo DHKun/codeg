@@ -136,7 +136,7 @@
 | 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 进行中。连接状态、未安装、错误显示在输入框下面那行；重试中、agent 没接受的设置、会话加载失败显示在输入框上方。配置过期的提示没做 |
 | 1.29 | Pi 项目信任提示 | `chat/pi-project-trust-banner` | `acp_pi_project_trust_state` 等 | — | — | 未开始 |
 | 1.30 | 欢迎页与快捷操作 | `chat/welcome-hero`、`quick-actions` | `quick_messages_list` | — | — | 进行中。没有打开会话时主区显示欢迎页：问候语、会话数、五个起步按钮（打开文件夹、新建聊天、克隆仓库、待办任务、自动化）、每天一条用法提示。旧版的「代码开发 / 日常办公」快捷卡片没做（它们依赖专家和办公工具） |
-| 1.31 | 把内容导出为图片 | `html-to-image` 的调用处 | — | — | 离屏渲染成图 | 未开始 |
+| 1.31 | 把内容导出为图片 | `html-to-image` 的调用处 | — | — | 离屏渲染成图 | 进行中。会话标题栏的「导出会话」把整段对话存成 Markdown 文件（标题、智能体、模型、token 合计，然后按顺序是用户、助手、工具调用及其结果的前 40 行）。导出为图片和 HTML 没做 |
 
 ## 2. 会话
 
