@@ -216,6 +216,15 @@ pub struct Attached {
     pub events: broadcast::Receiver<Arc<EventEnvelope>>,
 }
 
+/// Agents by the core's names for them, as the core's own type for the
+/// agents a server can be written for.
+fn mcp_apps(names: Vec<String>) -> Result<Vec<codeg_lib::commands::mcp::McpAppType>, String> {
+    names
+        .into_iter()
+        .map(|name| serde_json::from_value(serde_json::Value::String(name.clone())).map_err(|_| format!("no MCP configuration is kept for {name}")))
+        .collect()
+}
+
 /// A file as read for editing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileForEdit {
@@ -1128,6 +1137,47 @@ impl Core {
     /// wastebasket: it is gone.
     pub async fn delete_entry(&self, root: String, path: String) -> Result<(), String> {
         codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(words!())
+    }
+
+    /// The MCP servers in the agents' own configuration files, the agents
+    /// whose file could not be read (and why), and the agents a server can
+    /// be given to: `(the core's name for it, the name it is shown under)`.
+    pub async fn mcp_servers(&self) -> (Vec<crate::mcp::Server>, Vec<(String, String)>, Vec<(String, String)>) {
+        use codeg_lib::commands::mcp::McpAppType;
+        let wire = |app: &McpAppType| serde_json::to_value(app).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default();
+        let shown = |name: &str| AgentType::from_wire(name).map_or_else(|| name.to_string(), |agent| agent.to_string());
+        let scan = codeg_lib::commands::mcp::mcp_scan_local().await;
+        let servers = scan
+            .servers
+            .into_iter()
+            .map(|server| crate::mcp::Server { id: server.id, spec: server.spec, apps: server.apps.iter().map(wire).collect() })
+            .collect();
+        let unreadable = scan.warnings.into_iter().map(|warning| (shown(&wire(&warning.app)), warning.message)).collect();
+        // Every agent the core can write a server for, in the order new conversations offer agents in.
+        let apps = self
+            .agents()
+            .into_iter()
+            .map(|agent| agent.as_wire().to_string())
+            .filter(|name| serde_json::from_value::<McpAppType>(serde_json::Value::String(name.clone())).is_ok())
+            .map(|name| (name.clone(), shown(&name)))
+            .collect();
+        (servers, unreadable, apps)
+    }
+
+    /// Say which agents have a server: it is written into the files of
+    /// those named and taken out of the others'.
+    pub async fn mcp_set_apps(&self, id: String, apps: Vec<String>) -> Result<(), String> {
+        codeg_lib::commands::mcp::mcp_set_server_apps(id, mcp_apps(apps)?).await.map(drop).map_err(words!())
+    }
+
+    /// Write a server into the files of the agents named, as given.
+    pub async fn mcp_upsert(&self, id: String, spec: serde_json::Value, apps: Vec<String>) -> Result<(), String> {
+        codeg_lib::commands::mcp::mcp_upsert_local_server(id, spec, mcp_apps(apps)?).await.map(drop).map_err(words!())
+    }
+
+    /// Take a server out of every agent's file.
+    pub async fn mcp_remove(&self, id: String) -> Result<(), String> {
+        codeg_lib::commands::mcp::mcp_remove_server(id, None).await.map(drop).map_err(words!())
     }
 
     /// How much the log records, and whether that is set from outside

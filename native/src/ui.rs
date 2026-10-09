@@ -97,6 +97,7 @@ pub enum Section {
     Appearance,
     Agents,
     Collaboration,
+    Mcp,
     QuickMessages,
     Shortcuts,
     System,
@@ -104,10 +105,11 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
+        Section::Mcp,
         Section::Collaboration,
         Section::QuickMessages,
         Section::Shortcuts,
@@ -121,6 +123,7 @@ impl Section {
             Section::General => "general",
             Section::Appearance => "appearance",
             Section::Agents => "agents",
+            Section::Mcp => "mcp",
             Section::Collaboration => "collaboration",
             Section::QuickMessages => "quick_messages",
             Section::Shortcuts => "shortcuts",
@@ -302,6 +305,7 @@ pub struct Shell {
     section: Section,
     quick_view: Option<Entity<crate::quick::QuickView>>,
     logs_view: Option<Entity<crate::logs::LogsView>>,
+    mcp_view: Option<Entity<crate::mcp::McpView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
@@ -444,6 +448,7 @@ impl Shell {
             section: Section::General,
             quick_view: None,
             logs_view: None,
+            mcp_view: None,
             side: None,
             terminals: Vec::new(),
             front_terminal: 0,
@@ -897,10 +902,16 @@ impl Shell {
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
                     let quick_view = cx.new(|cx| crate::quick::QuickView::new(core.clone(), catalog.clone(), window, cx));
+                    let mcp_view = cx.new(|cx| crate::mcp::McpView::new(core.clone(), catalog.clone(), window, cx));
                     let fonts_view = cx.new(|cx| FontsView::new(core, catalog, window, cx));
                     let _ = this.update(cx, |this, cx| {
                         this.shell_setting = Some(view);
                         this.quick_view = Some(quick_view);
+                        // Asked for while it was being made: now it can be read.
+                        if this.section == Section::Mcp {
+                            mcp_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.mcp_view = Some(mcp_view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
@@ -2469,6 +2480,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.mcp_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(agents) = &self.agents {
                 let catalog = self.catalog.clone();
                 agents.update(cx, |agents, cx| agents.set_catalog(catalog, cx));
@@ -3011,6 +3026,9 @@ impl Shell {
         if let (Section::Agents, Some(view)) = (section, &self.agents) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         cx.notify();
     }
 
@@ -3024,6 +3042,10 @@ impl Shell {
 
     pub fn logs_view(&self) -> Option<Entity<crate::logs::LogsView>> {
         self.logs_view.clone()
+    }
+
+    pub fn mcp_view(&self) -> Option<Entity<crate::mcp::McpView>> {
+        self.mcp_view.clone()
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3098,6 +3120,7 @@ impl Shell {
             Section::System => page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::QuickMessages => page.children(self.quick_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Logs => page.children(self.logs_view.clone().map(|view| div().max_w(px(980.)).child(view))),
+            Section::Mcp => page.children(self.mcp_view.clone().map(|view| div().max_w(px(980.)).child(view))),
             Section::Shortcuts => {
                 let rows = keys::SHOWN.iter().map(|(name, chords)| {
                     h_flex()

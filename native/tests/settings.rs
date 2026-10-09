@@ -302,6 +302,87 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(runtime.block_on(core.fonts()), Fonts::default());
 
     runtime.block_on(core.shut_down());
+    // ---- MCP servers --------------------------------------------------------
+
+    // Claude Code is set up with one server, with a token in its environment.
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+    let claude = serde_json::json!({
+        "numStartups": 3,
+        "mcpServers": { "files": { "command": "npx", "args": ["-y", "@x/server-files"], "env": { "FILES_TOKEN": "tok_secret_not_shown" } } }
+    });
+    std::fs::write(home.join(".claude.json"), serde_json::to_string_pretty(&claude).unwrap()).unwrap();
+    // Nothing is read until the part is shown.
+    let mcp = loop {
+        if let Some(view) = shell.update(cx, |shell, _| shell.mcp_view()) {
+            break view;
+        }
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    };
+    assert!(mcp.update(cx, |mcp, _| mcp.servers().is_empty() && !mcp.is_loaded()));
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Mcp, cx));
+    until(cx, &shell, "the servers", |_, cx| mcp.read(cx).is_loaded());
+    let servers = mcp.update(cx, |mcp, _| mcp.servers().to_vec());
+    assert_eq!(servers.iter().map(|server| (server.id.as_str(), server.apps.iter().map(String::as_str).collect::<Vec<_>>())).collect::<Vec<_>>(), [("files", vec!["claude_code"])]);
+    assert_eq!(codeg_native::mcp::summary(&servers[0].spec), ("stdio".to_string(), "npx @x/server-files".to_string()));
+    assert!(mcp.update(cx, |mcp, _| mcp.unreadable().is_empty()));
+
+    // Given to Codex as well: it is written into Codex's own file, and Claude Code's keeps the rest of what it had.
+    press(cx, "mcp-app-0-codex");
+    until(cx, &shell, "Codex to have it", |_, cx| mcp.read(cx).is_loaded() && mcp.read(cx).servers()[0].apps.contains("codex"));
+    assert!(std::fs::read_to_string(home.join(".codex/config.toml")).unwrap().contains("files"));
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(kept["numStartups"], 3, "what else is in the file is left alone");
+    // Taken from Claude Code again.
+    press(cx, "mcp-app-0-claude_code");
+    until(cx, &shell, "Claude Code to lose it", |_, cx| mcp.read(cx).is_loaded() && !mcp.read(cx).servers()[0].apps.contains("claude_code"));
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert!(kept["mcpServers"].get("files").is_none());
+    // Taken from the last agent that has it would remove it: that is asked about, not done.
+    press(cx, "mcp-app-0-codex");
+    assert_eq!(mcp.update(cx, |mcp, _| mcp.asks_to_remove().map(str::to_string)).as_deref(), Some("files"));
+    assert!(mcp.update(cx, |mcp, _| mcp.servers()[0].apps.contains("codex")));
+    mcp.update(cx, |mcp, cx| mcp.remove("no-such".into(), cx));
+    until(cx, &shell, "the list again", |_, cx| mcp.read(cx).is_loaded());
+
+    // A new one, typed into the form: what is wrong with it is said, and nothing is written.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("mcp-new", cx);
+        window.render_frame(cx);
+        window.click("mcp-id", cx);
+        window.input("search", cx);
+        window.click("mcp-spec", cx);
+        window.input("[1, 2]", cx);
+        window.click("mcp-save", cx);
+    })
+    .unwrap();
+    assert_eq!(mcp.update(cx, |mcp, _| mcp.said()).as_deref(), Some("MCP 配置必须是 JSON 对象。"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("mcp-spec", cx);
+        window.press("ctrl-a", cx);
+        window.input("{\"type\": \"http\", \"url\": \"https://mcp.example.com/v1?key=k\"}", cx);
+        window.click("mcp-save", cx);
+    })
+    .unwrap();
+    assert_eq!(mcp.update(cx, |mcp, _| mcp.said()).as_deref(), Some("请至少选择一个目标应用"));
+    mcp.update(cx, |mcp, cx| mcp.toggle_form_app("claude_code", cx));
+    press(cx, "mcp-save");
+    until(cx, &shell, "the new server", |_, cx| mcp.read(cx).is_loaded() && mcp.read(cx).servers().len() == 2);
+    assert_eq!(mcp.update(cx, |mcp, _| mcp.said()).as_deref(), Some("MCP 已创建"));
+    let search = mcp.update(cx, |mcp, _| mcp.servers().iter().find(|server| server.id == "search").cloned()).unwrap();
+    assert_eq!(codeg_native::mcp::summary(&search.spec), ("http".to_string(), "mcp.example.com".to_string()));
+    assert!(search.apps.contains("claude_code"));
+
+    // Removed, after its line has asked: gone from every file.
+    let at = mcp.update(cx, |mcp, _| mcp.servers().iter().position(|server| server.id == "files")).unwrap();
+    click(cx, ("mcp-remove", at));
+    assert_eq!(mcp.update(cx, |mcp, _| mcp.servers().len()), 2, "asking removes nothing");
+    press(cx, "mcp-remove-confirm");
+    until(cx, &shell, "the removal", |_, cx| mcp.read(cx).is_loaded() && mcp.read(cx).servers().len() == 1);
+    assert!(!std::fs::read_to_string(home.join(".codex/config.toml")).unwrap().contains("files"));
+
     // ---- the log ------------------------------------------------------------
 
     // Nothing of it is read until its part of the page is shown; the level

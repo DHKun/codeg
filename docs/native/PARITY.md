@@ -215,7 +215,7 @@
 | 6.2 | 各 agent 的专属配置面板（Codex、OpenCode、Pi、Kimi、Cursor、DeepSeek、Qoder、CodeBuddy、Antigravity、Hermes） | `settings/*-config-panel`、`codex-model-list-editor`、`opencode-*` | `acp_update_agent_config`、`acp_update_*_config`、`opencode_*`、`codex_*_device_code`、`acp_antigravity_login_*` | 表单 | 未开始 |
 | 6.3 | 自定义 ACP agent 与注册表 | `settings/add-custom-agent-dialog` | `acp_list_custom_agents`、`acp_save_custom_agent`、`acp_fetch_registry_catalog`、`acp_add_registry_agent` | — | 未开始 |
 | 6.4 | 模型供应商 | `settings/model-provider-settings` | `list_model_providers` 等 4 个 | — | 未开始 |
-| 6.5 | MCP：本地扫描、市场、安装、按 agent 开关 | `settings/mcp-settings` | `mcp_*` 8 个 | — | 未开始 |
+| 6.5 | MCP：本地扫描、市场、安装、按 agent 开关 | `settings/mcp-settings` | `mcp_*` 8 个 | — | 进行中。设置页「MCP」一栏：扫描各 agent 配置里的服务器、按 agent 开关、新建、改 JSON、卸载（先确认）、读不了的配置给出警告。市场（搜索、安装）没做 |
 | 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 未开始 |
 | 6.7 | 技能包 | `settings/skill-packs-settings` | 同 6.6 及第 12 组 | — | 未开始 |
 | 6.8 | 外观：主题、字体、自定义 CSS、背景 | `settings/appearance-settings`、`font-settings-section`、`custom-css-dialog` | `update_appearance_mode`、`background_*` | 自定义 CSS 在原生端没有对应物，需要替代方案 | 进行中。明暗主题已做；字体已做（界面、代码、终端各选字体和字号，只用系统已装的字体）。连字和换行开关、内置字体预设、自定义 CSS、背景没做 |

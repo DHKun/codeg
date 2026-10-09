@@ -22,6 +22,7 @@ pub mod keys;
 pub mod link;
 pub mod live;
 pub mod logs;
+pub mod mcp;
 pub mod notify;
 pub mod picture;
 pub mod pointer;
