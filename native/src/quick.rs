@@ -45,7 +45,7 @@ pub fn load(core: Arc<Core>, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         if let Ok(Ok(items)) = read.await {
-            let _ = cx.update(|cx| cx.set_global(Kept(Rc::new(items))));
+            cx.update(|cx| cx.set_global(Kept(Rc::new(items))));
         }
     })
     .detach();
