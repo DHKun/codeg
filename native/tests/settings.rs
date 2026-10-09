@@ -7,6 +7,10 @@
 //! is to be touched: the search path is cut down to the system's own tools,
 //! so no agent of the developer's is found, run or removed.
 //!
+//! An agent's environment: a variable set under the agent's row is stored,
+//! one whose name says it is a secret is not shown back, and an agent
+//! started afterwards has them both.
+//!
 //! The shell of new terminals: a path typed into the page is stored by the
 //! core, a terminal opened afterwards starts that program, and the system's
 //! own shell can be gone back to.
@@ -25,12 +29,13 @@ mod common;
 use std::time::{Duration, Instant};
 
 use codeg_lib::models::AgentType;
-use codeg_native::agents::{AgentRow, Kind, Standing};
+use codeg_lib::db::service::folder_service;
+use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::core::Core;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
 use codeg_native::proxy::Proxy;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
-use common::{register_fake_agent, register_missing_agent, Sandbox};
+use common::{register_fake_agent, register_missing_agent, said, Sandbox};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
@@ -108,8 +113,75 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!((absent.installed.as_deref(), absent.standing()), (None, Standing::Missing));
     assert!(view.update(cx, |view, _| view.row(AgentType::ClaudeCode).is_some()), "the built-in agents are listed");
 
-    // Switched off by its button: no longer offered, here or after a restart.
+    // ---- an agent's environment ---------------------------------------------
+
+    // Opened under its row. A name that could name no variable is refused.
     let at = place(cx, fake);
+    click(cx, ("agent-env", at));
+    assert_eq!(view.update(cx, |view, _| view.env_open_for()), Some(fake));
+    let set_variable = |cx: &mut TestAppContext, name: &str, value: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("agent-env-name", cx);
+            window.press("ctrl-a", cx);
+            window.input(name, cx);
+            window.click("agent-env-value", cx);
+            window.press("ctrl-a", cx);
+            window.input(value, cx);
+            window.render_frame(cx);
+            window.click("agent-env-save", cx);
+        })
+        .unwrap();
+    };
+    let variables = |cx: &mut TestAppContext| row(cx, fake).env;
+    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+    set_variable(cx, "NOT A NAME", "x");
+    assert!(view.update(cx, |view, _| view.failure(fake).is_some()));
+    cx.run_until_parked();
+    assert!(variables(cx).is_empty());
+
+    // One that says what it is, and one whose name says it is to be kept:
+    // both stored, the second not shown. A name set again gets the new value.
+    set_variable(cx, "CODEG_TEST_FLAVOUR", "vanilla");
+    until(cx, &shell, "the variable", |_, cx| view.read(cx).row(fake).is_some_and(|row| row.env.len() == 1));
+    assert_eq!(variables(cx), [pair("CODEG_TEST_FLAVOUR", "vanilla")]);
+    assert_eq!(view.update(cx, |view, _| view.failure(fake).cloned()), None);
+    set_variable(cx, "CODEG_TEST_API_KEY", "sk-not-a-real-one");
+    until(cx, &shell, "the second variable", |_, cx| view.read(cx).row(fake).is_some_and(|row| row.env.len() == 2));
+    set_variable(cx, "CODEG_TEST_FLAVOUR", "pistachio");
+    until(cx, &shell, "the new value", |_, cx| view.read(cx).row(fake).is_some_and(|row| row.env.iter().any(|(_, value)| value == "pistachio")));
+    assert_eq!(variables(cx), [pair("CODEG_TEST_API_KEY", HIDDEN), pair("CODEG_TEST_FLAVOUR", "pistachio")]);
+
+    // An agent started now has them, the kept one as it was typed.
+    let folder = runtime.block_on(folder_service::add_folder(&core.state.db.conn, &sandbox.workspace())).unwrap().id;
+    shell.update(cx, |shell, cx| shell.open_folder(sandbox.workspace.clone(), cx));
+    until(cx, &shell, "the folder", |shell, _| shell.has_folder(folder));
+    shell.update(cx, |shell, cx| shell.new_conversation(folder, Some(fake), cx));
+    until(cx, &shell, "the conversation's view", |shell, _| shell.front_conversation().is_some());
+    let conversation = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();
+    until(cx, &shell, "the session", |_, cx| conversation.read(cx).is_connected());
+    for (name, value) in [("CODEG_TEST_FLAVOUR", "pistachio"), ("CODEG_TEST_API_KEY", "sk-not-a-real-one"), ("CODEG_TEST_NEVER_SET", "（未设置）")] {
+        conversation.update(cx, |view, cx| view.submit(format!("环境变量 {name}"), cx));
+        let expected = said(&format!("{name}={value}"));
+        until(cx, &shell, "the agent to say what it has", |_, cx| {
+            let view = conversation.read(cx);
+            !view.is_busy() && view.transcript().last() == Some(&expected)
+        });
+    }
+    // The view closes its session as it goes, and it goes when nothing holds it.
+    shell.update(cx, |shell, cx| shell.close_tab(0, cx));
+    drop(conversation);
+    until(cx, &shell, "the agent to be gone", |_, _| sandbox.agents_running() == 0);
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Agents, cx));
+
+    // Taken out again by the button on its line; the part closes by the button that opened it.
+    click(cx, ("agent-env-remove", at * 1000));
+    until(cx, &shell, "the variable to go", |_, cx| view.read(cx).row(fake).is_some_and(|row| row.env.len() == 1));
+    assert_eq!(variables(cx), [pair("CODEG_TEST_FLAVOUR", "pistachio")]);
+    click(cx, ("agent-env", at));
+    assert_eq!(view.update(cx, |view, _| view.env_open_for()), None);
+
+    // Switched off by its button: no longer offered, here or after a restart.
     click(cx, ("agent-enabled", at));
     until(cx, &shell, "the agent to be off", |shell, cx| {
         view.read(cx).row(fake).is_some_and(|row| !row.enabled) && !shell.agent_choices().contains(&fake)

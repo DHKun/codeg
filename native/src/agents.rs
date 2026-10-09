@@ -6,8 +6,10 @@
 //! page calls) and reports progress as events; this shows the list and the
 //! last thing the core said about whatever is going on.
 //!
-//! An agent's environment and config are not held here at all: they can
-//! carry API keys, and this page has no editor for them yet.
+//! An agent's environment can be set here, a variable at a time. It can
+//! carry API keys, so a value whose name looks like a secret's never comes
+//! this far: the page is told only that it is set ([`shown_value`]). An
+//! agent's own config files are not held or edited here at all.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -15,6 +17,7 @@ use std::sync::Arc;
 
 use codeg_lib::models::AgentType;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -71,6 +74,32 @@ pub struct AgentRow {
     pub adapter: bool,
     /// Registered by the user.
     pub custom: bool,
+    /// The environment it is started with, as stored here: each name with
+    /// its value as it may be shown ([`shown_value`]).
+    pub env: Vec<(String, String)>,
+}
+
+/// What stands for a value that is not shown.
+pub const HIDDEN: &str = "••••••";
+
+/// A variable's value as the page may show it: itself, unless the name
+/// says it is something to keep (a key, a token, a password), in which case
+/// only that there is one.
+pub fn shown_value(name: &str, value: &str) -> String {
+    let name = name.to_ascii_uppercase();
+    let kept = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL", "COOKIE"];
+    if kept.iter().any(|word| name.contains(word)) {
+        HIDDEN.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Whether `name` can name an environment variable: letters, digits and
+/// underscores, not starting with a digit.
+pub fn is_variable_name(name: &str) -> bool {
+    let mut letters = name.chars();
+    letters.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_') && letters.all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
 }
 
 /// Where what is installed stands against what the registry pins.
@@ -153,6 +182,9 @@ pub struct AgentsView {
     removing: Option<AgentType>,
     /// What went wrong the last time something was done to an agent.
     failed: HashMap<AgentType, SharedString>,
+    /// The agent whose environment is open under its row, with the boxes a
+    /// variable is added through (its name, its value).
+    env_open: Option<(AgentType, Entity<InputState>, Entity<InputState>)>,
 }
 
 impl AgentsView {
@@ -171,7 +203,126 @@ impl AgentsView {
             next_task: 0,
             removing: None,
             failed: HashMap::new(),
+            env_open: None,
         }
+    }
+
+    // ---- an agent's environment ---------------------------------------------
+
+    /// The agent whose environment is open under its row.
+    pub fn env_open_for(&self) -> Option<AgentType> {
+        self.env_open.as_ref().map(|(agent, ..)| *agent)
+    }
+
+    /// Open an agent's environment under its row, or close it.
+    pub fn toggle_env(&mut self, agent: AgentType, window: &mut Window, cx: &mut Context<Self>) {
+        if self.env_open_for() == Some(agent) {
+            self.env_open = None;
+            cx.notify();
+            return;
+        }
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("NAME"));
+        let value = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+        cx.subscribe_in(&value, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.add_env(window, cx);
+            }
+        })
+        .detach();
+        self.failed.remove(&agent);
+        self.env_open = Some((agent, name, value));
+        cx.notify();
+    }
+
+    /// Store what is in the boxes as a variable of the open agent's
+    /// environment. A name that is already there gets the new value.
+    pub fn add_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((agent, name, value)) = self.env_open.clone() else { return };
+        let (typed, set) = (name.read(cx).value().trim().to_string(), value.read(cx).value().to_string());
+        if !is_variable_name(&typed) {
+            self.failed.insert(agent, format!("{}: {typed:?}", self.catalog.t("AcpAgentSettings.envVars")).into());
+            cx.notify();
+            return;
+        }
+        name.update(cx, |input, cx| input.set_value("", window, cx));
+        value.update(cx, |input, cx| input.set_value("", window, cx));
+        self.set_env(agent, typed, Some(set), cx);
+    }
+
+    /// Set a variable of an agent's environment, or with `None` take it out.
+    pub fn set_env(&mut self, agent: AgentType, name: String, value: Option<String>, cx: &mut Context<Self>) {
+        self.failed.remove(&agent);
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.in_order({
+                let core = core.clone();
+                async move { core.set_agent_env_var(agent, name, value).await }
+            });
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => tracing::info!("[native] an agent's environment was stored"),
+                    Err(error) => {
+                        this.failed.insert(agent, error.into());
+                    }
+                }
+                this.reload(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Under the row of the agent whose environment is open: what is set,
+    /// each with a way to take it out, and the boxes one is added through.
+    fn render_env(&self, index: usize, row: &AgentRow, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (agent, name, value) = self.env_open.as_ref().filter(|(agent, ..)| *agent == row.agent)?;
+        let (agent, theme) = (*agent, cx.theme());
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let set = row.env.iter().enumerate().map(|(place, (variable, shown))| {
+            let variable = variable.clone();
+            h_flex()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .child(div().flex_none().child(variable.clone()))
+                .child(div().flex_none().text_color(theme.muted_foreground).child("="))
+                .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(shown.clone()))
+                .child(
+                    div().id(("agent-env-remove", index * 1000 + place)).test_support().flex_none().child(
+                        Button::new(("agent-env-remove-button", index * 1000 + place))
+                            .ghost()
+                            .xsmall()
+                            .label(t("Folder.conversationCard.delete"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_env(agent, variable.clone(), None, cx))),
+                    ),
+                )
+        });
+        Some(
+            v_flex()
+                .w_full()
+                .pl_8()
+                .gap_1()
+                .children(set)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().id("agent-env-name").test_support().w(px(220.)).child(Input::new(name).small()))
+                        .child(div().id("agent-env-value").test_support().flex_1().min_w_0().child(Input::new(value).small()))
+                        .child(
+                            div().id("agent-env-save").test_support().flex_none().child(
+                                Button::new("agent-env-save-button")
+                                    .xsmall()
+                                    .primary()
+                                    .label(t("Folder.conversationCard.save"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.add_env(window, cx))),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// This part of the settings came up: ask for the list if it has not been.
@@ -434,6 +585,20 @@ impl AgentsView {
             h_flex().flex_none().gap_2().children(install).children(remove).into_any_element()
         };
 
+        let env_open = self.env_open_for() == Some(agent);
+        let env_label: SharedString = match row.env.len() {
+            0 => t("AcpAgentSettings.envVars"),
+            set => format!("{} {set}", t("AcpAgentSettings.envVars")).into(),
+        };
+        let env_button = div().id(("agent-env", index)).test_support().flex_none().child(
+            Button::new(("agent-env-button", index))
+                .xsmall()
+                .when(env_open, |button| button.outline())
+                .when(!env_open, |button| button.ghost())
+                .label(env_label)
+                .on_click(cx.listener(move |this, _, window, cx| this.toggle_env(agent, window, cx))),
+        );
+
         let enabled = row.enabled;
         let switch = div().id(("agent-enabled", index)).test_support().flex_none().child(
             Button::new(("agent-enabled-button", index))
@@ -489,8 +654,10 @@ impl AgentsView {
                             .text_color(if row.installed.is_some() { theme.foreground } else { theme.muted_foreground })
                             .child(version),
                     )
+                    .child(env_button)
                     .child(actions),
             )
+            .children(self.render_env(index, row, cx))
             .children(note.map(|(text, color)| div().w_full().truncate().text_xs().text_color(color).child(text)))
             .into_any_element()
     }
@@ -554,6 +721,21 @@ mod tests {
             pinned: pinned.map(str::to_string),
             adapter: true,
             custom: false,
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_looks_like_a_secret_is_not_shown_and_a_name_must_be_a_variables() {
+        use super::{is_variable_name, shown_value, HIDDEN};
+        assert_eq!(shown_value("ANTHROPIC_BASE_URL", "https://example.test"), "https://example.test");
+        assert_eq!(shown_value("NODE_OPTIONS", "--max-old-space-size=4096"), "--max-old-space-size=4096");
+        for name in ["ANTHROPIC_API_KEY", "anthropic_auth_token", "GH_TOKEN", "DB_PASSWORD", "Client_Secret", "SESSION_COOKIE"] {
+            assert_eq!(shown_value(name, "sk-not-a-real-one"), HIDDEN, "{name}");
+        }
+        assert!(is_variable_name("ANTHROPIC_BASE_URL") && is_variable_name("_x1"));
+        for name in ["", "1ST", "A B", "A=B", "路径", "A-B"] {
+            assert!(!is_variable_name(name), "{name:?}");
         }
     }
 

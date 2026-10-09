@@ -1719,6 +1719,32 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// The environment stored for each agent, as the application keeps it
+    /// (not what the agent's own config files add to it).
+    async fn agent_envs(&self) -> std::collections::HashMap<AgentType, BTreeMap<String, String>> {
+        codeg_lib::db::service::agent_setting_service::list_map_by_agent_type(&self.state.db.conn)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(agent, setting)| {
+                let env = setting.env_json.as_deref().and_then(|raw| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok());
+                let env = env.unwrap_or_default().into_iter().filter_map(|(key, value)| Some((key, value.as_str()?.to_string()))).collect();
+                (agent, env)
+            })
+            .collect()
+    }
+
+    /// Set a variable of the environment an agent is started with, or with
+    /// `None` take it out. Sessions that are open keep what they started with.
+    pub async fn set_agent_env_var(&self, agent: AgentType, name: String, value: Option<String>) -> Result<(), String> {
+        let mut env = self.agent_envs().await.remove(&agent).unwrap_or_default();
+        match value {
+            Some(value) => env.insert(name, value),
+            None => env.remove(&name),
+        };
+        native_api::set_agent_env(agent, env, &self.state.db, &self.state.emitter).await.map_err(|error| error.to_string())
+    }
+
     /// Offer an agent for new conversations, or stop offering it.
     pub async fn set_agent_enabled(&self, agent: AgentType, enabled: bool) -> Result<(), String> {
         native_api::set_agent_enabled(agent, enabled, &self.state.db, &self.state.emitter)
@@ -1733,6 +1759,7 @@ impl Core {
     /// can hold keys, and nothing on this side needs it yet.
     pub async fn agent_rows(&self) -> Result<Vec<crate::agents::AgentRow>, String> {
         use crate::agents::{AgentRow, Kind};
+        let mut envs = self.agent_envs().await;
         let mut rows: Vec<AgentRow> = native_api::list_agents(&self.state.db)
             .await
             .map_err(|error| error.to_string())?
@@ -1748,6 +1775,16 @@ impl Core {
                 pinned: info.registry_version,
                 adapter: info.is_acp_adapter,
                 custom: info.custom_source.is_some(),
+                // What looks like a secret is not handed on, only that it is there.
+                env: envs
+                    .remove(&info.agent_type)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, value)| {
+                        let shown = crate::agents::shown_value(&name, &value);
+                        (name, shown)
+                    })
+                    .collect(),
             })
             .collect();
         rows.sort_by_key(|row| row.order);

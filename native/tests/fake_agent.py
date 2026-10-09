@@ -33,6 +33,9 @@ starts with a slash is answered with the command and what followed it. A
 prompt containing "计划" works through a plan of three steps, reporting
 each as it goes, and how full its context is.
 
+A prompt of the form "环境变量 NAME" is answered with what that variable
+is in the agent's own environment.
+
 A prompt containing "画图" makes a picture: a tool call that comes back
 with an image in its content.
 
@@ -359,6 +362,12 @@ def run_prompt(request_id, params):
         for start in range(0, len(answer), 24):
             text(session, answer[start:start + 24])
             time.sleep(0.005)
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if said.startswith("环境变量 "):
+        name = said.split(None, 1)[1].strip()
+        text(session, f"{name}={os.environ.get(name, '（未设置）')}")
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return

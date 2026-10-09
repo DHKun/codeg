@@ -39,6 +39,7 @@
 | `pin_conversation` | 两步，照抄网页端处理函数 `update_conversation_pinned`：`update_conversation_pinned_core`、`emit_conversation_upsert` | 侧栏里置顶和取消置顶 |
 | `git_commit` | `commands::folders::git_commit_core`（`pub(crate)`） | 「变更」面板里的提交 |
 | `git_clone` | `commands::folders::clone_repository_core`（`pub(crate)`） | 侧栏的「克隆仓库」 |
+| `set_agent_env` | 和已有的 `set_agent_enabled` 同一个做法：经 `agent_setting_service` 只写 `env_json` 一列，再 `emit_acp_agents_updated`（`pub(crate)`）。不走 `acp_update_agent_env_core`，因为它在 agent 绑了模型供应商时会连带改写 agent 自己的配置文件。两个函数现在共用一个私有的 `patch_agent_setting` | 设置页里每个 agent 的环境变量 |
 | `load_proxy_settings` | `commands::system_settings::load_system_proxy_settings`（`pub(crate)`） | 设置页「系统」里的网络代理 |
 | `set_proxy_settings` | 三步，照抄网页端处理函数 `update_system_proxy_settings`：`normalize_proxy_settings`（`pub(crate)`）、按 `SYSTEM_PROXY_SETTINGS_KEY`（`pub(crate)`）存库、`network::proxy::apply_system_proxy_settings`。没照搬的一步是通知内置浏览器换代理，那一步本来就只在 Tauri 构建里有 | 保存网络代理 |
 | `spawn_terminal` | 照抄网页端处理函数 `terminal_spawn`：`prepare_credential_env`（`pub(crate)`）加 `TerminalManager::spawn_with_id`。`terminal` 整个模块是私有的，它的启动参数结构在包外写不出来，所以只能在这里组装。多了一个参数：调用方可以再加环境变量 | 终端面板里开一个 shell |
