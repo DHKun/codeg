@@ -970,6 +970,13 @@ def check_changes() -> dict:
     run.link("codeg://dev/changes")
     time.sleep(1.5)
     run.screenshot("4-changes.png", shots)
+    # The repository's remotes, under the branch bar: two made-up ones, one
+    # with a password in its address, which is not shown.
+    git("remote", "add", "origin", "https://git.example.invalid/demo/demo.git")
+    git("remote", "add", "backup", "https://someone:not-a-real-one@git.example.invalid/demo/backup.git")
+    run.link("codeg://dev/remotes")
+    time.sleep(1.0)
+    run.screenshot("4-remotes.png", shots)
     # The commits of the same folder take the panel's place; one of them is opened.
     run.link("codeg://dev/log")
     run.wait_for("[native] log commits=")

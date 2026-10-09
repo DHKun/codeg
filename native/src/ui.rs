@@ -2809,6 +2809,7 @@ impl Shell {
             DevCommand::Settings(_) => "settings",
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
+            DevCommand::Remotes => "remotes",
             DevCommand::Files => "files",
             DevCommand::Fork => "fork",
             DevCommand::StopTask(_) => "stop-task",
@@ -2970,6 +2971,11 @@ impl Shell {
                 .detach();
             }
             DevCommand::Changes => self.toggle_changes(cx),
+            DevCommand::Remotes => {
+                if let Some(changes) = &self.changes {
+                    changes.update(cx, |changes, cx| changes.manage_remotes(true, cx));
+                }
+            }
             DevCommand::Files => self.toggle_files(cx),
             DevCommand::Fork => self.with_conversation(cx, |view, cx| view.fork(None, cx)),
             DevCommand::StopTask(index) => self.with_conversation(cx, |view, cx| {
@@ -5754,6 +5760,45 @@ mod tests {
         settle(cx, "its first push", &|panel| panel.remote_busy().is_none() && panel.said().is_some());
         assert!(panel.update(cx, |panel, _| panel.said()).is_some_and(|(fine, _)| fine));
         assert!(git(&remote, &["branch", "--list", "feature/新功能"]).contains("feature/新功能"));
+
+        // The remotes, managed under the branch bar. The one it was cloned
+        // from is listed; another is added through the boxes, pointed
+        // elsewhere by naming it again, and taken out by its button.
+        panel.update(cx, |panel, cx| panel.manage_remotes(true, cx));
+        settle(cx, "the remotes", &|panel| panel.remotes().is_some_and(|remotes| remotes.len() == 1));
+        assert_eq!(panel.update(cx, |panel, _| panel.remotes().unwrap().to_vec()), [("origin".to_string(), remote.to_str().unwrap().to_string())]);
+        let point = |cx: &mut TestAppContext, name: &str, url: &str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("remote-name", cx);
+                window.input(name, cx);
+                window.click("remote-url", cx);
+                window.input(url, cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+        };
+        let with_a_password = "https://someone:not-a-real-one@git.example.invalid/x/y.git";
+        point(cx, "backup", with_a_password);
+        settle(cx, "the second remote", &|panel| panel.remotes().is_some_and(|remotes| remotes.len() == 2));
+        assert_eq!(git(&repo, &["remote", "get-url", "backup"]), with_a_password, "stored as typed; only the showing leaves the password out");
+        point(cx, "backup", other.to_str().unwrap());
+        settle(cx, "the new address", &|panel| panel.remotes().is_some_and(|remotes| remotes.iter().any(|(name, url)| name == "backup" && url == other.to_str().unwrap())));
+        assert_eq!(git(&repo, &["remote"]).lines().count(), 2, "pointed elsewhere, not added twice");
+        // A name git does not take: its own words, and nothing added.
+        point(cx, "not a name", "x");
+        settle(cx, "git's refusal", &|panel| panel.said().is_some_and(|(fine, _)| !fine));
+        assert_eq!(git(&repo, &["remote"]).lines().count(), 2);
+        let at = panel.update(cx, |panel, _| panel.remotes().unwrap().iter().position(|(name, _)| name == "backup")).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("remote-remove", at), cx);
+        })
+        .unwrap();
+        settle(cx, "the remote to go", &|panel| panel.remotes().is_some_and(|remotes| remotes.len() == 1));
+        assert_eq!(git(&repo, &["remote"]), "origin");
+        click(cx, "remotes-close");
+        assert!(panel.update(cx, |panel, _| panel.remotes().is_none()));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

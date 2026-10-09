@@ -159,6 +159,26 @@ pub struct ChangesView {
     /// A branch git would not delete because its commits are nowhere
     /// else: asked whether to delete it all the same.
     force_delete: Option<String>,
+    /// The repository's remotes, while they are being managed:
+    /// `(name, where it fetches from)`.
+    remotes: Option<Vec<(String, String)>>,
+    remote_name: Entity<InputState>,
+    remote_url: Entity<InputState>,
+}
+
+/// A remote's address as it may be shown: a password written into it
+/// (`https://name:secret@host/…`) is left out, and so is a lone name before
+/// the host of an `http(s)` address, which is how a token is written
+/// there. The name in an `ssh://` address is no secret and stays.
+pub fn shown_address(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let (authority, path) = rest.split_once('/').map_or((rest, String::new()), |(authority, path)| (authority, format!("/{path}")));
+    let Some((user, host)) = authority.rsplit_once('@') else { return url.to_string() };
+    match user.split_once(':') {
+        Some((name, _)) => format!("{scheme}://{name}:•••@{host}{path}"),
+        None if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => format!("{scheme}://•••@{host}{path}"),
+        None => url.to_string(),
+    }
 }
 
 /// Something done with the repository's remote.
@@ -179,6 +199,14 @@ impl ChangesView {
                 let name = this.branch_name.read(cx).value().to_string();
                 this.branch_name.update(cx, |state, cx| state.set_value("", window, cx));
                 this.create_branch(name, cx);
+            }
+        })
+        .detach();
+        let remote_name = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Folder.branchDropdown.dialogs.remoteNamePlaceholder")));
+        let remote_url = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Folder.branchDropdown.dialogs.remoteUrlPlaceholder")));
+        cx.subscribe_in(&remote_url, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.add_remote(window, cx);
             }
         })
         .detach();
@@ -205,6 +233,9 @@ impl ChangesView {
             stashes: Vec::new(),
             conflicts: Vec::new(),
             force_delete: None,
+            remotes: None,
+            remote_name,
+            remote_url,
             rolling_back: None,
             clear_message: false,
             files_scroll: UniformListScrollHandle::new(),
@@ -228,6 +259,7 @@ impl ChangesView {
             self.branch = None;
             self.branches.clear();
             self.naming_branch = false;
+            self.remotes = None;
             self.rolling_back = None;
             self.selected = None;
             self.diff.clear();
@@ -536,6 +568,154 @@ impl ChangesView {
         cx.notify();
     }
 
+    // ---- the repository's remotes -------------------------------------------
+
+    /// The remotes, while they are being managed: `(name, address)`.
+    pub fn remotes(&self) -> Option<&[(String, String)]> {
+        self.remotes.as_deref()
+    }
+
+    /// Show the repository's remotes for managing, or put them away.
+    pub fn manage_remotes(&mut self, managing: bool, cx: &mut Context<Self>) {
+        if !managing {
+            self.remotes = None;
+            cx.notify();
+            return;
+        }
+        self.remotes = Some(Vec::new());
+        self.read_remotes(cx);
+        cx.notify();
+    }
+
+    fn read_remotes(&mut self, cx: &mut Context<Self>) {
+        let (Some(root), true) = (self.root.clone(), self.remotes.is_some()) else { return };
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let (core, root) = (core.clone(), root.clone());
+                async move { core.git_remotes(root).await }
+            });
+            let result = read.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                // Another folder came in front meanwhile: not its remotes.
+                if this.root.as_deref() != Some(root.as_str()) || this.remotes.is_none() {
+                    return;
+                }
+                match result {
+                    Ok(remotes) => this.remotes = Some(remotes),
+                    Err(error) => this.said = Some((false, error.into())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Point the remote named in the boxes at the address beside it: a new
+    /// remote, or a new address for one there is.
+    pub fn add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, url) = (self.remote_name.read(cx).value().trim().to_string(), self.remote_url.read(cx).value().trim().to_string());
+        if name.is_empty() || url.is_empty() {
+            return;
+        }
+        self.remote_name.update(cx, |state, cx| state.set_value("", window, cx));
+        self.remote_url.update(cx, |state, cx| state.set_value("", window, cx));
+        self.set_remote(name, url, cx);
+    }
+
+    pub fn set_remote(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        self.change_remotes(cx, move |core, root| async move { core.git_set_remote(root, name, url).await });
+    }
+
+    pub fn remove_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        self.change_remotes(cx, move |core, root| async move { core.git_remove_remote(root, name).await });
+    }
+
+    fn change_remotes<F>(&mut self, cx: &mut Context<Self>, run: impl FnOnce(Arc<Core>, String) -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let Some(root) = self.root.clone() else { return };
+        self.said = None;
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn(run(core.clone(), root));
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    // git's own words: what it would have printed.
+                    this.said = Some((false, error.into()));
+                }
+                this.read_remotes(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Under the branch bar while the remotes are managed: each with a way
+    /// to take it out, and the boxes one is added (or re-pointed) through.
+    fn render_remotes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let remotes = self.remotes.as_ref()?;
+        let t = |key: &str| -> SharedString { self.catalog.t(&format!("Folder.branchDropdown.dialogs.{key}")).into() };
+        let theme = cx.theme();
+        let lines = remotes.iter().enumerate().map(|(index, (name, url))| {
+            let to_remove = name.clone();
+            h_flex()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                .child(div().flex_1().min_w_0().truncate().font_family(theme.mono_font_family.clone()).text_color(theme.muted_foreground).child(shown_address(url)))
+                .child(
+                    div().id(("remote-remove", index)).test_support().flex_none().child(
+                        Button::new(("remote-remove-button", index))
+                            .ghost()
+                            .xsmall()
+                            .label(self.catalog.t("Folder.conversationCard.delete"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_remote(to_remove.clone(), cx))),
+                    ),
+                )
+        });
+        Some(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).child(t("manageRemotesTitle")))
+                        .child(
+                            div().id("remotes-close").test_support().child(
+                                Button::new("remotes-close-button")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(self.catalog.t("Folder.common.close"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.manage_remotes(false, cx))),
+                            ),
+                        ),
+                )
+                .when(remotes.is_empty(), |part| part.child(div().text_xs().text_color(theme.muted_foreground).child(t("manageRemotesEmpty"))))
+                .children(lines)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().id("remote-name").test_support().w(px(110.)).child(Input::new(&self.remote_name).small()))
+                        .child(div().id("remote-url").test_support().flex_1().min_w_0().child(Input::new(&self.remote_url).small()))
+                        .child(
+                            div().id("remote-add").test_support().flex_none().child(
+                                Button::new("remote-add-button")
+                                    .xsmall()
+                                    .label(t("addRemote"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.add_remote(window, cx))),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Make a branch of this name from what is checked out, and check it out.
     pub fn create_branch(&mut self, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
@@ -620,10 +800,12 @@ impl ChangesView {
     /// The line under the header: the branch, and what can be done with the remote.
     fn render_branch_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let remotes = self.render_remotes(cx);
         let theme = cx.theme();
         let view = cx.entity().downgrade();
         let (current, branches) = (self.branch.clone(), self.branches.clone());
         let new_branch = t("Folder.branchDropdown.newBranch");
+        let manage_remotes = t("Folder.branchDropdown.manageRemotes");
         let label: SharedString = match &self.branch {
             Some(branch) => format!("⎇ {branch}").into(),
             None => t("Folder.branchDropdown.noBranch"),
@@ -648,6 +830,10 @@ impl ChangesView {
             let named = view.clone();
             menu = menu.separator().item(PopupMenuItem::new(new_branch.clone()).on_click(move |_, _, cx| {
                 let _ = named.update(cx, |this, cx| this.name_branch(true, cx));
+            }));
+            let managed = view.clone();
+            menu = menu.item(PopupMenuItem::new(manage_remotes.clone()).on_click(move |_, _, cx| {
+                let _ = managed.update(cx, |this, cx| this.manage_remotes(true, cx));
             }));
             // The other branches: merged into this one, or deleted.
             let others: Vec<String> = branches.iter().filter(|name| current.as_deref() != Some(name.as_str())).cloned().collect();
@@ -757,6 +943,7 @@ impl ChangesView {
                     .child(remote("git-push", Remote::Push, t("Folder.branchDropdown.pushBranch")).on_click(cx.listener(|this, _, _, cx| this.push(cx)))),
             )
             .children(naming)
+            .children(remotes)
             // A merge left files in conflict: which, and the two ways out.
             .when(!self.conflicts.is_empty(), |bar| {
                 bar.child(
@@ -1162,6 +1349,19 @@ diff --git a/notes.txt b/notes.txt
             ]
         );
         assert!(parse_diff("").is_empty());
+    }
+
+    #[test]
+    fn a_password_in_a_remotes_address_is_not_shown() {
+        use super::shown_address;
+        assert_eq!(shown_address("https://someone:hunter2@git.example.com/a/b.git"), "https://someone:•••@git.example.com/a/b.git");
+        assert_eq!(shown_address("https://u:p@host"), "https://u:•••@host");
+        // A token written as the name, with nothing after it.
+        assert_eq!(shown_address("https://ghp_abc@github.com/a/b.git"), "https://•••@github.com/a/b.git");
+        // Nothing to leave out: no name at all, or the name ssh logs in under.
+        for plain in ["https://github.com/a/b.git", "git@github.com:a/b.git", "/srv/git/b.git", "ssh://git@host/a/b.git", "ssh://git@host:2222/a/b.git"] {
+            assert_eq!(shown_address(plain), plain);
+        }
     }
 
     #[test]

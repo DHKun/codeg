@@ -1075,6 +1075,26 @@ impl Core {
         codeg_lib::commands::folders::git_delete_branch(root, branch, force).await.map(drop).map_err(words!())
     }
 
+    /// The repository's remotes: `(name, where it fetches from)`.
+    pub async fn git_remotes(&self, root: String) -> Result<Vec<(String, String)>, String> {
+        codeg_lib::commands::folders::git_list_remotes(root)
+            .await
+            .map(|remotes| remotes.into_iter().map(|remote| (remote.name, remote.url)).collect())
+            .map_err(words!())
+    }
+
+    /// Point the remote `name` at `url`: added when there is none of that
+    /// name, given the new address when there is.
+    pub async fn git_set_remote(&self, root: String, name: String, url: String) -> Result<(), String> {
+        use codeg_lib::commands::folders;
+        let known = folders::git_list_remotes(root.clone()).await.map_err(words!())?.iter().any(|remote| remote.name == name);
+        if known { folders::git_set_remote_url(root, name, url).await } else { folders::git_add_remote(root, name, url).await }.map_err(words!())
+    }
+
+    pub async fn git_remove_remote(&self, root: String, name: String) -> Result<(), String> {
+        codeg_lib::commands::folders::git_remove_remote(root, name).await.map_err(words!())
+    }
+
     /// Clone the repository at `url` into the directory `target`, which
     /// must not exist or be empty.
     pub async fn git_clone(&self, url: String, target: String) -> Result<(), String> {

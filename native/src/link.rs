@@ -104,6 +104,8 @@ pub enum DevCommand {
     Log,
     /// Show or hide what is known about the conversation in front.
     Details,
+    /// In the changes panel: show the repository's remotes for managing.
+    Remotes,
     /// Say this in passing, over the corner of the window: as word of a
     /// failure when `failed`, of a thing done otherwise.
     Say { failed: bool, text: String },
@@ -189,6 +191,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         }),
         "log" => Some(DevCommand::Log),
         "details" => Some(DevCommand::Details),
+        "remotes" => Some(DevCommand::Remotes),
         "say" => Some(DevCommand::Say { failed: value("kind").as_deref() == Some("failed"), text: value("text")? }),
         "command" => Some(DevCommand::FolderCommand {
             name: value("name"),
@@ -322,6 +325,7 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/say?text=%E5%A5%BD"), Some(DevCommand::Say { failed: false, text: "好".into() }));
         assert_eq!(dev_command("codeg://dev/say?kind=failed&text=no"), Some(DevCommand::Say { failed: true, text: "no".into() }));
         assert_eq!(dev_command("codeg://dev/say"), None);
+        assert_eq!(dev_command("codeg://dev/remotes"), Some(DevCommand::Remotes));
         assert_eq!(dev_command("codeg://dev/terminal"), Some(DevCommand::Terminal(None)));
         assert_eq!(dev_command("codeg://dev/terminal?shell=%2Fbin%2Fsh"), Some(DevCommand::Terminal(Some("/bin/sh".into()))));
         // A carriage return is how Enter is typed.
