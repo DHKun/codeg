@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use codeg_lib::db::service::folder_service;
+use codeg_native::conversation::Item;
 use codeg_native::core::Core;
 use codeg_native::tasks::{Asking, Status};
 use codeg_native::ui::{Booted, Launch, Shell};
@@ -139,6 +140,8 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     let reviewed = page.update(cx, |page, _| page.task(id).cloned()).unwrap();
     assert_eq!(reviewed.status, Status::Review, "{:?}", reviewed.error);
     assert!(reviewed.conversation.is_some() && reviewed.work_branch.is_some());
+    // The status bar says one waits for the user.
+    until(cx, &shell, "the count of what waits", |shell, _| shell.tasks_waiting() == 1);
     assert!(!repo.join("task-output.txt").exists(), "the folder itself is untouched: the work is in the worktree");
     until(cx, &shell, "what it changed", |_, cx| !page.read(cx).changed().is_empty());
     assert_eq!(page.update(cx, |page, _| page.changed().to_vec()), [("task-output.txt".to_string(), 1, 0)]);
@@ -175,6 +178,8 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     assert!(git(&repo, &["log", "--format=%s", "-5"]).lines().any(|subject| subject.contains("写个产出")), "{}", git(&repo, &["log", "--format=%s", "-5"]));
     assert_eq!(git(&repo, &["status", "--porcelain"]), "", "nothing left uncommitted in the folder");
 
+    until(cx, &shell, "nothing to wait any more", |shell, _| shell.tasks_waiting() == 0);
+
     // Put away: off the board.
     tap(cx, "task-archive");
     until(cx, &shell, "the task to be put away", |_, cx| page.read(cx).listed().is_empty());
@@ -197,6 +202,23 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     tap(cx, "tasks-close");
     assert!(shell.update(cx, |shell, _| shell.tasks_page().is_none()));
     drop(page);
+
+    // A task made out of an answer in a conversation: the board comes up
+    // with its form open, the answer as the description, its first line as
+    // the title, in the conversation's folder.
+    shell.update(cx, |shell, cx| shell.new_conversation(folder, Some(agent), cx));
+    until(cx, &shell, "a conversation", |shell, cx| shell.front_conversation().is_some_and(|view| view.read(cx).is_connected()));
+    let view = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();
+    view.update(cx, |view, cx| view.submit("which model?".into(), cx));
+    until(cx, &shell, "its answer", |_, cx| !view.read(cx).is_busy() && view.read(cx).transcript().len() >= 2);
+    let answered = view.update(cx, |view, _| view.transcript().iter().position(|item| matches!(item, Item::Assistant { .. }))).expect("an answer");
+    view.update(cx, |view, cx| view.make_task_from(answered, cx));
+    until(cx, &shell, "the form on the board", |shell, cx| shell.tasks_page().is_some_and(|page| page.read(cx).form_of() == Some(None)));
+    let held = shell.update(cx, |shell, cx| shell.tasks_page().unwrap().read(cx).form_holds(cx)).unwrap();
+    assert_eq!(held, ("model=fast".to_string(), "model=fast".to_string(), Some(folder)));
+    shell.update(cx, |shell, cx| shell.toggle_tasks_page(cx));
+    drop(view);
+    shell.update(cx, |shell, cx| shell.close_tabs_but(None, cx));
     let deadline = Instant::now() + Duration::from_secs(10);
     while sandbox.agents_running() > 0 {
         assert!(Instant::now() < deadline, "an agent outlived the test");

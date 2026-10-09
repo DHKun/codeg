@@ -309,6 +309,9 @@ pub enum ConversationEvent {
     /// The session was branched: this conversation is the branch now, and
     /// the row named keeps the session as it was.
     Forked(i32),
+    /// The user asked for a task to be made out of the answer at this
+    /// place of what is shown.
+    MakeTask(usize),
 }
 
 /// Where the view's own session stands, as far as the view drives it. Once
@@ -686,6 +689,14 @@ impl ConversationView {
     /// an install to accept.
     pub fn needs_attention(&self) -> bool {
         self.live.permission.is_some() || self.live.question.is_some() || matches!(self.phase, Phase::NotInstalled(_))
+    }
+
+    /// Ask for a task to be made out of the answer at `index` of what is
+    /// shown: the board comes up with it as the task's description.
+    pub fn make_task_from(&mut self, index: usize, cx: &mut Context<Self>) {
+        if matches!(self.transcript().get(index), Some(Item::Assistant { .. })) {
+            cx.emit(ConversationEvent::MakeTask(index));
+        }
     }
 
     /// Everything on screen, oldest first.
@@ -2193,6 +2204,7 @@ impl ConversationView {
                 let answer = Self::answer(view, self.t("Folder.chat.messageList.copyMessage"));
                 // Right-clicking an answer: copy all of it, or branch the session after it.
                 let (copy, fork) = (self.t("Folder.chat.messageList.copyMessage"), self.t("Folder.chat.messageList.forkFromHere"));
+                let make_task = self.t("Tasks.createFromMessage");
                 let (markdown, forks, this) = (markdown.clone(), self.forks() && streaming.is_none(), cx.entity().downgrade());
                 div()
                     .id(("answer", index))
@@ -2200,9 +2212,12 @@ impl ConversationView {
                     .w_full()
                     .child(answer)
                     .context_menu(move |menu, _, _| {
-                        let (markdown, this) = (markdown.clone(), this.clone());
+                        let (markdown, this, tasked) = (markdown.clone(), this.clone(), this.clone());
                         let menu = menu.item(PopupMenuItem::new(copy.clone()).on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(markdown.to_string()));
+                        }));
+                        let menu = menu.item(PopupMenuItem::new(make_task.clone()).on_click(move |_, _, cx| {
+                            let _ = tasked.update(cx, |this, cx| this.make_task_from(index, cx));
                         }));
                         match forks {
                             true => menu.item(PopupMenuItem::new(fork.clone()).on_click(move |_, _, cx| {

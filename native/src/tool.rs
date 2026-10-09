@@ -32,6 +32,10 @@ pub enum Companion {
     ResumeDelegation,
     Feedback,
     SessionInfo,
+    /// `create_automation`: an automation made out of the conversation.
+    CreateAutomation,
+    /// `create_work_task`: a task put on the board from the conversation.
+    CreateTask,
 }
 
 impl Companion {
@@ -49,6 +53,8 @@ impl Companion {
             ("resume_delegation", Companion::ResumeDelegation),
             ("check_user_feedback", Companion::Feedback),
             ("get_session_info", Companion::SessionInfo),
+            ("create_automation", Companion::CreateAutomation),
+            ("create_work_task", Companion::CreateTask),
         ]
         .into_iter()
         .find(|(tool, _)| name.ends_with(tool))
@@ -63,6 +69,8 @@ impl Companion {
             Companion::Delegate | Companion::DelegationStatus | Companion::CancelDelegation | Companion::ResumeDelegation => "delegation",
             Companion::Feedback => "feedback",
             Companion::SessionInfo => "sessions",
+            Companion::CreateAutomation => "automations",
+            Companion::CreateTask => "taskboard",
         }
     }
 }
@@ -184,6 +192,8 @@ fn companion_about(tool: Companion, fields: &Map<String, Value>) -> String {
         Companion::CancelDelegation | Companion::ResumeDelegation => first_line(fields.get("reason")),
         Companion::Feedback => String::new(),
         Companion::SessionInfo => first_line(fields.get("session_id")),
+        Companion::CreateAutomation => first_line(fields.get("name")),
+        Companion::CreateTask => first_line(fields.get("title")),
     }
 }
 
@@ -263,6 +273,12 @@ mod tests {
         assert_eq!(about(Companion::DelegationStatus, r#"{"task_ids":["a"]}"#), "");
         assert_eq!(about(Companion::Feedback, "{}"), "");
         assert_eq!(about(Companion::SessionInfo, r#"{"session_id":"conv-12"}"#), "conv-12");
+        // What an agent makes that outlasts the conversation: named by what it is called.
+        assert_eq!(Companion::of("mcp__codeg-mcp__create_automation"), Some(Companion::CreateAutomation));
+        assert_eq!(Companion::of("codeg-mcp__create_work_task"), Some(Companion::CreateTask));
+        assert_eq!((Companion::CreateAutomation.group(), Companion::CreateTask.group()), ("automations", "taskboard"));
+        assert_eq!(about(Companion::CreateAutomation, r#"{"name":"每晚审查","prompt":"审查今天的改动","cron":"0 22 * * *"}"#), "每晚审查");
+        assert_eq!(about(Companion::CreateTask, r#"{"title":"修登录页","prompt":"窄屏上溢出"}"#), "修登录页");
         // Input that is no object is shown as it came, as for any tool.
         assert_eq!(parse_input(ToolKind::Companion(Companion::Ask), "not json"), ToolInput::Other("not json".into()));
     }

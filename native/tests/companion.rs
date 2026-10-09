@@ -202,13 +202,23 @@ fn an_agent_asks_is_left_notes_and_hands_work_on_through_the_companion(cx: &mut 
     let tools = shell.update(cx, |shell, _| shell.tools_setting_view()).unwrap();
     assert_eq!(
         tools.update(cx, |tools, _| tools.groups()),
-        ToolGroups { delegation: false, feedback: false, ask: true, sessions: true },
+        ToolGroups { delegation: false, feedback: false, ask: true, sessions: true, automations: false, taskboard: false },
         "what the core starts with"
     );
     click(cx, "tools-feedback".into());
     assert!(tools.update(cx, |tools, _| tools.groups().feedback));
     runtime.block_on(core.in_order(async {})).unwrap();
     assert!(runtime.block_on(core.tool_groups()).feedback, "stored, not only shown");
+    // The two that let an agent make things that outlast the conversation
+    // are off until asked for, each by its own switch; and off again here,
+    // so that the agents below are handed what they were before.
+    click(cx, "tools-taskboard".into());
+    runtime.block_on(core.in_order(async {})).unwrap();
+    let stored = runtime.block_on(core.tool_groups());
+    assert!(stored.taskboard && !stored.automations, "{stored:?}");
+    click(cx, "tools-taskboard".into());
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert!(!runtime.block_on(core.tool_groups()).taskboard);
     shell.update(cx, |shell, cx| shell.toggle_settings(cx));
 
     // A new conversation: its agent is given the tool.

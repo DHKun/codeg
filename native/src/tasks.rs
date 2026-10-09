@@ -206,6 +206,18 @@ pub struct Task {
     pub merge_waits: bool,
 }
 
+/// A title for a task made out of a piece of text: its first line that
+/// says anything, without the marks Markdown heads a line with, and no
+/// longer than a card's title should be.
+pub fn title_of(text: &str) -> String {
+    let line = text.lines().map(|line| line.trim().trim_start_matches(['#', '-', '*', '>', ' ']).trim()).find(|line| !line.is_empty()).unwrap_or_default();
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    title
+}
+
 pub enum TasksEvent {
     /// Show the conversation a task is done in.
     Open(i32),
@@ -465,6 +477,24 @@ impl TasksView {
         self.removing = None;
         self.said = None;
         cx.notify();
+    }
+
+    /// Open the form for a new task that starts with this title and
+    /// description, in this folder when it is one a task can be made in.
+    pub fn open_form_with(&mut self, title: String, prompt: String, folder: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_form(None, window, cx);
+        self.title.update(cx, |state, cx| state.set_value(title, window, cx));
+        self.prompt.update(cx, |state, cx| state.set_value(prompt, window, cx));
+        if let (Some(form), Some(folder)) = (self.form.as_mut(), folder.filter(|folder| self.folders.iter().any(|(id, _)| id == folder))) {
+            form.folder = Some(folder);
+        }
+        cx.notify();
+    }
+
+    /// What the form's boxes hold: `(title, description, folder)`.
+    pub fn form_holds(&self, cx: &App) -> Option<(String, String, Option<i32>)> {
+        let form = self.form.as_ref()?;
+        Some((self.title.read(cx).value().to_string(), self.prompt.read(cx).value().to_string(), form.folder))
     }
 
     pub fn close_form(&mut self, cx: &mut Context<Self>) {
@@ -930,7 +960,18 @@ impl Render for TasksView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Column, Deed, Status};
+    use super::{title_of, Column, Deed, Status};
+
+    #[test]
+    fn a_task_made_out_of_text_is_titled_by_its_first_line() {
+        assert_eq!(title_of("## 修一下登录\n\n登录页在窄屏上溢出。"), "修一下登录");
+        assert_eq!(title_of("\n\n- 先看日志\n- 再改"), "先看日志");
+        assert_eq!(title_of("   "), "");
+        let long = "很".repeat(80);
+        let title = title_of(&long);
+        assert_eq!(title.chars().count(), 61);
+        assert!(title.ends_with('…'));
+    }
 
     #[test]
     fn a_task_is_in_the_column_of_who_has_to_move_next_and_offers_what_fits() {

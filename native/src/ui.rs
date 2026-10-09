@@ -362,6 +362,11 @@ pub struct Shell {
     usage_view: Option<Entity<crate::usage::UsageView>>,
     automations_view: Option<Entity<crate::automations::AutomationsView>>,
     tasks_view: Option<Entity<crate::tasks::TasksView>>,
+    /// A task asked for out of a conversation, for the board's form to
+    /// start with once the board is up: `(title, description, folder)`.
+    task_draft: Option<(String, String, Option<i32>)>,
+    /// How many tasks wait for the user.
+    tasks_waiting: u64,
     /// The part of the settings page that is shown.
     section: Section,
     /// A repository is being asked for, to clone: the form under the
@@ -524,6 +529,8 @@ impl Shell {
             usage_view: None,
             automations_view: None,
             tasks_view: None,
+            task_draft: None,
+            tasks_waiting: 0,
             section: Section::General,
             cloning: None,
             commands: (None, Vec::new()),
@@ -604,6 +611,7 @@ impl Shell {
         self.core = Some(core);
         // Once the core is held: reading goes through it.
         self.reload_choices(cx);
+        self.count_tasks_waiting(cx);
         self.reload_sidebar(cx);
         if self.launch.import {
             self.import(cx);
@@ -656,6 +664,7 @@ impl Shell {
             if let Some(view) = &self.tasks_view {
                 view.update(cx, |view, cx| view.reload(cx));
             }
+            self.count_tasks_waiting(cx);
         }
         // An automation was changed, or one of its runs began or ended.
         if events.iter().any(|event| event.channel == "automation://changed" || event.channel == RESYNC) {
@@ -2826,6 +2835,11 @@ impl Shell {
             ConversationEvent::Open(id) => self.open_conversation(*id, cx),
             // Its row has another title now, and there is a row more.
             ConversationEvent::Forked(_) => self.reload_sidebar(cx),
+            ConversationEvent::MakeTask(index) => {
+                if let Some(crate::conversation::Item::Assistant { markdown }) = view.read(cx).transcript().get(*index) {
+                    self.new_task_from(markdown.to_string(), cx);
+                }
+            }
         }
         // The tab shows whether its conversation is working or waiting.
         cx.notify();
@@ -3331,6 +3345,57 @@ impl Shell {
         }
     }
 
+    /// How many tasks wait for the user (up for review, waiting for an
+    /// answer, failed).
+    pub fn tasks_waiting(&self) -> u64 {
+        self.tasks_waiting
+    }
+
+    fn count_tasks_waiting(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let counted = core.spawn({
+                let core = core.clone();
+                async move { core.tasks_waiting().await }
+            });
+            let Ok(waiting) = counted.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.tasks_waiting != waiting {
+                    this.tasks_waiting = waiting;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Bring the board up with its form open on a new task made out of
+    /// `text`, for the folder the conversation in front is in.
+    pub fn new_task_from(&mut self, text: String, cx: &mut Context<Self>) {
+        let folder = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
+        let draft = (crate::tasks::title_of(&text), text, folder);
+        match self.tasks_page() {
+            // Up already: the form is opened in it.
+            Some(view) => {
+                let window = self.window;
+                cx.spawn(async move |_, cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| view.open_form_with(draft.0, draft.1, draft.2, window, cx));
+                    });
+                })
+                .detach();
+            }
+            None => {
+                self.task_draft = Some(draft);
+                if self.page == Page::Tasks {
+                    // Being made: it takes the draft as it comes up.
+                    return;
+                }
+                self.toggle_tasks_page(cx);
+            }
+        }
+    }
+
     /// Show the board of tasks, or go back to the conversations.
     pub fn toggle_tasks_page(&mut self, cx: &mut Context<Self>) {
         if self.page == Page::Tasks {
@@ -3367,6 +3432,10 @@ impl Shell {
                     .detach();
                     // Gone back from meanwhile: not shown after all.
                     if this.page == Page::Tasks {
+                        // Asked for out of a conversation: its form starts with that.
+                        if let Some((title, prompt, folder)) = this.task_draft.take() {
+                            view.update(cx, |view, cx| view.open_form_with(title, prompt, folder, window, cx));
+                        }
                         this.tasks_view = Some(view);
                     }
                     cx.notify();
@@ -4362,6 +4431,22 @@ impl Shell {
             )
             .children(self.notice.clone())
             .child(div().flex_1())
+            // Tasks that wait for the user: the way to the board.
+            .when(self.tasks_waiting > 0, |bar| {
+                bar.child(
+                    div()
+                        .id("tasks-waiting")
+                        .test_support()
+                        .cursor_pointer()
+                        .text_color(cx.theme().warning)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.page != Page::Tasks {
+                                this.toggle_tasks_page(cx);
+                            }
+                        }))
+                        .child(format!("{} {}", self.t("Tasks.colAttention"), self.tasks_waiting)),
+                )
+            })
             .child(self.render_companion(cx))
             // The commands kept for the folder in front, to run in a terminal there.
             .when(self.commands.0.is_some(), |bar| {

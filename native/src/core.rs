@@ -474,10 +474,9 @@ impl Core {
         codeg_lib::commands::feedback::apply_persisted_feedback_config(conn, &feedback_config).await;
         codeg_lib::commands::question::apply_persisted_question_config(conn, &question_config).await;
         codeg_lib::commands::session_info::apply_persisted_session_info_config(conn, &session_info_config).await;
-        // Not the switch that lets an agent create automations and board
-        // tasks from a conversation: nothing here runs or shows either yet,
-        // so those tools stay off whatever is stored (off is their default).
-        let _ = &chat_authoring_config;
+        // Whether an agent may make automations and board tasks out of a
+        // conversation (off unless switched on): both are run and shown here.
+        codeg_lib::commands::chat_authoring::apply_persisted_chat_authoring_config(conn, &chat_authoring_config).await;
         codeg_lib::commands::browser_tools::apply_persisted_browser_tools_config(conn, &state.browser_tools_config).await;
         codeg_lib::commands::computer_tools::apply_persisted_computer_tools_config(conn, &state.computer_tools_config).await;
         let terminal_shell_config = state.connection_manager.terminal_shell_config();
@@ -1762,11 +1761,14 @@ impl Core {
     pub async fn tool_groups(&self) -> crate::tools_setting::ToolGroups {
         use codeg_lib::commands::{delegation, feedback, question, session_info};
         let conn = &self.state.db.conn;
+        let authoring = codeg_lib::commands::chat_authoring::load_chat_authoring_settings(conn).await;
         crate::tools_setting::ToolGroups {
             delegation: delegation::load_delegation_settings(conn).await.enabled,
             feedback: feedback::load_feedback_settings(conn).await.enabled,
             ask: question::load_question_settings(conn).await.enabled,
             sessions: session_info::load_session_info_settings(conn).await.enabled,
+            automations: authoring.automations_enabled,
+            taskboard: authoring.work_tasks_enabled,
         }
     }
 
@@ -1804,7 +1806,18 @@ impl Core {
             .await
             .map(|_| ())
             .map_err(|error| error.to_string()),
+            Group::Automations | Group::Taskboard => {
+                use codeg_lib::commands::chat_authoring::{set_chat_authoring_flag_core, ChatAuthoringFlag};
+                let flag = if group == Group::Automations { ChatAuthoringFlag::Automations } else { ChatAuthoringFlag::WorkTasks };
+                set_chat_authoring_flag_core(conn, &state.chat_authoring_config, emitter, flag, enabled).await.map(|_| ()).map_err(|error| error.to_string())
+            }
         }
+    }
+
+    /// How many tasks wait for the user: up for review, waiting for an
+    /// answer, or failed.
+    pub async fn tasks_waiting(&self) -> u64 {
+        codeg_lib::commands::work_task::work_task_attention_count_core(&self.state.db).await.unwrap_or(0)
     }
 
     /// Tell the idle sweep this connection is still wanted.

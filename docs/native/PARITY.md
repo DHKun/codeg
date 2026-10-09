@@ -132,7 +132,7 @@
 | 1.24 | 后台任务条、停止异步任务 | `chat/async-task-strip`、`message/background-task-card` | `acp_stop_async_task` | `acp://event` | — | 进行中。标题栏下的任务条和「停止」做了；打开输出文件、记录里的后台任务卡片没做。只对着假 agent 验证过 |
 | 1.25 | 生成的图片、HTML 文件预览、回复产物 | `message/generated-images-block`、`html-file-previews`、`reply-artifacts` | `read_file_base64` | — | 图片；HTML 预览要走浏览器辅助进程 | 进行中。工具调用带回来的图片（读图片文件、生成图片）显示在卡片下面，实时和历史都有，右键复制。另存为、HTML 文件预览、回复产物没做 |
 | 1.26 | 选中文字后的操作气泡、引用到输入框 | `message/selection-action-bubble`、`composer/quote-decoration` | — | — | 文本选择 | 进行中。选中后输入框上方出现「引用」「复制文本」，引用写成 `> ` 进输入框。对选中内容提问、存为便签、输入框里引用块的特殊显示没做 |
-| 1.27 | 从消息创建待办任务 | `message/use-create-task-from-message` | `work_task_create` | — | — | 未开始 |
+| 1.27 | 从消息创建待办任务 | `message/use-create-task-from-message` | `work_task_create` | — | — | 完成。右键一条回答 →「由此消息创建任务」：打开待办任务页并把表单填好（标题取第一行，描述是整条回答，文件夹是会话所在的） |
 | 1.28 | 会话失败、配置过期、连接状态提示 | `chat/session-failure-banner`、`session-config-stale-banner`、`composer-connection-status` | `acp_list_connections`、`acp_touch_connection` | `acp://event` | — | 进行中。连接状态、未安装、错误显示在输入框下面那行；重试中、agent 没接受的设置、会话加载失败显示在输入框上方。配置过期的提示没做 |
 | 1.29 | Pi 项目信任提示 | `chat/pi-project-trust-banner` | `acp_pi_project_trust_state` 等 | — | — | 未开始 |
 | 1.30 | 欢迎页与快捷操作 | `chat/welcome-hero`、`quick-actions` | `quick_messages_list` | — | — | 未开始 |
@@ -167,7 +167,7 @@
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 进行中。`Ctrl+P` 弹出：快捷操作、会话（按标题）、在某文件夹新建会话、当前文件夹的文件；回车执行。按 agent 筛选、搜会话内容没做 |
 | 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。自定义键位没做 |
 | 3.10 | 标题栏与窗口控制 | `layout/app-title-bar`、`folder-title-bar`、`window-controls` | — | — | 用系统标题栏还是自绘，阶段 2 定 | 未开始 |
-| 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 进行中。左边的会话数点了打开 Token 用量页；`codeg-mcp` 一项带状态圆点（运行中绿、未运行红、伴生程序缺失黄、没开工具组灰），菜单里是地址、伴生程序位置、会话数、进行中的委派、深度上限、上次错误，以及刷新、启动服务、打开设置。任务、computer use、更新、告警没做 |
+| 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 进行中。左边的会话数点了打开 Token 用量页；`codeg-mcp` 一项带状态圆点（运行中绿、未运行红、伴生程序缺失黄、没开工具组灰），菜单里是地址、伴生程序位置、会话数、进行中的委派、深度上限、上次错误，以及刷新、启动服务、打开设置。有任务等你处理时显示「等你处理 N」，点了打开看板。computer use、更新、告警没做 |
 | 3.12 | 文件夹命令（一键跑脚本） | `layout/command-dropdown`、`command-manage-dialog` | `list_folder_commands` 等 6 个 | — | 配合终端 | 进行中。状态栏「命令」：列出最前面那个会话所在文件夹的命令，点一条就在该文件夹里新开一个终端跑它；添加、删除。改名、改内容、拖动排序、停止正在跑的命令没做 |
 | 3.13 | 用外部程序打开 | `layout/open-in-menu` | `open_in_code`、`open_folder` | — | S6 | 进行中。文件面板和侧栏文件夹的右键菜单里「打开于」：文件管理器、终端（应用内的终端，开在那个目录）、VS Code（核心找得到才行）、系统默认程序（只对文件）。可配置的外部编辑器列表没做 |
 | 3.14 | 应用内提示（toast） | `sonner` 的调用处 | — | — | 浮层提示 | 完成（机制）。窗口左下角的提示条，约 5 秒后自己消失；现在说这些事：打开 / 移除文件夹、导入结果、各种存库失败、终端起不来、VS Code 打不开。各面板自己的结果（提交、推送、保存文件等）仍显示在面板里，没改成提示条 |
@@ -242,7 +242,7 @@
 | 7.6 | 验收：看 diff、合并、发 PR、完成、清理 | `tasks/task-acceptance`、`task-merge-dialog`、`task-deliver-pr-dialog`、`task-complete-dialog` | `work_task_diff`、`work_task_changed_files`、`work_task_merge`、`work_task_deliver_pr`、`work_task_complete`、`work_task_cleanup` | `task://changed` | diff 视图 | 进行中。验收时看改了哪些文件和每个文件的 diff；合并（填提交信息，默认是任务标题；合并后删 worktree）；不合并直接完成；归档；删除（先确认）。合并排队的修改、发 PR、预检命令的红绿灯、清理失败的重试没做 |
 | 7.7 | 任务详情与执行记录 | `tasks/task-detail-sheet`、`task-transcript-dialog` | `work_task_get`、`work_task_events` | — | — | 进行中。右侧详情：状态、智能体、文件夹、分支、任务描述、智能体最后说的话、出错原因；「查看会话」打开任务的会话。执行记录（事件时间线）、token 用量没做 |
 | 7.8 | 自动化：列表、编辑、cron、模板、立即运行、运行记录 | `automations/` | `automation_*` 11 个 | `automation://changed` | cron 编辑器 | 进行中。侧栏底部「自动化」一页：列表、新建和编辑（名称、提示词、智能体、文件夹、手动或按计划、cron 和三个预设、下次运行时间的预览、是否每次新建 worktree）、立即运行、取消运行、运行历史、打开某次运行的会话、启用停用、删除（先确认）。模板、计划生成器、每个智能体的模式和配置项、指定分支、「任务入队」动作、按文件夹筛选没做 |
-| 7.9 | 在对话里创建自动化和任务 | `message/codeg-mcp-tool-card` | `*_chat_authoring_settings` | `chat-authoring-settings://changed` | — | 未开始 |
+| 7.9 | 在对话里创建自动化和任务 | `message/codeg-mcp-tool-card` | `*_chat_authoring_settings` | `chat-authoring-settings://changed` | — | 完成。设置页「会话内工具」多了「创建自动化」「创建待办任务」两个开关（默认关）；打开后 agent 调用这两个工具时，对话里各显示成一行卡片。建出来的东西在「自动化」「待办任务」页里 |
 
 ## 8. Forge 集成
 

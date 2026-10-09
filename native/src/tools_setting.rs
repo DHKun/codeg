@@ -31,10 +31,15 @@ pub enum Group {
     Ask,
     /// `get_session_info`.
     Sessions,
+    /// Making an automation out of a conversation: it will start agents
+    /// by itself afterwards.
+    Automations,
+    /// Putting a task on the board from a conversation.
+    Taskboard,
 }
 
 impl Group {
-    pub const ALL: [Group; 4] = [Group::Delegation, Group::Feedback, Group::Ask, Group::Sessions];
+    pub const ALL: [Group; 6] = [Group::Delegation, Group::Feedback, Group::Ask, Group::Sessions, Group::Automations, Group::Taskboard];
 
     /// The name of the group in the catalog's `AgentTools` section.
     fn key(self) -> &'static str {
@@ -43,6 +48,8 @@ impl Group {
             Group::Feedback => "feedback",
             Group::Ask => "ask",
             Group::Sessions => "sessions",
+            Group::Automations => "automations",
+            Group::Taskboard => "taskboard",
         }
     }
 
@@ -58,6 +65,8 @@ pub struct ToolGroups {
     pub feedback: bool,
     pub ask: bool,
     pub sessions: bool,
+    pub automations: bool,
+    pub taskboard: bool,
 }
 
 impl ToolGroups {
@@ -67,6 +76,8 @@ impl ToolGroups {
             Group::Feedback => self.feedback,
             Group::Ask => self.ask,
             Group::Sessions => self.sessions,
+            Group::Automations => self.automations,
+            Group::Taskboard => self.taskboard,
         }
     }
 
@@ -76,6 +87,8 @@ impl ToolGroups {
             Group::Feedback => self.feedback = on,
             Group::Ask => self.ask = on,
             Group::Sessions => self.sessions = on,
+            Group::Automations => self.automations = on,
+            Group::Taskboard => self.taskboard = on,
         }
     }
 }
@@ -200,6 +213,10 @@ mod tests {
         let mut groups = ToolGroups { ask: true, sessions: true, ..Default::default() };
         groups.set(Group::Feedback, true);
         groups.set(Group::Ask, false);
-        assert_eq!(Group::ALL.map(|group| groups.is_on(group)), [false, true, false, true]);
+        assert_eq!(Group::ALL.map(|group| groups.is_on(group)), [false, true, false, true, false, false]);
+        // The two that let an agent make things that outlast the conversation.
+        assert_eq!(Group::parse("automations"), Some(Group::Automations));
+        groups.set(Group::Taskboard, true);
+        assert!(groups.taskboard && !groups.automations);
     }
 }
