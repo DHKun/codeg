@@ -347,6 +347,10 @@ pub struct Shell {
     /// A repository is being asked for, to clone: the form under the
     /// sidebar's header.
     cloning: Option<Cloning>,
+    /// The commands kept for a folder, and which folder: `(id, name, command line)`.
+    commands: (Option<i32>, Vec<(i32, String, String)>),
+    /// A command is being added: the boxes for its name and what it runs.
+    adding_command: Option<(Entity<InputState>, Entity<InputState>)>,
     quick_view: Option<Entity<crate::quick::QuickView>>,
     logs_view: Option<Entity<crate::logs::LogsView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
@@ -494,6 +498,8 @@ impl Shell {
             usage_view: None,
             section: Section::General,
             cloning: None,
+            commands: (None, Vec::new()),
+            adding_command: None,
             quick_view: None,
             logs_view: None,
             mcp_view: None,
@@ -1335,6 +1341,7 @@ impl Shell {
         self.fill_front_tab_soon(cx);
         self.save_tabs(cx);
         self.sync_side(false, cx);
+        self.sync_commands(false, cx);
         cx.notify();
     }
 
@@ -1678,6 +1685,154 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    // ---- a folder's commands ----------------------------------------------
+
+    /// The commands kept for the folder in front: `(name, command line)`.
+    pub fn folder_commands(&self) -> Vec<(String, String)> {
+        self.commands.1.iter().map(|(_, name, command)| (name.clone(), command.clone())).collect()
+    }
+
+    /// Read the commands of the folder in front, when it is another folder
+    /// than the one they were last read for, or when told they changed.
+    fn sync_commands(&mut self, changed: bool, cx: &mut Context<Self>) {
+        let folder = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
+        if folder == self.commands.0 && !changed {
+            return;
+        }
+        self.commands = (folder, Vec::new());
+        let (Some(core), Some(folder)) = (self.core.clone(), folder) else {
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let core = core.clone();
+                async move { core.folder_commands(folder).await }
+            });
+            let Ok(Ok(commands)) = read.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.commands.0 == Some(folder) {
+                    tracing::info!("[native] folder commands={}", commands.len());
+                    this.commands.1 = commands;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Run one of the folder's commands: in a terminal of its own, started
+    /// in the folder.
+    pub fn run_command(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.run_command_in(index, None, cx);
+    }
+
+    /// The same, in a shell other than the user's own when one is named.
+    pub fn run_command_in(&mut self, index: usize, shell: Option<String>, cx: &mut Context<Self>) {
+        let Some((_, _, command)) = self.commands.1.get(index).cloned() else { return };
+        let Some(directory) = self.front_directory() else { return };
+        let before = self.terminals.len();
+        self.new_terminal_in(directory, shell, cx);
+        if self.terminals.len() > before {
+            if let Some(terminal) = self.terminals.last() {
+                // Typed, as from the keyboard: the shell reads it when it is up.
+                terminal.update(cx, |terminal, _| terminal.type_text(&format!("{command}\r")));
+            }
+        }
+    }
+
+    /// Show the boxes a command is added with, or put them away.
+    pub fn toggle_adding_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adding_command.take().is_some() || self.commands.0.is_none() {
+            cx.notify();
+            return;
+        }
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(self.t("Folder.commandDropdown.manageDialog.nameLabel")));
+        let command = cx.new(|cx| InputState::new(window, cx).placeholder(self.t("Folder.commandDropdown.manageDialog.commandLabel")));
+        name.update(cx, |state, cx| state.focus(window, cx));
+        cx.subscribe(&command, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.add_command(cx);
+            }
+        })
+        .detach();
+        self.adding_command = Some((name, command));
+        cx.notify();
+    }
+
+    pub fn is_adding_command(&self) -> bool {
+        self.adding_command.is_some()
+    }
+
+    /// Keep what the boxes hold as a command of the folder in front. A
+    /// command with nothing to run is not kept; one with no name is named
+    /// after what it runs.
+    pub fn add_command(&mut self, cx: &mut Context<Self>) {
+        let (Some((name, command)), Some(folder), Some(core)) = (self.adding_command.take(), self.commands.0, self.core.clone()) else { return };
+        let (name, command) = (name.read(cx).value().trim().to_string(), command.read(cx).value().trim().to_string());
+        if command.is_empty() {
+            cx.notify();
+            return;
+        }
+        let name = if name.is_empty() { command.clone() } else { name };
+        self.change_commands(cx, move || async move { core.add_folder_command(folder, name, command).await });
+    }
+
+    /// Forget one of the folder's commands.
+    pub fn delete_command(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (Some((id, ..)), Some(core)) = (self.commands.1.get(index).cloned(), self.core.clone()) else { return };
+        self.change_commands(cx, move || async move { core.delete_folder_command(id).await });
+    }
+
+    fn change_commands<F>(&mut self, cx: &mut Context<Self>, run: impl FnOnce() -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let Some(core) = self.core.clone() else { return };
+        let done = core.spawn(run());
+        cx.spawn(async move |this, cx| {
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.notice = Some(format!("{}: {error}", this.t("Folder.commandDropdown.manageDialog.saveFailed")).into());
+                }
+                this.sync_commands(true, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Over the status bar while a command is being added.
+    fn render_adding_command(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (name, command) = self.adding_command.as_ref()?;
+        Some(
+            h_flex()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(self.t("Folder.commandDropdown.addCommand")))
+                .child(div().id("command-name").test_support().w_40().child(Input::new(name).small()))
+                .child(div().id("command-line").test_support().flex_1().min_w_0().child(Input::new(command).small()))
+                .child(div().id("command-save").test_support().child(
+                    Button::new("command-save-button")
+                        .primary()
+                        .xsmall()
+                        .label(self.t("Folder.conversationCard.save"))
+                        .on_click(cx.listener(|this, _, _, cx| this.add_command(cx))),
+                ))
+                .child(Button::new("command-cancel").ghost().xsmall().label(self.t("Folder.conversationCard.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                    this.adding_command = None;
+                    cx.notify();
+                })))
+                .into_any_element(),
+        )
     }
 
     /// Start a conversation that belongs to no folder, with `agent` or the
@@ -2453,6 +2608,7 @@ impl Shell {
             DevCommand::FileRender => "file-render",
             DevCommand::Log => "log",
             DevCommand::Details => "details",
+            DevCommand::FolderCommand { .. } => "command",
             DevCommand::Usage(_) => "usage",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -2638,6 +2794,22 @@ impl Shell {
                 }
             }
             DevCommand::OpenFolder(path) => self.open_folder(path, cx),
+            DevCommand::FolderCommand { run: Some(index), shell, .. } => self.run_command_in(index, shell, cx),
+            DevCommand::FolderCommand { name, line: Some(line), .. } => {
+                if let (Some(folder), Some(core)) = (self.commands.0, self.core.clone()) {
+                    let name = name.unwrap_or_else(|| line.clone());
+                    self.change_commands(cx, move || async move { core.add_folder_command(folder, name, line).await });
+                }
+            }
+            DevCommand::FolderCommand { .. } => {
+                let window = self.window;
+                cx.spawn(async move |this, cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.toggle_adding_command(window, cx));
+                    });
+                })
+                .detach();
+            }
             DevCommand::Terminal(None) => self.toggle_terminal(cx),
             DevCommand::Terminal(shell) => self.new_terminal(shell, cx),
             DevCommand::CloseTerminal(index) => self.close_terminal(index, cx),
@@ -3685,6 +3857,58 @@ impl Shell {
             .child(state)
             .children(self.notice.clone())
             .child(div().flex_1())
+            // The commands kept for the folder in front, to run in a terminal there.
+            .when(self.commands.0.is_some(), |bar| {
+                let shell = cx.entity().downgrade();
+                let commands = self.commands.1.clone();
+                let (add, manage, delete) = (
+                    self.t("Folder.commandDropdown.addCommand"),
+                    self.t("Folder.commandDropdown.manageDialog.title"),
+                    self.t("Folder.conversationCard.delete"),
+                );
+                bar.child(div().id("folder-commands").test_support().child(
+                    Button::new("folder-commands-button")
+                        .ghost()
+                        .xsmall()
+                        .label(self.t("Folder.commandDropdown.manageDialog.commandLabel"))
+                        .dropdown_menu(move |mut menu, window, cx| {
+                            for (index, (_, name, _)) in commands.iter().enumerate() {
+                                let shell = shell.clone();
+                                menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                                    let _ = shell.update(cx, |this, cx| this.run_command(index, cx));
+                                }));
+                            }
+                            if !commands.is_empty() {
+                                menu = menu.separator();
+                            }
+                            let to_add = shell.clone();
+                            menu = menu.item(PopupMenuItem::new(add.clone()).on_click(move |_, window, cx| {
+                                // Once the menu has closed: it takes the focus back as it goes.
+                                let shell = to_add.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = shell.update(cx, |this, cx| {
+                                        if !this.is_adding_command() {
+                                            this.toggle_adding_command(window, cx);
+                                        }
+                                    });
+                                });
+                            }));
+                            if commands.is_empty() {
+                                return menu;
+                            }
+                            let (to_delete, listed, delete) = (shell.clone(), commands.clone(), delete.clone());
+                            menu.submenu(manage.clone(), window, cx, move |mut menu, _, _| {
+                                for (index, (_, name, _)) in listed.iter().enumerate() {
+                                    let shell = to_delete.clone();
+                                    menu = menu.item(PopupMenuItem::new(format!("{delete} · {name}")).on_click(move |_, _, cx| {
+                                        let _ = shell.update(cx, |this, cx| this.delete_command(index, cx));
+                                    }));
+                                }
+                                menu
+                            })
+                        }),
+                ))
+            })
             .child(
                 div().id("changes-toggle").test_support().child(
                     Button::new("changes-toggle-button")
@@ -3800,6 +4024,7 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .children(self.render_closing(cx))
             .child(div().flex_1().min_h_0().child(body))
+            .children(self.render_adding_command(cx))
             .child(self.render_status_bar(cx))
             .children(self.render_palette(cx))
     }
@@ -5996,6 +6221,116 @@ mod tests {
         // Opened again, it is back with what it had.
         shell.update(cx, |shell, cx| shell.open_folder(one.clone(), cx));
         until(cx, &shell, "the folder back", |shell| !shell.sidebar.closed.contains(&folders[0]) && shell.listed_conversations() == [kept]);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// A folder keeps commands of its own: one is added from the bar over
+    /// the status line, run in a terminal that starts in the folder, and
+    /// forgotten again. Another folder has none of them.
+    #[gpui_kit::test]
+    fn a_folders_command_is_added_run_in_a_terminal_there_and_deleted(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let (one, other) = (dir.path().join("仓库"), dir.path().join("other"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let folders = runtime.block_on(async {
+            let mut folders = Vec::new();
+            for path in [&one, &other] {
+                folders.push(folder_service::add_folder(&core.state.db.conn, path.to_str().unwrap()).await.unwrap().id);
+            }
+            folders
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the folders", |shell| shell.sidebar.folders.len() == 2);
+
+        // No folder in front, nothing to keep a command for.
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_adding_command(window, cx));
+        })
+        .unwrap();
+        assert!(!shell.update(cx, |shell, _| shell.is_adding_command()));
+
+        shell.update(cx, |shell, cx| shell.new_conversation(folders[0], None, cx));
+        until(cx, &shell, "the folder in front", |shell| shell.commands.0 == Some(folders[0]));
+        assert!(shell.update(cx, |shell, _| shell.folder_commands().is_empty()));
+
+        // Its name, then what it runs, and Enter keeps it.
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_adding_command(window, cx));
+            window.render_frame(cx);
+            window.input("在哪", cx);
+            window.click("command-line", cx);
+            window.input("echo at-$(basename \"$PWD\")-$((2+3))", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the command", |shell| shell.folder_commands().len() == 1);
+        assert_eq!(shell.update(cx, |shell, _| shell.folder_commands()), [("在哪".to_string(), "echo at-$(basename \"$PWD\")-$((2+3))".to_string())]);
+        assert!(!shell.update(cx, |shell, _| shell.is_adding_command()), "the bar goes once it is kept");
+
+        // One with no name is named after what it runs; one that runs nothing is not kept.
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_adding_command(window, cx));
+            window.render_frame(cx);
+            window.click("command-line", cx);
+            window.input("true", cx);
+            window.render_frame(cx);
+            window.click("command-save", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the second command", |shell| shell.folder_commands().len() == 2);
+        assert_eq!(shell.update(cx, |shell, _| shell.folder_commands()[1].clone()), ("true".to_string(), "true".to_string()));
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.toggle_adding_command(window, cx);
+                shell.add_command(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shell.update(cx, |shell, _| (shell.is_adding_command(), shell.folder_commands().len())), (false, 2));
+
+        // Run: a terminal of its own, in the folder, with the command typed into it.
+        shell.update(cx, |shell, cx| shell.run_command_in(0, Some("/bin/sh".into()), cx));
+        let terminal = shell.update(cx, |shell, _| {
+            assert_eq!(shell.terminals.len(), 1);
+            shell.terminals[0].clone()
+        });
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.title()).as_ref(), "仓库");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = terminal.update(cx, |terminal, _| terminal.snapshot());
+            if (0..snapshot.rows).any(|row| snapshot.row_text(row) == "at-仓库-5") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the command did not run in the folder");
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.update(cx, |shell, cx| shell.close_terminal(0, cx));
+        drop(terminal);
+
+        // The other folder has none; back in the first they are as they were.
+        shell.update(cx, |shell, cx| shell.new_conversation(folders[1], None, cx));
+        until(cx, &shell, "the other folder in front", |shell| shell.commands.0 == Some(folders[1]));
+        cx.run_until_parked();
+        assert!(shell.update(cx, |shell, _| shell.folder_commands().is_empty()));
+        shell.update(cx, |shell, cx| shell.activate_tab(0, cx));
+        until(cx, &shell, "the first folder's commands", |shell| shell.folder_commands().len() == 2);
+
+        // Forgotten: gone from the list and from what is stored.
+        shell.update(cx, |shell, cx| shell.delete_command(0, cx));
+        until(cx, &shell, "the command to go", |shell| shell.folder_commands().len() == 1);
+        assert_eq!(shell.update(cx, |shell, _| shell.folder_commands()[0].0.clone()), "true");
+        let stored = runtime.block_on(core.folder_commands(folders[0])).unwrap();
+        assert_eq!(stored.iter().map(|(_, name, _)| name.as_str()).collect::<Vec<_>>(), ["true"]);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

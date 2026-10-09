@@ -104,6 +104,11 @@ pub enum DevCommand {
     Log,
     /// Show or hide what is known about the conversation in front.
     Details,
+    /// The commands of the folder in front: with a line, keep it as one
+    /// (under the name, when one is given); with a place, run the one
+    /// there (in the shell named, when one is); with neither, show or put
+    /// away the boxes a command is added with.
+    FolderCommand { name: Option<String>, line: Option<String>, run: Option<usize>, shell: Option<String> },
     /// The usage page: shown or hidden; or, with it up, the agents'
     /// records counted (`count`), or another range looked at (`all`, or a
     /// number of days).
@@ -181,6 +186,12 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         }),
         "log" => Some(DevCommand::Log),
         "details" => Some(DevCommand::Details),
+        "command" => Some(DevCommand::FolderCommand {
+            name: value("name"),
+            line: value("line"),
+            run: value("run").and_then(|run| run.parse().ok()),
+            shell: value("shell"),
+        }),
         "usage" => Some(DevCommand::Usage(value("do"))),
         "commit" => Some(DevCommand::Commit {
             index: value("index").and_then(|index| index.parse().ok()).unwrap_or(0),
@@ -295,6 +306,15 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/commit?file=1"), Some(DevCommand::Commit { index: 0, file: Some(1) }));
         assert_eq!(dev_command("codeg://dev/file?path=src%2F%E5%86%85%E9%83%A8"), Some(DevCommand::File("src/内部".into())));
         assert_eq!(dev_command("codeg://dev/file"), None);
+        assert_eq!(dev_command("codeg://dev/command"), Some(DevCommand::FolderCommand { name: None, line: None, run: None, shell: None }));
+        assert_eq!(
+            dev_command("codeg://dev/command?name=%E6%9E%84%E5%BB%BA&line=make%20all"),
+            Some(DevCommand::FolderCommand { name: Some("构建".into()), line: Some("make all".into()), run: None, shell: None })
+        );
+        assert_eq!(
+            dev_command("codeg://dev/command?run=1&shell=%2Fbin%2Fsh"),
+            Some(DevCommand::FolderCommand { name: None, line: None, run: Some(1), shell: Some("/bin/sh".into()) })
+        );
         assert_eq!(dev_command("codeg://dev/terminal"), Some(DevCommand::Terminal(None)));
         assert_eq!(dev_command("codeg://dev/terminal?shell=%2Fbin%2Fsh"), Some(DevCommand::Terminal(Some("/bin/sh".into()))));
         // A carriage return is how Enter is typed.

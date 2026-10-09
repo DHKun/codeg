@@ -1372,6 +1372,26 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// The commands kept for a folder, to be run in a terminal there:
+    /// `(id, name, command line)`, in their own order.
+    pub async fn folder_commands(&self, folder: i32) -> Result<Vec<(i32, String, String)>, String> {
+        codeg_lib::db::service::folder_command_service::list_by_folder(&self.state.db.conn, folder)
+            .await
+            .map(|commands| commands.into_iter().map(|command| (command.id, command.name, command.command)).collect())
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn add_folder_command(&self, folder: i32, name: String, command: String) -> Result<(), String> {
+        codeg_lib::db::service::folder_command_service::create(&self.state.db.conn, folder, &name, &command)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn delete_folder_command(&self, id: i32) -> Result<(), String> {
+        codeg_lib::db::service::folder_command_service::delete(&self.state.db.conn, id).await.map_err(|error| error.to_string())
+    }
+
     /// Start a conversation that belongs to no folder: the core gives it a
     /// directory of its own to work in, and a hidden folder row for that.
     /// Returns the conversation's id.

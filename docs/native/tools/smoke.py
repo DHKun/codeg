@@ -1017,7 +1017,9 @@ def check_files() -> dict:
     (folder / "big.log").write_text("".join(f"{index:06d} 一行日志 a line of log\n" for index in range(40_000)))
     subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(folder)], capture_output=True, text=True, timeout=60, check=False)
 
-    run = Run("files", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=data)
+    # PS1: the prompt of the shell a folder's command runs in says nothing
+    # about the user or the machine.
+    run = Run("files", env=dict(os.environ, CODEG_NATIVE_DEV="1", PS1="$ "), seconds=60, data=data)
     run.wait_for("[native] sidebar folders=")
     run.find_window()
     run.link("codeg://dev/new?folder=1&agent=custom:codeg-missing-agent")
@@ -1069,6 +1071,21 @@ def check_files() -> dict:
     time.sleep(0.3)
     result["children"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
     result["memory_mb"] = run.memory_mb()
+
+    # The folder's own commands: two kept, the boxes another is added
+    # with, and one run in a terminal that starts in the folder.
+    for name, line in (("构建", "echo built-in-$(basename \"$PWD\")"), ("测试", "echo tested")):
+        run.link("codeg://dev/command?name=" + urllib.parse.quote(name, safe="") + "&line=" + urllib.parse.quote(line, safe=""))
+        time.sleep(0.4)
+    result["commands_kept"] = run.wait_for("[native] folder commands=2", 5)
+    run.link("codeg://dev/command")
+    time.sleep(0.6)
+    run.screenshot("5-folder-commands.png", shots)
+    run.link("codeg://dev/command")
+    run.link("codeg://dev/command?run=0&shell=" + urllib.parse.quote("/bin/sh", safe=""))
+    time.sleep(1.5)
+    run.screenshot("5-folder-command-run.png", shots)
+    result["children_with_the_command_run"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
     run.stop()
     return result
 
