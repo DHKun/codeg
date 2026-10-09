@@ -31,7 +31,7 @@ tauri-runtime = [
     "dep:tauri-plugin-deep-link",
     "dep:tauri-plugin-autostart",
     "dep:tauri-plugin-global-shortcut",
-    "dep:keyring",
+    "os-keyring",
     # `src/browser` is compiled under this feature and reaches WebKitGTK
     # directly on Linux. These three exist only on Linux targets; naming them
     # here is a no-op everywhere else.
@@ -39,6 +39,13 @@ tauri-runtime = [
     "dep:gtk",
     "dep:javascriptcore-rs",
 ]
+# Tokens in the operating system's keyring (see `src/keyring_store.rs`) rather
+# than in a file in the data directory. The desktop app has always kept them
+# there; this names it apart from the desktop app so that the native shell in
+# `native/` can ask for the same store, and so find the tokens the desktop app
+# saved. Every build that had it before still has it, and none that did not
+# gains it.
+os-keyring = ["dep:keyring"]
 # Exposes test scaffolding (`AppState::new_for_test`, `EventEmitter::test_web_only`,
 # `ConnectionManager::insert_test_connection`, parser `with_base_dir`, the
 # `db::test_helpers` module) for integration tests in `tests/*.rs`. Without
