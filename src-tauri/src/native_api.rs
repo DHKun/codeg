@@ -227,6 +227,33 @@ pub async fn set_terminal_settings(
     system_settings::set_system_terminal_settings_core(conn, &config, emitter, settings).await
 }
 
+/// `commands::system_settings::load_system_proxy_settings`: the proxy the
+/// app's requests and the agents it starts go through, as stored.
+pub async fn load_proxy_settings(
+    conn: &DatabaseConnection,
+) -> Result<crate::models::system::SystemProxySettings, crate::app_error::AppCommandError> {
+    system_settings::load_system_proxy_settings(conn).await
+}
+
+/// Store the proxy settings and put them into this process's environment,
+/// the way the web handler `update_system_proxy_settings` does: checked and
+/// given an explicit scheme first, so that what is stored, what is shown
+/// back and what a child process inherits are the same string.
+pub async fn set_proxy_settings(
+    conn: &DatabaseConnection,
+    settings: crate::models::system::SystemProxySettings,
+) -> Result<crate::models::system::SystemProxySettings, crate::app_error::AppCommandError> {
+    use crate::app_error::AppCommandError;
+    let settings = system_settings::normalize_proxy_settings(settings)?;
+    let serialized = serde_json::to_string(&settings)
+        .map_err(|e| AppCommandError::invalid_input("Failed to serialize proxy settings").with_detail(e.to_string()))?;
+    crate::db::service::app_metadata_service::upsert_value(conn, system_settings::SYSTEM_PROXY_SETTINGS_KEY, &serialized)
+        .await
+        .map_err(AppCommandError::from)?;
+    crate::network::proxy::apply_system_proxy_settings(&settings)?;
+    Ok(settings)
+}
+
 /// `commands::system_settings::resolve_effective_shell`: what a terminal
 /// opened with this stored choice would start.
 pub fn effective_terminal_shell(default_shell: Option<&str>) -> String {
