@@ -58,6 +58,9 @@ pub struct TerminalView {
     grid: Option<(Point<Pixels>, Pixels, Pixels)>,
     /// The left button is down and what it started is being dragged on.
     selecting: bool,
+    /// The web address under the pointer while Ctrl is held: its row and
+    /// columns, to draw it as something that can be clicked.
+    link: Option<(usize, Range<usize>)>,
     /// The count of the last piece of output taken in.
     seen: u64,
     exited: bool,
@@ -125,6 +128,7 @@ impl TerminalView {
             cursor_bounds: None,
             grid: None,
             selecting: false,
+            link: None,
             seen: 0,
             exited: false,
             _pump: pump,
@@ -145,6 +149,7 @@ impl TerminalView {
             cursor_bounds: None,
             grid: None,
             selecting: false,
+            link: None,
             seen: 0,
             exited: true,
             _pump: Task::ready(()),
@@ -264,6 +269,14 @@ impl TerminalView {
     fn on_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         let Some((col, row, right)) = self.cell_at(event.position) else { return };
+        // With Ctrl, a web address is opened and nothing is selected.
+        if event.modifiers.control && !event.modifiers.shift {
+            if let Some((address, _)) = self.screen.snapshot().link_at(col, row) {
+                tracing::info!("[native] terminal link opened");
+                cx.open_url(&address);
+                return;
+            }
+        }
         if event.modifiers.shift && self.screen.selected_text().is_some() {
             self.screen.select_to(col, row, right);
         } else {
@@ -279,6 +292,15 @@ impl TerminalView {
     }
 
     fn on_drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // With Ctrl held and nothing pressed: is there an address here to click?
+        let link = match (event.modifiers.control && event.pressed_button.is_none(), self.cell_at(event.position)) {
+            (true, Some((col, row, _))) => self.screen.snapshot().link_at(col, row).map(|(_, columns)| (row, columns)),
+            _ => None,
+        };
+        if link != self.link {
+            self.link = link;
+            cx.notify();
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -466,18 +488,29 @@ fn metrics(chosen: TerminalFont, window: &Window) -> Metrics {
     Metrics { cell_width, line_height: px(line_height_for(chosen.size)), font, size }
 }
 
+/// What is drawn over the grid's own cells.
+struct Over {
+    /// Text the input method is still composing, at the cursor.
+    marked: String,
+    /// The terminal has the keyboard: the cursor is a block.
+    focused: bool,
+    /// A web address a click would open: its row and columns.
+    link: Option<(usize, Range<usize>)>,
+}
+
 /// Draw the grid. Runs of narrow cells with the same style are shaped
 /// together; every double-width character is placed on its own so it lands
 /// on its cell whatever advance the fallback font reports.
 fn paint_grid(
     snapshot: &Snapshot,
-    marked: &str,
-    focused: bool,
+    over: &Over,
     bounds: Bounds<Pixels>,
     metrics: &Metrics,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Bounds<Pixels>> {
+    let Over { marked, focused, link } = over;
+    let focused = *focused;
     let cell = |col: usize, row: usize| {
         point(bounds.origin.x + metrics.cell_width * col as f32, bounds.origin.y + metrics.line_height * row as f32)
     };
@@ -560,6 +593,12 @@ fn paint_grid(
         }
     }
 
+    // An address that a click would open: a line under it.
+    if let Some((row, columns)) = link {
+        let under = point(cell(columns.start, *row).x, cell(columns.start, *row).y + metrics.line_height - px(2.));
+        window.paint_quad(fill(Bounds::new(under, size(metrics.cell_width * columns.len() as f32, px(1.))), colour(term::DEFAULT_FG)));
+    }
+
     let (col, row) = snapshot.cursor?;
     let cursor = Bounds::new(cell(col, row), size(metrics.cell_width, metrics.line_height));
     // A block while the terminal has the keyboard, an outline otherwise.
@@ -591,7 +630,7 @@ impl Render for TerminalView {
         let focus = self.focus.clone();
         let focused = self.focus.is_focused(window);
         let snapshot = self.screen.snapshot();
-        let marked = self.marked.clone();
+        let over = Over { marked: self.marked.clone(), focused, link: self.link.clone() };
         let chosen = TerminalFont::current(cx);
 
         div()
@@ -615,7 +654,7 @@ impl Render for TerminalView {
                     move |bounds, metrics, window, cx| {
                         let cols = (bounds.size.width / metrics.cell_width).floor().max(2.0) as usize;
                         let rows = (bounds.size.height / metrics.line_height).floor().max(1.0) as usize;
-                        let cursor = paint_grid(&snapshot, &marked, focused, bounds, &metrics, window, cx);
+                        let cursor = paint_grid(&snapshot, &over, bounds, &metrics, window, cx);
                         view.update(cx, |this, cx| {
                             // The shell is told its size; the screen follows at once.
                             if this.screen.size() != (cols, rows) {

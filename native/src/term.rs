@@ -82,6 +82,51 @@ impl Snapshot {
         &self.cells[row * self.cols..(row + 1) * self.cols]
     }
 
+    /// The web address written across the cell at `col`, with the columns
+    /// it runs over: what a click with Ctrl held on that cell opens.
+    ///
+    /// On one row only: an address the program broke over two lines is
+    /// two pieces to this, and neither is found.
+    pub fn link_at(&self, col: usize, row: usize) -> Option<(String, std::ops::Range<usize>)> {
+        if row >= self.rows {
+            return None;
+        }
+        // The row's characters, each with the column it starts in.
+        let cells: Vec<(usize, char)> =
+            self.row(row).iter().enumerate().filter(|(_, cell)| !cell.spacer).map(|(col, cell)| (col, cell.ch)).collect();
+        let text: String = cells.iter().map(|(_, ch)| *ch).collect();
+        let chars: Vec<char> = text.chars().collect();
+        let mut from = 0;
+        while from < chars.len() {
+            let rest: String = chars[from..].iter().collect();
+            let Some(found) = ["https://", "http://"].iter().filter_map(|scheme| rest.find(scheme)).min() else { break };
+            let start = from + rest[..found].chars().count();
+            // To the first thing an address does not hold.
+            let mut end = start;
+            while end < chars.len() && !chars[end].is_whitespace() && !matches!(chars[end], '"' | '\'' | '<' | '>' | '`' | '|') {
+                end += 1;
+            }
+            // What ends a sentence, or closes a bracket the address did not open, is not part of it.
+            while end > start {
+                let last = chars[end - 1];
+                let unopened = |open: char, close: char| last == close && !chars[start..end - 1].contains(&open);
+                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') || unopened('(', ')') || unopened('[', ']') || unopened('{', '}') {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let (first, after) = (cells[start].0, cells.get(end).map_or(self.cols, |(col, _)| *col));
+            let address: String = chars[start..end].iter().collect();
+            // More than the scheme, and the cell asked about is on it.
+            if address.len() > "https://".len() && (first..after).contains(&col) {
+                return Some((address, first..after));
+            }
+            from = end.max(start + 1);
+        }
+        None
+    }
+
     /// The row's text, for assertions.
     pub fn row_text(&self, row: usize) -> String {
         self.row(row).iter().filter(|cell| !cell.spacer).map(|cell| cell.ch).collect::<String>().trim_end().to_string()
@@ -484,6 +529,28 @@ mod tests {
         screen.scroll_to_bottom();
         assert_eq!(screen.selected_text().as_deref(), Some("line 6\n"));
         assert!(screen.snapshot().cells.iter().all(|cell| !cell.selected));
+    }
+
+    #[test]
+    fn a_web_address_is_found_under_a_cell_and_nothing_else_is() {
+        let mut screen = Emulator::new(80, 4);
+        screen.feed("见 https://example.com/a?b=1, 或者 (http://localhost:3000/路径).\r\n".as_bytes());
+        screen.feed("没有地址 https:// 也没有 ftp://x.y\r\n".as_bytes());
+        let snapshot = screen.snapshot();
+        // "见 " is three columns: the address starts in the fourth.
+        assert_eq!(snapshot.link_at(2, 0), None);
+        let (address, columns) = snapshot.link_at(3, 0).expect("the first address");
+        assert_eq!((address.as_str(), columns.clone()), ("https://example.com/a?b=1", 3..28), "the comma after it is not part of it");
+        assert_eq!(snapshot.link_at(27, 0).map(|(address, _)| address).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(snapshot.link_at(28, 0), None, "the comma");
+        // The second is in brackets, and has wide characters in it.
+        let second = (0..80).find_map(|col| snapshot.link_at(col, 0).filter(|(address, _)| address.starts_with("http://l")));
+        let (address, columns) = second.expect("the second address");
+        assert_eq!(address, "http://localhost:3000/路径");
+        assert_eq!(columns.len(), "http://localhost:3000/".len() + 4, "two wide characters are four columns");
+        // A scheme with nothing after it, and one that is not the web's.
+        assert!((0..80).all(|col| snapshot.link_at(col, 1).is_none()));
+        assert_eq!(snapshot.link_at(0, 9), None);
     }
 
     #[test]

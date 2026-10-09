@@ -3651,6 +3651,33 @@ mod tests {
         .unwrap();
         assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()), None);
 
+        // A web address on screen is opened by a click with Ctrl held, and
+        // the click selects nothing.
+        terminal.update(cx, |terminal, _| terminal.type_text("echo 见 https://example.com/x?y=1\r"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let row = loop {
+            let snapshot = terminal.update(cx, |terminal, _| terminal.snapshot());
+            if let Some(row) = (0..snapshot.rows).find(|row| snapshot.row_text(*row) == "见 https://example.com/x?y=1") {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "the address never came up");
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        let on_address = terminal.update(cx, |terminal, _| terminal.cell_bounds(8, row)).expect("the grid is drawn");
+        cx.update_window(window, |_, window, cx| {
+            let position = point(on_address.origin.x + on_address.size.width * 0.5, on_address.origin.y + on_address.size.height * 0.5);
+            let modifiers = gpui_kit::Modifiers { control: true, ..Default::default() };
+            let down = gpui_kit::MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false };
+            window.dispatch_event(down.to_platform_input(), cx);
+            window.dispatch_event(gpui_kit::MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }.to_platform_input(), cx);
+        })
+        .unwrap();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/x?y=1"));
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()), None);
+
         // The shell is told to go: its tab goes with it, and the panel.
         terminal.update(cx, |terminal, _| terminal.type_text("exit\r"));
         until(cx, &shell, "the terminal to close", |shell| shell.terminals.is_empty());
