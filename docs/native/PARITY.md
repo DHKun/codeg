@@ -142,7 +142,7 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 2.1 | 侧栏会话列表，按文件夹和分组聚合 | `conversations/sidebar-conversation-list`、`sidebar-conversation-grouping` | `get_sidebar_data`、`list_all_conversations` | `conversation://changed`、`conversations://bulk-changed` | 虚拟列表 | 进行中。按文件夹聚合，空文件夹也显示，置顶区在最上面；没有文件夹分组、聊天区 |
+| 2.1 | 侧栏会话列表，按文件夹和分组聚合 | `conversations/sidebar-conversation-list`、`sidebar-conversation-grouping` | `get_sidebar_data`、`list_all_conversations` | `conversation://changed`、`conversations://bulk-changed` | 虚拟列表 | 进行中。按文件夹聚合，空文件夹也显示，置顶区在最上面，其下是「聊天」一节；没有文件夹分组 |
 | 2.2 | 运行状态点、悬停详情 | `conversations/conversation-status-dot`、`sidebar-conversation-hover-details` | — | `conversation://changed` | 悬浮卡片 | 进行中。侧栏状态点三种颜色；标签上有「进行中」「等你处理」的圆点；没有悬停详情 |
 | 2.3 | 搜索会话 | `conversations/search-command-dialog` | `list_conversations` | — | 命令面板式弹窗 | 完成。按标题搜索，不分大小写，即打即出；没有按状态、agent、标签筛选 |
 | 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 完成。「导入本地会话」打开一页：扫描、按文件夹分组、勾选（全选、清空、按文件夹）、导入所选、已删除的可恢复、导入后重新扫描。按 agent 筛选、搜索标题没做 |
@@ -151,7 +151,7 @@
 | 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 进行中。新建标签、给会话贴和撕、行上的色点、按一个标签筛选、删除标签。改名改色、排序、多标签筛选、文件夹专属标签、分支标签没做 |
 | 2.8 | 会话详情面板 | `conversations/conversation-detail-panel`、`session-details-content` | `acp_get_session_snapshot_by_conversation` | — | — | 完成。右侧「会话详情」面板：元信息、Token 用量、时长，点一行复制。旧版的详情是弹出层，这里放在侧面板里 |
 | 2.9 | 子会话（委托产生的） | `message/sub-agent-session-dialog`、`subagent-session-button` | `list_child_conversations` | — | — | 进行中。子会话不进列表，从父会话里子 agent 的卡片打开成普通标签页。侧栏里展开子会话的做法没做 |
-| 2.10 | 无文件夹的纯聊天会话 | `chat/` | `create_chat_conversation`、`create_chat_dir` | — | — | 未开始 |
+| 2.10 | 无文件夹的纯聊天会话 | `chat/` | `create_chat_conversation`、`create_chat_dir` | — | — | 进行中。「新建聊天」建一个不属于任何文件夹的会话，列表里归在「聊天」一节。新建时不能选 agent（用排在最前的那个）；点了就建行，不等第一句话 |
 
 ## 3. 工作区与布局
 

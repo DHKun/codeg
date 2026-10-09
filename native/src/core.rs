@@ -1372,6 +1372,16 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// Start a conversation that belongs to no folder: the core gives it a
+    /// directory of its own to work in, and a hidden folder row for that.
+    /// Returns the conversation's id.
+    pub async fn new_chat(&self, agent: AgentType) -> Result<i32, String> {
+        codeg_lib::commands::conversations::create_chat_conversation_core(&self.state.db.conn, &self.state.data_dir, agent, None, None)
+            .await
+            .map(|made| made.conversation_id)
+            .map_err(|error| error.to_string())
+    }
+
     /// Make a tag any conversation can be given. Returns its id.
     pub async fn create_tag(&self, name: String, colour: String) -> Result<i32, String> {
         codeg_lib::commands::conversation_tags::create_conversation_tag_core(&self.state.emitter, &self.state.db, None, name, colour)

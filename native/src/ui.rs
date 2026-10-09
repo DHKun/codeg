@@ -192,6 +192,8 @@ pub enum Go {
     Side(Side),
     Import,
     Usage,
+    /// A new conversation that belongs to no folder.
+    Chat,
     Conversation(i32),
     /// A new conversation in this folder.
     NewIn(i32),
@@ -241,6 +243,8 @@ pub enum Side {
 enum Row {
     /// The heading over the pinned conversations.
     Pinned,
+    /// The heading over the conversations that belong to no folder.
+    Chats,
     Folder { folder: usize, conversations: usize },
     Conversation(usize),
 }
@@ -1150,6 +1154,7 @@ impl Shell {
             line(self.t("Folder.sessionDetails.menuLabel"), None, Go::Side(Side::Details)),
             line(self.t("Folder.conversationCard.importLocalSessions"), None, Go::Import),
             line(self.t("TokenUsage.title"), None, Go::Usage),
+            line(self.t("Folder.sidebar.newChatAction"), None, Go::Chat),
         ]);
         let folders = self
             .sidebar
@@ -1198,6 +1203,7 @@ impl Shell {
                 }
             }
             Some(Go::Import) => self.toggle_import_page(cx),
+            Some(Go::Chat) => self.new_chat(None, cx),
             Some(Go::Usage) => {
                 if self.page != Page::Usage {
                     self.toggle_usage_page(cx);
@@ -1670,6 +1676,32 @@ impl Shell {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Start a conversation that belongs to no folder, with `agent` or the
+    /// first of those offered, and show it.
+    pub fn new_chat(&mut self, agent: Option<AgentType>, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        let agent = agent.or(self.choices.first().copied()).unwrap_or(AgentType::ClaudeCode);
+        cx.spawn(async move |this, cx| {
+            let made = core.spawn({
+                let core = core.clone();
+                async move { core.new_chat(agent).await }
+            });
+            let result = made.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(id) => {
+                    // Shown once the list has its row.
+                    this.pending_open = Some(id);
+                    this.reload_sidebar(cx);
+                }
+                Err(error) => {
+                    this.notice = Some(error.into());
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -2952,6 +2984,24 @@ impl Shell {
                         .text_color(cx.theme().muted_foreground)
                         .child(self.t("Folder.sidebar.sectionPinned"))
                         .into_any_element(),
+                    Row::Chats => h_flex()
+                        .h(rems(ROW_HEIGHT / 16.))
+                        .w_full()
+                        .pl_3()
+                        .pr_1()
+                        .items_center()
+                        .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(self.t("Folder.sidebar.sectionChats")))
+                        .child(
+                            div().id("new-chat").test_support().flex_none().child(
+                                Button::new("new-chat-button")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("+")
+                                    .tooltip(self.t("Folder.sidebar.newChatAction"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.new_chat(None, cx))),
+                            ),
+                        )
+                        .into_any_element(),
                     Row::Folder { folder, conversations } => self.folder_row(index, folder, conversations, cx),
                     Row::Conversation(conversation) => self.conversation_row(index, conversation, cx),
                 })
@@ -3232,13 +3282,17 @@ impl Shell {
             // The rarer ways of getting something into the list.
             .child({
                 let shell = cx.entity().downgrade();
-                let (import, clone) = (
+                let (import, clone, chat) = (
                     self.t(if self.importing { "Folder.sidebar.importing" } else { "Folder.sidebar.importLocalSessions" }),
                     self.t("Folder.cloneDialog.title"),
+                    self.t("Folder.sidebar.newChatAction"),
                 );
                 div().id("sidebar-more").test_support().child(Button::new("sidebar-more-button").ghost().small().label("⋯").dropdown_menu(move |menu, _, _| {
-                    let (to_import, to_clone) = (shell.clone(), shell.clone());
-                    menu.item(PopupMenuItem::new(import.clone()).on_click(move |_, _, cx| {
+                    let (to_import, to_clone, to_chat) = (shell.clone(), shell.clone(), shell.clone());
+                    menu.item(PopupMenuItem::new(chat.clone()).on_click(move |_, _, cx| {
+                        let _ = to_chat.update(cx, |this, cx| this.new_chat(None, cx));
+                    }))
+                    .item(PopupMenuItem::new(import.clone()).on_click(move |_, _, cx| {
                         let _ = to_import.update(cx, |this, cx| this.toggle_import_page(cx));
                     }))
                     .item(PopupMenuItem::new(clone.clone()).on_click(move |_, window, cx| {
@@ -3787,12 +3841,20 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str, tag: Option
         .collect();
     pinned.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].pinned_at));
 
+    // A conversation that belongs to no folder has a hidden folder of its
+    // own behind it; in the list those all stand together.
+    let hidden_folders: HashSet<i32> = sidebar.folders.iter().filter(|folder| folder.kind == FolderKind::Chat).map(|folder| folder.id).collect();
+    let mut chats: Vec<usize> = Vec::new();
     let mut by_folder: HashMap<i32, Vec<usize>> = HashMap::new();
     for (index, conversation) in sidebar.conversations.iter().enumerate() {
         if conversation.parent_id.is_none() && conversation.pinned_at.is_none() && matches(&index) {
-            by_folder.entry(conversation.folder_id).or_default().push(index);
+            match hidden_folders.contains(&conversation.folder_id) {
+                true => chats.push(index),
+                false => by_folder.entry(conversation.folder_id).or_default().push(index),
+            }
         }
     }
+    chats.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
     let mut folders: Vec<usize> = (0..sidebar.folders.len()).collect();
     folders.sort_by_key(|index| std::cmp::Reverse(sidebar.folders[*index].last_opened_at));
 
@@ -3801,14 +3863,17 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str, tag: Option
         rows.push(Row::Pinned);
         rows.extend(pinned.into_iter().map(Row::Conversation));
     }
+    if !chats.is_empty() {
+        rows.push(Row::Chats);
+        rows.extend(chats.into_iter().map(Row::Conversation));
+    }
     for folder in folders {
         let id = sidebar.folders[folder].id;
-        if sidebar.closed.contains(&id) {
+        if sidebar.closed.contains(&id) || hidden_folders.contains(&id) {
             continue;
         }
         let mut conversations = by_folder.remove(&id).unwrap_or_default();
-        let hidden = if narrowed { true } else { sidebar.folders[folder].kind == FolderKind::Chat };
-        if conversations.is_empty() && hidden {
+        if conversations.is_empty() && narrowed {
             continue;
         }
         conversations.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
@@ -5812,6 +5877,58 @@ mod tests {
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
+    /// Conversations that belong to no folder: started from the list, they
+    /// stand together under a heading of their own, each in a directory
+    /// the core made for it.
+    #[gpui_kit::test]
+    fn a_conversation_that_belongs_to_no_folder_stands_with_the_others_like_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &data, &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let folder = runtime.block_on(folder_service::add_folder(&core.state.db.conn, dir.path().to_str().unwrap())).unwrap().id;
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the folder", |shell| shell.sidebar.folders.len() == 1);
+        assert_eq!(shell.update(cx, |shell, _| shell.rows.clone()), [Row::Folder { folder: 0, conversations: 0 }]);
+
+        // Started: its tab comes to the front, and the list has a heading for it above the folders.
+        shell.update(cx, |shell, cx| shell.new_chat(Some(AgentType::ClaudeCode), cx));
+        until(cx, &shell, "the chat", |shell| shell.selected().is_some() && shell.rows.first() == Some(&Row::Chats));
+        let first = shell.update(cx, |shell, _| shell.selected()).unwrap();
+        let rows = shell.update(cx, |shell, _| shell.rows.clone());
+        assert!(matches!(rows.as_slice(), [Row::Chats, Row::Conversation(_), Row::Folder { conversations: 0, .. }]), "{rows:?}");
+        // It works in a directory of its own under the data directory, not in the folder.
+        let works_in = shell.update(cx, |shell, _| shell.front_directory()).expect("its directory");
+        assert!(Path::new(&works_in).starts_with(data.join("chat-sessions")) && Path::new(&works_in).is_dir(), "{works_in}");
+        let tab_folder = shell.update(cx, |shell, _| shell.tabs.active_tab().map(|tab| tab.spec.folder_id)).unwrap();
+        assert_ne!(tab_folder, folder);
+        // Another, from the heading's own button: both under the one heading, the newer first.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("new-chat", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the second chat", |shell| shell.selected().is_some_and(|id| id != first) && shell.rows.len() == 4);
+        let second = shell.update(cx, |shell, _| shell.selected()).unwrap();
+        let listed = shell.update(cx, |shell, _| {
+            shell.rows.iter().filter_map(|row| match row { Row::Conversation(at) => Some(shell.sidebar.conversations[*at].id), _ => None }).collect::<Vec<_>>()
+        });
+        assert_eq!(listed, [second, first]);
+        assert_eq!(shell.update(cx, |shell, _| shell.rows.iter().filter(|row| matches!(row, Row::Folder { .. })).count()), 1, "their hidden folders are no rows");
+        // Deleted, the heading goes with the last of them.
+        runtime.block_on(async {
+            core.delete_conversation(first).await.unwrap();
+            core.delete_conversation(second).await.unwrap();
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the chats to go", |shell| shell.rows == [Row::Folder { folder: shell.rows.iter().find_map(|row| match row { Row::Folder { folder, .. } => Some(*folder), _ => None }).unwrap_or(0), conversations: 0 }]);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
     /// A folder's own actions: an alias typed into its row, the agent new
     /// conversations in it start with, and taking it off the list, which
     /// closes its tabs and keeps its conversations.
@@ -5912,6 +6029,7 @@ mod tests {
         assert_eq!(sidebar.conversations.len(), 3);
         let title_at = |sidebar: &crate::core::Sidebar, row: &Row| match row {
             Row::Pinned => "[pinned]".to_string(),
+            Row::Chats => "[chats]".to_string(),
             Row::Conversation(index) => sidebar.conversations[*index].title.clone().unwrap(),
             Row::Folder { folder, conversations } => format!("[{}:{conversations}]", sidebar.folders[*folder].name),
         };
