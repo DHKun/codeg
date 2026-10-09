@@ -38,12 +38,24 @@ enum Incoming {
 #[derive(Clone, Copy, Debug)]
 pub struct Exited;
 
+/// A file named on the terminal's screen was clicked with Ctrl held: it
+/// is to be shown, at this line when one was named after it.
+pub struct OpenFile {
+    pub path: std::path::PathBuf,
+    pub line: Option<u32>,
+}
+
+impl EventEmitter<OpenFile> for TerminalView {}
+
 impl EventEmitter<Exited> for TerminalView {}
 
 pub struct TerminalView {
     core: Arc<Core>,
     id: String,
     title: SharedString,
+    /// Where the shell was started: what a path on screen that does not
+    /// start at the root is taken to be under.
+    dir: std::path::PathBuf,
     screen: Emulator,
     /// The way to the shell's keyboard. Gone once the terminal has ended:
     /// letting go of it is what ends the shell.
@@ -125,6 +137,7 @@ impl TerminalView {
         Ok(Self {
             core,
             id,
+            dir: std::path::PathBuf::from(&working_dir),
             title: name.unwrap_or(working_dir).into(),
             screen: Emulator::new(80, 24),
             control: Some(control),
@@ -148,6 +161,7 @@ impl TerminalView {
         Self {
             core,
             id: String::new(),
+            dir: std::path::PathBuf::new(),
             title: reason.into(),
             screen: Emulator::new(2, 1),
             control: None,
@@ -272,6 +286,20 @@ impl TerminalView {
         self.screen.mouse_wanted().is_some()
     }
 
+    /// The file named on screen at a cell, when there is such a file: its
+    /// whole path, the line named after it, and the columns it runs over.
+    /// A name that does not start at the root is looked for where the
+    /// shell was started (the shell may have gone elsewhere since; then
+    /// it is not found, and nothing is offered).
+    fn file_at(&self, col: usize, row: usize) -> Option<(std::path::PathBuf, Option<u32>, Range<usize>)> {
+        let (name, line, columns) = self.screen.snapshot().path_at(col, row)?;
+        let path = match name.strip_prefix("~/") {
+            Some(under_home) => std::path::PathBuf::from(std::env::var("HOME").ok()?).join(under_home),
+            None => self.dir.join(&name),
+        };
+        path.is_file().then_some((path, line, columns))
+    }
+
     /// What the mouse has selected.
     pub fn selected_text(&self) -> Option<String> {
         self.screen.selected_text()
@@ -314,11 +342,17 @@ impl TerminalView {
             return;
         }
         let Some((col, row, right)) = self.cell_at(event.position) else { return };
-        // With Ctrl, a web address is opened and nothing is selected.
+        // With Ctrl, a web address is opened, or a file named on screen
+        // shown, and nothing is selected.
         if event.modifiers.control && !event.modifiers.shift {
             if let Some((address, _)) = self.screen.snapshot().link_at(col, row) {
                 tracing::info!("[native] terminal link opened");
                 cx.open_url(&address);
+                return;
+            }
+            if let Some((path, line, _)) = self.file_at(col, row) {
+                tracing::info!("[native] terminal file opened");
+                cx.emit(OpenFile { path, line });
                 return;
             }
         }
@@ -357,7 +391,10 @@ impl TerminalView {
         }
         // With Ctrl held and nothing pressed: is there an address here to click?
         let link = match (event.modifiers.control && event.pressed_button.is_none(), self.cell_at(event.position)) {
-            (true, Some((col, row, _))) => self.screen.snapshot().link_at(col, row).map(|(_, columns)| (row, columns)),
+            (true, Some((col, row, _))) => {
+                let address = self.screen.snapshot().link_at(col, row).map(|(_, columns)| (row, columns));
+                address.or_else(|| self.file_at(col, row).map(|(_, _, columns)| (row, columns)))
+            }
             _ => None,
         };
         if link != self.link {

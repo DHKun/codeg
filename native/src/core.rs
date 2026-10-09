@@ -75,7 +75,18 @@ pub struct Core {
     default_shell: Mutex<Option<String>>,
     /// The way into the queue of [`Core::in_order`].
     ordered: tokio::sync::mpsc::UnboundedSender<Ordered>,
+    /// Whether the agents the application comes knowing (Claude Code,
+    /// Codex and the rest) may be started, installed or removed through
+    /// this core. Off until [`Core::allow_built_in_agents`]: those are the
+    /// agents of whoever's machine this runs on, and nothing that only
+    /// tests the application is to start one of them. An agent registered
+    /// in this core's own data directory is always allowed: a test's
+    /// scripted agent is one.
+    built_in_agents: std::sync::atomic::AtomicBool,
 }
+
+/// What is said when a built-in agent is asked for where none may be started.
+const NO_BUILT_IN_AGENTS: &str = "is not installed: this run starts only agents registered in its own data directory";
 
 /// One piece of work in the queue of [`Core::in_order`].
 type Ordered = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -614,6 +625,7 @@ impl Core {
             selector_prefs: tokio::sync::Mutex::new(()),
             terminal_shells: Arc::default(),
             default_shell: Mutex::new(default_shell),
+            built_in_agents: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -793,6 +805,17 @@ impl Core {
 
     // ---- sessions --------------------------------------------------------
 
+    /// Let this core start, install and remove the agents the application
+    /// comes knowing. The program itself says so as it starts; a test never does.
+    pub fn allow_built_in_agents(&self) {
+        self.built_in_agents.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether `agent` may be started, installed or removed through this core.
+    pub fn may_use(&self, agent: AgentType) -> bool {
+        matches!(agent, AgentType::Custom(_)) || self.built_in_agents.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Start (or, with `resume`, pick up) an agent session in `working_dir`.
     /// Returns the connection id; the agent is still coming up when this
     /// returns, and says so through its status events.
@@ -802,6 +825,9 @@ impl Core {
         working_dir: Option<String>,
         resume: Option<String>,
     ) -> Result<String, ConnectError> {
+        if !self.may_use(agent) {
+            return Err(ConnectError::NotInstalled(format!("{agent} {NO_BUILT_IN_AGENTS}")));
+        }
         let state = &self.state;
         let other = |error: AcpError| ConnectError::Other(error.to_string());
         let runtime_env = native_api::build_session_runtime_env(&state.db, agent, resume.as_deref(), &state.data_dir)
@@ -1834,6 +1860,9 @@ impl Core {
     /// [`native_api::AGENT_INSTALL_EVENT`] under `task`. Returns the version
     /// found afterwards.
     pub async fn install_agent(&self, agent: AgentType, replace: bool, task: String) -> Result<Option<String>, String> {
+        if !self.may_use(agent) {
+            return Err(format!("{agent} {NO_BUILT_IN_AGENTS}"));
+        }
         native_api::install_agent(agent, replace, task, &self.state.db, &self.state.emitter)
             .await
             .map_err(|error| error.to_string())
@@ -1842,6 +1871,9 @@ impl Core {
     /// Remove what is installed of an agent. For one installed with npm
     /// that is the global package, which other programs may be using too.
     pub async fn uninstall_agent(&self, agent: AgentType, task: String) -> Result<(), String> {
+        if !self.may_use(agent) {
+            return Err(format!("{agent} {NO_BUILT_IN_AGENTS}"));
+        }
         native_api::uninstall_agent(agent, task, &self.state.db, &self.state.emitter)
             .await
             .map_err(|error| error.to_string())

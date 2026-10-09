@@ -80,6 +80,11 @@ pub struct Launch {
     /// with things running. Off unless asked for: tests and smoke runs
     /// open windows of sizes of their own and close them without ceremony.
     pub keep_window: bool,
+    /// Let the agents the application comes knowing be started, installed
+    /// and removed. Off unless asked for: those are the agents of whoever's
+    /// machine this runs on, and a window a test opens is to start none of
+    /// them, whatever the test does. The program itself asks for it.
+    pub real_agents: bool,
 }
 
 /// What shows a notification: the desktop's, or what a test puts in its place.
@@ -620,6 +625,9 @@ impl Shell {
             }
         };
         tracing::info!("[native] core ready after {:.0} ms", ms_since_process_start());
+        if self.launch.real_agents {
+            core.allow_built_in_agents();
+        }
         self.status = Status::Ready;
         self.start_event_pump(&core, cx);
 
@@ -1343,26 +1351,42 @@ impl Shell {
             }
             Some(Go::Conversation(id)) => self.open_conversation(id, cx),
             Some(Go::NewIn(folder)) => self.new_conversation(folder, None, cx),
-            Some(Go::File(path)) => {
-                self.page = Page::Conversations;
-                if self.side != Some(Side::Files) {
-                    self.toggle_files(cx);
-                }
-                // Once the panel is there and looking at the folder.
-                let window = self.window;
-                cx.spawn(async move |this, cx| {
-                    let _ = window.update(cx, |_, _, cx| {
-                        let _ = this.update(cx, |this, cx| {
-                            if let Some(panel) = this.files_panel() {
-                                panel.update(cx, |panel, cx| panel.open(&path, cx));
-                            }
-                        });
-                    });
-                })
-                .detach();
-            }
+            Some(Go::File(path)) => self.show_file(path, cx),
         }
         cx.notify();
+    }
+
+    /// Show a file of the front folder (named from the folder's root) in
+    /// the files panel, bringing the panel up for it.
+    pub fn show_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.page = Page::Conversations;
+        if self.side != Some(Side::Files) {
+            self.toggle_files(cx);
+        }
+        // Once the panel is there and looking at the folder.
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(panel) = this.files_panel() {
+                        panel.update(cx, |panel, cx| panel.open(&path, cx));
+                    }
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show a file named by its whole path: in the files panel when it is
+    /// in the front folder, and with whatever the desktop opens it with
+    /// when it is somewhere else.
+    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let inside = self.front_directory().and_then(|root| path.strip_prefix(&root).ok().map(|inside| inside.to_string_lossy().into_owned()));
+        match inside {
+            Some(inside) => self.show_file(inside, cx),
+            None => cx.open_with_system(&path),
+        }
     }
 
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2746,6 +2770,8 @@ impl Shell {
         }
         // A shell that ends takes its tab with it.
         cx.subscribe(&view, |this, view, _: &Exited, cx| this.close_terminal_view(&view, cx)).detach();
+        // A file named on its screen and clicked is shown.
+        cx.subscribe(&view, |this, _, event: &crate::terminal::OpenFile, cx| this.open_path(event.path.clone(), cx)).detach();
         self.terminals.push(view);
         self.front_terminal = self.terminals.len() - 1;
         self.terminal_shown = true;
@@ -5415,6 +5441,55 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/x?y=1"));
         assert_eq!(terminal.update(cx, |terminal, _| terminal.selected_text()), None);
 
+        // A file named on screen is shown by a click with Ctrl held: in the
+        // files panel, since it is in the folder of the conversation in
+        // front. One that is not there is no link.
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::write(work.join("src/x.rs"), "fn x() {}\n").unwrap();
+        let folder = shell.update(cx, |shell, _| shell.sidebar.folders[0].id);
+        shell.update(cx, |shell, cx| shell.new_conversation(folder, None, cx));
+        terminal.update(cx, |terminal, _| terminal.type_text("clear; echo 'error at src/x.rs:12:5 and src/gone.rs:1'\r"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let row = loop {
+            let snapshot = terminal.update(cx, |terminal, _| terminal.snapshot());
+            if let Some(row) = (0..snapshot.rows).find(|row| snapshot.row_text(*row) == "error at src/x.rs:12:5 and src/gone.rs:1") {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "the paths never came up; the terminal shows:\n{}", screen(cx));
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let ctrl_click = |cx: &mut TestAppContext, col: usize| {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+            let on = terminal.update(cx, |terminal, _| terminal.cell_bounds(col, row)).expect("the grid is drawn");
+            cx.update_window(window, |_, window, cx| {
+                let position = point(on.origin.x + on.size.width * 0.5, on.origin.y + on.size.height * 0.5);
+                let modifiers = gpui_kit::Modifiers { control: true, ..Default::default() };
+                let down = gpui_kit::MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false };
+                window.dispatch_event(down.to_platform_input(), cx);
+                window.dispatch_event(gpui_kit::MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }.to_platform_input(), cx);
+            })
+            .unwrap();
+        };
+        // On the name that is no file: nothing comes up beside the conversation.
+        ctrl_click(cx, 30);
+        cx.run_until_parked();
+        assert!(shell.update(cx, |shell, _| shell.files_panel().is_none()));
+        ctrl_click(cx, 12);
+        until(cx, &shell, "the files panel", |shell| shell.files_panel().is_some());
+        let files = shell.update(cx, |shell, _| shell.files_panel()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while files.update(cx, |files, _| files.selected().map(str::to_string)).as_deref() != Some("src/x.rs") {
+            assert!(Instant::now() < deadline, "the file was not shown");
+            cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The panel goes again, so that what follows has the terminal as it was.
+        shell.update(cx, |shell, cx| shell.toggle_files(cx));
+
         // A program that asks for the mouse is told of it instead. `cat -v`
         // shows what it is sent: a click is reported with its place and
         // selects nothing, and the wheel is the program's too.
@@ -5561,6 +5636,52 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         cx.run_until_parked();
         assert_eq!(shell.update(cx, |shell, _| shell.sidebar.folders.len()), 1);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// A window a test opens starts none of the agents of the machine it
+    /// runs on, whatever is installed there: a new conversation with one of
+    /// the agents the application comes knowing is told the agent is not
+    /// to be had, and no session is opened. (A new conversation opens its
+    /// session at once, so without this every test that opens one would
+    /// start the developer's own agent.)
+    #[gpui_kit::test]
+    fn a_window_a_test_opens_starts_none_of_the_machines_agents(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        assert!(!core.may_use(AgentType::ClaudeCode) && !core.may_use(AgentType::Codex));
+        assert!(core.may_use(AgentType::custom("of-this-test").expect("an id the core takes")), "one registered here may be");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let folder = runtime.block_on(folder_service::add_folder(&core.state.db.conn, work.to_str().unwrap())).unwrap().id;
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the folder", |shell| shell.sidebar.folders.len() == 1);
+
+        for agent in [AgentType::ClaudeCode, AgentType::Codex] {
+            shell.update(cx, |shell, cx| shell.new_conversation(folder, Some(agent), cx));
+            let mut view = None;
+            for _ in 0..40 {
+                cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+                cx.executor().advance_clock(Duration::from_millis(50));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+                view = shell.update(cx, |shell, _| shell.tabs.active_tab().and_then(|tab| tab.content.clone()));
+                if view.as_ref().is_some_and(|view| view.update(cx, |view, _| view.needs_attention())) {
+                    break;
+                }
+            }
+            let view = view.expect("the tab's view");
+            // Told it is not installed, which is what the view then offers to mend; nothing is connected.
+            assert!(view.update(cx, |view, _| view.needs_attention() && !view.is_connected()), "{agent}");
+            // Asking for the install is refused the same way.
+            assert!(runtime.block_on(core.install_agent(agent, false, "a-test".into())).is_err());
+            assert!(runtime.block_on(core.uninstall_agent(agent, "a-test".into())).is_err());
+        }
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

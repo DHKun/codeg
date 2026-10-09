@@ -127,6 +127,53 @@ impl Snapshot {
         None
     }
 
+    /// What looks like a file's path under a cell, with the line named
+    /// after it when one is (`src/a.rs:12`, `src/a.rs:12:5`), and the
+    /// columns the whole of it runs over. Whether there is such a file is
+    /// for whoever knows which directory to look in.
+    pub fn path_at(&self, col: usize, row: usize) -> Option<(String, Option<u32>, std::ops::Range<usize>)> {
+        if row >= self.rows {
+            return None;
+        }
+        let cells: Vec<(usize, char)> =
+            self.row(row).iter().enumerate().filter(|(_, cell)| !cell.spacer).map(|(col, cell)| (col, cell.ch)).collect();
+        // The run of characters the cell is in: up to a space either way.
+        let at = cells.iter().position(|(start, _)| *start >= col).filter(|at| cells[*at].0 == col || *at > 0).map(|at| if cells[at].0 == col { at } else { at - 1 })?;
+        if cells[at].1.is_whitespace() {
+            return None;
+        }
+        let mut start = at;
+        while start > 0 && !cells[start - 1].1.is_whitespace() {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < cells.len() && !cells[end].1.is_whitespace() {
+            end += 1;
+        }
+        // Without what it is quoted or bracketed in, and what ends a sentence.
+        while start < end && matches!(cells[start].1, '"' | '\'' | '`' | '(' | '[' | '{' | '<') {
+            start += 1;
+        }
+        while end > start && matches!(cells[end - 1].1, '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | '.' | ';' | ':') {
+            end -= 1;
+        }
+        let token: String = cells[start..end].iter().map(|(_, ch)| *ch).collect();
+        if token.contains("://") {
+            return None;
+        }
+        // A line, and perhaps a column, after the name.
+        let mut parts = token.split(':');
+        let name = parts.next()?.to_string();
+        let line = parts.next().and_then(|line| line.parse::<u32>().ok());
+        // A path has a directory in it, or a name with an ending; and letters somewhere.
+        let ending = name.rsplit_once('.').is_some_and(|(stem, ending)| !stem.is_empty() && !ending.is_empty() && ending.chars().all(|letter| letter.is_ascii_alphanumeric()));
+        if !(name.contains('/') || ending) || !name.chars().any(char::is_alphabetic) {
+            return None;
+        }
+        let (first, after) = (cells[start].0, cells.get(end).map_or(self.cols, |(col, _)| *col));
+        Some((name, line, first..after))
+    }
+
     /// The row's text, for assertions.
     pub fn row_text(&self, row: usize) -> String {
         self.row(row).iter().filter(|cell| !cell.spacer).map(|cell| cell.ch).collect::<String>().trim_end().to_string()
@@ -558,6 +605,33 @@ mod tests {
         let utf8 = MouseWanted { utf8: true, ..old };
         assert_eq!(mouse_report(utf8, MouseKey::Left, MouseAct::Press, none, 223, 0), Some([b"\x1b[M\x20".as_slice(), "\u{100}".as_bytes(), b"\x21"].concat()));
         assert_eq!(mouse_report(utf8, MouseKey::Left, MouseAct::Press, none, 0, 0), Some(b"\x1b[M\x20\x21\x21".to_vec()));
+    }
+
+    #[test]
+    fn a_path_is_found_under_a_cell_with_the_line_named_after_it() {
+        let mut screen = Emulator::new(80, 6);
+        screen.feed("error at src/内部/a.rs:12:5, see \"docs/notes.md\".\r\n".as_bytes());
+        screen.feed(b"  --> lib.rs:7 and (./x/y) but not 1.5 or v2 or ... or https://a.b/c.rs\r\n");
+        let snapshot = screen.snapshot();
+        let at = |col: usize, row: usize| snapshot.path_at(col, row);
+        // Anywhere on it, the whole of it; the columns count the wide characters as two.
+        assert_eq!(at(9, 0), Some(("src/内部/a.rs".to_string(), Some(12), 9..27)));
+        assert_eq!(at(20, 0), Some(("src/内部/a.rs".to_string(), Some(12), 9..27)));
+        assert_eq!(at(0, 0), None, "a word is no path");
+        assert_eq!(at(8, 0), None, "nor is the space before one");
+        // Out of its quotes, without the full stop.
+        assert_eq!(snapshot.path_at(36, 0).map(|(name, line, _)| (name, line)), Some(("docs/notes.md".to_string(), None)));
+        let row: Vec<char> = snapshot.row_text(1).chars().collect();
+        let column_of = |text: &str| {
+            let wanted: Vec<char> = text.chars().collect();
+            (0..row.len()).find(|start| row[*start..].starts_with(&wanted)).expect("on the row")
+        };
+        assert_eq!(snapshot.path_at(column_of("lib.rs"), 1).map(|(name, line, _)| (name, line)), Some(("lib.rs".to_string(), Some(7))));
+        assert_eq!(snapshot.path_at(column_of("./x/y") + 1, 1).map(|(name, line, _)| (name, line)), Some(("./x/y".to_string(), None)));
+        for no_path in ["1.5", "v2", "...", "https://a.b/c.rs", "-->"] {
+            assert_eq!(snapshot.path_at(column_of(no_path), 1), None, "{no_path}");
+        }
+        assert_eq!(snapshot.path_at(3, 5), None, "an empty row");
     }
 
     #[test]

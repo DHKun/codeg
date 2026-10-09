@@ -164,6 +164,8 @@ fn main() -> ExitCode {
             // nobody's to be told about.
             notify: !dev,
             keep_window: !dev,
+            // This is the program: its user's agents are what it is for.
+            real_agents: true,
         },
         runtime.handle().clone(),
         later_launches,
