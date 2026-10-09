@@ -15,6 +15,14 @@ path = "src/lib.rs"
 name = "codeg-native"
 path = "src/main.rs"
 
+[features]
+# Keep account tokens in the desktop's keyring, where the Tauri build keeps
+# them, instead of in a file in the data directory. On only in the build that
+# is installed for use: a test or a smoke run built without it cannot reach
+# the keyring of whoever runs it, whatever it does, and keeps what tokens it
+# makes up in its own scratch directory.
+os-keyring = ["codeg/os-keyring"]
+
 [dependencies]
 # Desktop notifications over the session bus (the version the core's own
 # Tauri plugin already has in the lock file).

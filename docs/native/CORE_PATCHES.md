@@ -17,6 +17,14 @@
 | 1 | `src-tauri/src/lib.rs` | 在 `pub mod models;` 后面加了一行 `pub mod native_api;` | 注册下面这个新模块 | 这一行附近如果冲突，保留双方即可 |
 | 2 | `src-tauri/src/native_api.rs` | **新文件** | 见下 | 上游没有这个文件，不会冲突。编译失败说明上游改了某个被包装的函数，按新签名调整包装 |
 | 3 | `CLAUDE.md`、`AGENTS.md` | 在文件末尾各加了一节「原生桌面端（`native/`）」 | 任务说明要求补上原生端的构建和检查命令 | 加在最后，上游改前面的内容不会冲突。上游若在末尾也加了新节，两边都保留 |
+| 4 | `src-tauri/Cargo.toml` | 新增 feature `os-keyring = ["dep:keyring"]`；`tauri-runtime` 的列表里原来的 `"dep:keyring"` 换成 `"os-keyring"` | 让原生端也能把账号令牌存进系统密钥环（旧版存的地方），而不必把整个 Tauri 运行时带进来。用户 2026-10-09 定的 | `tauri-runtime` 那个列表上游常改：冲突时保留上游的全部条目，只确认里面是 `"os-keyring"` 而不是 `"dep:keyring"`，并保留 `os-keyring` 这个 feature 的定义 |
+| 5 | `src-tauri/src/keyring_store.rs` | 27 处条件编译：`feature = "tauri-runtime"` 一律换成 `feature = "os-keyring"`（含文件末尾测试模块的那一处）。函数体一个字没动 | 同上：存哪儿由这个新 feature 决定，不再由「是不是桌面版」决定 | 上游若在这个文件里新加了 `#[cfg(feature = "tauri-runtime")]` 的函数，把它也换成 `os-keyring`；漏了的话不带 Tauri 又开了 `os-keyring` 的构建（就是原生端的安装版）会编译失败，能立刻发现 |
+
+### 第 4、5 条改变了什么，没改变什么
+
+- 上游的三种构建行为不变：桌面版（`tauri-runtime`）仍然带密钥环，因为它的列表里现在是 `os-keyring`；服务器版和伴生程序不开这个 feature，仍然用数据目录里的 `tokens.json`。`check-core.sh --all` 改完后 11 步全过。
+- 原生端有一个同名的 feature（`native/Cargo.toml`），**默认不开**。`cargo test` 和冒烟脚本用的构建不开它，所以测试不管做什么都碰不到运行者的密钥环，令牌写在它自己的临时数据目录里；只有安装脚本的那次构建打开它。
+- 令牌在密钥环里的条目名没变（服务名 `codeg`，键 `github-token:<账号 id>`），所以旧版存的令牌原生端的安装版直接读得到。
 
 ## `native_api.rs` 里现在有什么
 
