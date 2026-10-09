@@ -11,6 +11,10 @@
 //! one whose name says it is a secret is not shown back, and an agent
 //! started afterwards has them both.
 //!
+//! An agent registered by hand: the form says what is missing or wrong, a
+//! definition the core takes is listed and offered at once, it can be
+//! changed, and it is removed after asking.
+//!
 //! The shell of new terminals: a path typed into the page is stored by the
 //! core, a terminal opened afterwards starts that program, and the system's
 //! own shell can be gone back to.
@@ -32,6 +36,7 @@ use codeg_lib::models::AgentType;
 use codeg_lib::db::service::folder_service;
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::core::Core;
+use codeg_native::custom::Kind as Custom;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
 use codeg_native::proxy::Proxy;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
@@ -209,6 +214,102 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(row(cx, fake).standing(), Standing::Missing);
     // Still registered, still offered: starting a conversation with it will offer to install it.
     assert!(shell.update(cx, |shell, _| shell.agent_choices().contains(&fake)));
+
+    // ---- an agent registered by hand ----------------------------------------
+
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Agents, cx));
+    let custom = shell.update(cx, |shell, _| shell.custom_agents_view()).expect("the part for agents of one's own");
+    until(cx, &shell, "the registered agents", |_, cx| custom.read(cx).is_loaded());
+    let registered = |cx: &mut TestAppContext| custom.update(cx, |view, _| view.listed().to_vec());
+    assert_eq!(registered(cx).len(), 2, "the two this test registered");
+    let tap = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let write = |cx: &mut TestAppContext, id: &'static str, text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.press("ctrl-a", cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+    };
+    let told = |cx: &mut TestAppContext| custom.update(cx, |view, _| view.said());
+    let mine = AgentType::custom("my-agent").expect("an id the core takes");
+
+    // The form comes up for the first channel, with a definition to start
+    // from. With nothing typed it says what is missing.
+    tap(cx, "custom-add");
+    assert_eq!(custom.update(cx, |view, _| (view.form_of().map(|of| of.map(str::to_string)), view.form_kind())), (Some(None), Some(Custom::Npx)));
+    tap(cx, "custom-save");
+    assert_eq!(told(cx), Some((true, "注册表 ID".to_string())));
+    write(cx, "custom-id", "my-agent");
+    tap(cx, "custom-save");
+    assert_eq!(told(cx), Some((true, "显示名称".to_string())));
+    write(cx, "custom-name", "我的智能体");
+    write(cx, "custom-version", "0.3.0");
+
+    // What is typed has to be JSON, with a part for the channel chosen.
+    write(cx, "custom-spec", "{ nope");
+    tap(cx, "custom-save");
+    let (failed, words) = told(cx).unwrap();
+    assert!(failed && words.starts_with("不是合法的 JSON"), "{words}");
+    write(cx, "custom-spec", "{\"npx\": {\"package\": \"@scope/my-agent@0.3.0\", \"args\": [\"--acp\"]}}");
+    tap(cx, "custom-kind-uvx");
+    assert_eq!(custom.update(cx, |view, _| view.form_kind()), Some(Custom::Uvx));
+    tap(cx, "custom-save");
+    assert_eq!(told(cx), Some((true, "未找到 npx、uvx 或 binary 分发方式".to_string())), "a definition the user wrote is not swapped for a template");
+    assert!(registered(cx).iter().all(|agent| agent.id != "my-agent"), "nothing stored so far");
+
+    // With its own channel it is stored: listed here and among the agents,
+    // and offered for new conversations at once.
+    tap(cx, "custom-kind-npx");
+    tap(cx, "custom-save");
+    until(cx, &shell, "the agent to be registered", |_, cx| custom.read(cx).listed().iter().any(|agent| agent.id == "my-agent"));
+    assert_eq!(told(cx), Some((false, "已保存 我的智能体".to_string())));
+    assert!(!custom.update(cx, |view, _| view.form_of().is_some()), "the form goes once it is stored");
+    let stored = registered(cx).into_iter().find(|agent| agent.id == "my-agent").unwrap();
+    assert_eq!((stored.name.as_str(), stored.version.as_str(), stored.kind, stored.mcp, stored.agent), ("我的智能体", "0.3.0", Custom::Npx, true, mine));
+    assert_eq!(stored.spec["npx"]["package"], "@scope/my-agent@0.3.0");
+    until(cx, &shell, "it among the agents", |shell, cx| view.read(cx).row(mine).is_some_and(|row| row.custom) && shell.agent_choices().contains(&mine));
+
+    // An id the core does not take: its words are said, and the form stays for another try.
+    tap(cx, "custom-add");
+    write(cx, "custom-id", "Not An Id");
+    write(cx, "custom-name", "x");
+    tap(cx, "custom-save");
+    until(cx, &shell, "the refusal", |_, cx| custom.read(cx).said().is_some_and(|(failed, _)| failed));
+    assert_eq!(custom.update(cx, |view, _| view.form_of().map(|of| of.map(str::to_string))), Some(None));
+    assert_eq!(registered(cx).len(), 3);
+    custom.update(cx, |view, cx| view.close_form(cx));
+
+    // Changed: another name, and no companion handed to it. Its id stays.
+    let at = registered(cx).iter().position(|agent| agent.id == "my-agent").unwrap();
+    click(cx, ("custom-edit", at));
+    assert_eq!(custom.update(cx, |view, _| view.form_of().map(|of| of.map(str::to_string))), Some(Some("my-agent".to_string())));
+    write(cx, "custom-name", "改过名字");
+    tap(cx, "custom-mcp");
+    tap(cx, "custom-save");
+    until(cx, &shell, "the change", |_, cx| custom.read(cx).listed().iter().any(|agent| agent.name == "改过名字" && !agent.mcp));
+    let changed = registered(cx).into_iter().find(|agent| agent.id == "my-agent").unwrap();
+    assert_eq!((changed.version.as_str(), changed.kind), ("0.3.0", Custom::Npx), "what the form did not touch is as it was");
+    assert_eq!(changed.spec, stored.spec);
+
+    // Removed, after asking.
+    click(cx, ("custom-remove", at));
+    assert_eq!(custom.update(cx, |view, _| view.asks_to_remove().map(str::to_string)), Some("my-agent".to_string()));
+    cx.run_until_parked();
+    assert_eq!(registered(cx).len(), 3, "asking removes nothing");
+    click(cx, ("custom-remove-confirm", at));
+    until(cx, &shell, "the agent to be gone from the list", |shell, cx| {
+        custom.read(cx).listed().iter().all(|agent| agent.id != "my-agent") && !shell.agent_choices().contains(&mine)
+    });
+    assert_eq!(told(cx), Some((false, "已移除 改过名字".to_string())));
+    assert_eq!(registered(cx).len(), 2);
 
     // ---- the shell of new terminals ---------------------------------------
 

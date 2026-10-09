@@ -213,7 +213,7 @@
 |---|---|---|---|---|---|
 | 6.1 | agent 管理：检测、安装、卸载、更新、排序、诊断 | `settings/acp-agent-settings`、`agent-diagnostics-dialog` | `acp_list_agents`、`acp_download_agent_binary`、`acp_install_uv_tool`、`acp_prepare_npx_agent`、`acp_uninstall_agent`、`acp_env_diagnostics`、`acp_reorder_agents` | — | 进行中。设置页里列出全部 agent（装没装、版本、分发方式）、安装、升级到注册表钉的版本、卸载（先确认）、启用开关；新建会话时只给启用的、按用户的顺序。排序、诊断、装指定版本、查最新发布没做。每个 agent 的环境变量可以逐条加、改、删（名字像密钥的值不回显） |
 | 6.2 | 各 agent 的专属配置面板（Codex、OpenCode、Pi、Kimi、Cursor、DeepSeek、Qoder、CodeBuddy、Antigravity、Hermes） | `settings/*-config-panel`、`codex-model-list-editor`、`opencode-*` | `acp_update_agent_config`、`acp_update_*_config`、`opencode_*`、`codex_*_device_code`、`acp_antigravity_login_*` | 表单 | 未开始 |
-| 6.3 | 自定义 ACP agent 与注册表 | `settings/add-custom-agent-dialog` | `acp_list_custom_agents`、`acp_save_custom_agent`、`acp_fetch_registry_catalog`、`acp_add_registry_agent` | — | 未开始 |
+| 6.3 | 自定义 ACP agent 与注册表 | `settings/add-custom-agent-dialog` | `acp_list_custom_agents`、`acp_save_custom_agent`、`acp_fetch_registry_catalog`、`acp_add_registry_agent` | — | 进行中。设置页「智能体」下面的「添加自定义智能体」：手动填写（ID、名称、版本、启动方式 npx / uvx / binary、分发信息 JSON、版本查询命令、MCP 支持），编辑、移除（先确认）。从公开 ACP 注册表里挑选、图标、技能目录的声明没做 |
 | 6.4 | 模型供应商 | `settings/model-provider-settings` | `list_model_providers` 等 4 个 | — | 未开始 |
 | 6.5 | MCP：本地扫描、市场、安装、按 agent 开关 | `settings/mcp-settings` | `mcp_*` 8 个 | — | 进行中。设置页「MCP」一栏：扫描各 agent 配置里的服务器、按 agent 开关、新建、改 JSON、卸载（先确认）、读不了的配置给出警告。市场（搜索、安装）没做 |
 | 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 未开始 |

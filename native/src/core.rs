@@ -1719,6 +1719,64 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// The agents the user registered, with their whole definitions (which
+    /// the form shows for changing).
+    pub async fn custom_agents(&self) -> Result<Vec<crate::custom::Custom>, String> {
+        let listed = codeg_lib::commands::custom_agents::acp_list_custom_agents_core(&self.state.db).await.map_err(|error| error.to_string())?;
+        Ok(listed
+            .into_iter()
+            .map(|info| crate::custom::Custom {
+                id: info.registry_id,
+                agent: info.agent_type,
+                name: info.name,
+                version: info.version,
+                kind: crate::custom::Kind::parse(&info.distribution_kind).unwrap_or(crate::custom::Kind::Npx),
+                spec: serde_json::to_value(&info.spec).unwrap_or_default(),
+                mcp: info.supports_mcp,
+                probe: info.version_probe,
+                problem: info.problem,
+            })
+            .collect())
+    }
+
+    /// Register an agent, or store a registered one again with what the
+    /// form holds. What the form has no place for (its icon, what it says
+    /// of skills, where it came from) is kept as it was.
+    pub async fn save_custom_agent(&self, wanted: crate::custom::Custom) -> Result<(), String> {
+        use codeg_lib::commands::custom_agents::{acp_list_custom_agents_core, acp_save_custom_agent_params_core, SaveCustomAgentParams};
+        let state = &self.state;
+        let stored = acp_list_custom_agents_core(&state.db).await.map_err(|error| error.to_string())?.into_iter().find(|info| info.registry_id == wanted.id);
+        let params = SaveCustomAgentParams {
+            registry_id: wanted.id,
+            name: wanted.name,
+            description: stored.as_ref().map(|info| info.description.clone()).unwrap_or_default(),
+            version: wanted.version,
+            distribution_kind: wanted.kind.key().to_string(),
+            spec: serde_json::from_value(wanted.spec).map_err(|error| error.to_string())?,
+            icon_url: stored.as_ref().and_then(|info| info.icon_url.clone()),
+            skills_shared_store: stored.as_ref().is_some_and(|info| info.skills_shared_store),
+            skills_dir: stored.as_ref().and_then(|info| info.skills_dir.clone()),
+            // Left to the core: what is stored, or "by hand" for a new one.
+            source: None,
+            version_probe: wanted.probe,
+            supports_mcp: Some(wanted.mcp),
+        };
+        acp_save_custom_agent_params_core(params, &state.db, &state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// Take a registered agent off the list. Conversations had with it
+    /// are kept, with what was said in them; it can only no longer be started.
+    pub async fn remove_custom_agent(&self, id: String) -> Result<(), String> {
+        codeg_lib::commands::custom_agents::acp_delete_custom_agent_core(id, false, &self.state.db, &self.state.emitter)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The name the core has for this platform in a definition's `binary` part.
+    pub fn platform(&self) -> String {
+        codeg_lib::commands::custom_agents::acp_current_platform_core()
+    }
+
     /// The environment stored for each agent, as the application keeps it
     /// (not what the agent's own config files add to it).
     async fn agent_envs(&self) -> std::collections::HashMap<AgentType, BTreeMap<String, String>> {

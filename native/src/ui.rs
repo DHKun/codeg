@@ -271,6 +271,7 @@ pub struct Shell {
     /// The part of the settings page that names the shell of new terminals.
     shell_setting: Option<Entity<ShellSettingView>>,
     proxy_view: Option<Entity<crate::proxy::ProxyView>>,
+    custom_view: Option<Entity<crate::custom::CustomAgentsView>>,
     /// The part of the settings page that says which of the companion's
     /// tools agents are given.
     tools_setting: Option<Entity<ToolsSettingView>>,
@@ -475,6 +476,7 @@ impl Shell {
             agents: None,
             shell_setting: None,
             proxy_view: None,
+            custom_view: None,
             tools_setting: None,
             fonts_view: None,
             window_state,
@@ -974,12 +976,18 @@ impl Shell {
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
                     let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
+                    let custom_view = cx.new(|cx| crate::custom::CustomAgentsView::new(core.clone(), catalog.clone(), window, cx));
                     let quick_view = cx.new(|cx| crate::quick::QuickView::new(core.clone(), catalog.clone(), window, cx));
                     let mcp_view = cx.new(|cx| crate::mcp::McpView::new(core.clone(), catalog.clone(), window, cx));
                     let fonts_view = cx.new(|cx| FontsView::new(core, catalog, window, cx));
                     let _ = this.update(cx, |this, cx| {
                         this.shell_setting = Some(view);
                         this.proxy_view = Some(proxy_view);
+                        // Asked for while it was being made: now it can be read.
+                        if this.section == Section::Agents {
+                            custom_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.custom_view = Some(custom_view);
                         this.quick_view = Some(quick_view);
                         // Asked for while it was being made: now it can be read.
                         if this.section == Section::Mcp {
@@ -1002,6 +1010,10 @@ impl Shell {
 
     pub fn proxy_view(&self) -> Option<Entity<crate::proxy::ProxyView>> {
         self.proxy_view.clone()
+    }
+
+    pub fn custom_agents_view(&self) -> Option<Entity<crate::custom::CustomAgentsView>> {
+        self.custom_view.clone()
     }
 
     pub fn shell_setting_view(&self) -> Option<Entity<ShellSettingView>> {
@@ -3260,6 +3272,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.custom_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(view) = &self.fonts_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
@@ -3891,6 +3907,9 @@ impl Shell {
         if let (Section::Agents, Some(view)) = (section, &self.agents) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::Agents, Some(view)) = (section, &self.custom_view) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -3980,7 +3999,9 @@ impl Shell {
                 .child(section(self.t("AppearanceSettings.themeMode")))
                 .child(h_flex().gap_2().children(appearance))
                 .children(self.fonts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
-            Section::Agents => page.children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents))),
+            Section::Agents => page
+                .children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents)))
+                .children(self.custom_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::System => page
                 .children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))
