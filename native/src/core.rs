@@ -200,6 +200,24 @@ pub struct Attached {
     pub events: broadcast::Receiver<Arc<EventEnvelope>>,
 }
 
+/// A file as read for editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileForEdit {
+    pub text: String,
+    pub etag: String,
+    pub readonly: bool,
+    /// Its lines end in CR LF.
+    pub crlf: bool,
+}
+
+/// Why a file was not written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    /// Something else wrote it since it was read.
+    ChangedOnDisk,
+    Other(String),
+}
+
 /// Why a session was not branched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkError {
@@ -958,6 +976,28 @@ impl Core {
             .await
             .map(|preview| preview.content)
             .map_err(|error| error.to_string())
+    }
+
+    /// A file's text for editing, with what the core needs back to tell
+    /// whether the file changed meanwhile, and how its lines end.
+    pub async fn file_for_edit(&self, root: String, path: String) -> Result<FileForEdit, String> {
+        codeg_lib::commands::folders::read_file_for_edit(root, path)
+            .await
+            .map(|file| FileForEdit { text: file.content, etag: file.etag, readonly: file.readonly, crlf: file.line_ending == "crlf" })
+            .map_err(|error| error.to_string())
+    }
+
+    /// Write a file. With `expected`, only if the file is still what was
+    /// read under that tag. Returns the tag of what is there now.
+    pub async fn save_file(&self, root: String, path: String, text: String, expected: Option<String>) -> Result<String, SaveError> {
+        codeg_lib::commands::folders::save_file_content(root, path, text, expected).await.map(|saved| saved.etag).map_err(|error| {
+            let said = error.to_string();
+            // The core has no code of its own for this one.
+            match said.contains("changed on disk") {
+                true => SaveError::ChangedOnDisk,
+                false => SaveError::Other(said),
+            }
+        })
     }
 
     /// Add the directory at `path` to the folders conversations are started

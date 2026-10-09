@@ -46,11 +46,14 @@ actions!(
         NextPrompt,
         ReopenTab,
         OpenPalette,
+        SaveFile,
     ]
 );
 
 /// The context of a terminal.
 pub const TERMINAL: &str = "CodegTerminal";
+/// The key context of the files panel's editor.
+pub const FILE_EDITOR: &str = "CodegFileEditor";
 
 /// The chords a shell or a program in it uses, which the window gives up
 /// while a terminal has the keyboard.
@@ -92,6 +95,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl--", ZoomOut, window),
         KeyBinding::new("ctrl-0", ZoomReset, window),
         KeyBinding::new("ctrl-shift-t", ReopenTab, window),
+        KeyBinding::new("ctrl-s", SaveFile, Some(FILE_EDITOR)),
         KeyBinding::new("ctrl-p", OpenPalette, window),
         KeyBinding::new("ctrl-shift-p", OpenPalette, window),
         KeyBinding::new("alt-up", PreviousPrompt, window),

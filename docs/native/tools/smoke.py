@@ -1043,6 +1043,12 @@ def check_files() -> dict:
     time.sleep(0.5)
     run.screenshot("5-files-refused.png", shots)
 
+    # A file made editable: the header offers to save and to give up.
+    pick("src/main.rs", "[native] file shown kind=code")
+    run.link("codeg://dev/file-edit")
+    time.sleep(0.8)
+    run.screenshot("5-files-editing.png", shots)
+
     # The palette, with part of a file's name typed into it.
     run.link("codeg://dev/palette?query=main")
     time.sleep(1.2)

@@ -1960,6 +1960,7 @@ impl Shell {
             DevCommand::Quote => "quote",
             DevCommand::TerminalSelect { .. } => "terminal-select",
             DevCommand::Palette(_) => "palette",
+            DevCommand::FileEdit => "file-edit",
             DevCommand::Log => "log",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -2044,6 +2045,11 @@ impl Shell {
                     let _ = window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.quote_selection(window, cx)));
                 })
                 .detach();
+            }
+            DevCommand::FileEdit => {
+                if let Some(panel) = self.files_panel() {
+                    panel.update(cx, |panel, cx| panel.begin_edit(cx));
+                }
             }
             DevCommand::Palette(query) => {
                 let window = self.window;
@@ -4212,6 +4218,89 @@ mod tests {
         assert!(shell.update(cx, |shell, _| shell.files_panel()).is_some());
         settle(cx, "the same tree", &|panel| panel.rows().len() == 7);
         assert_eq!(panel.update(cx, |panel, _| panel.selected().map(str::to_string)).as_deref(), Some("blob.bin"));
+
+        // A file in the editor is changed and saved: typed into, and
+        // Ctrl+S with the keyboard in the editor.
+        panel.update(cx, |panel, cx| panel.open("src/new.rs", cx));
+        settle(cx, "the new file in the editor", &|panel| matches!(panel.preview(), Preview::Code("rust")));
+        assert!(!panel.update(cx, |panel, _| panel.is_editing()));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files-edit", cx);
+        })
+        .unwrap();
+        settle(cx, "the file to be editable", &|panel| panel.is_editing());
+        assert!(!panel.update(cx, |panel, cx| panel.is_dirty(cx)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-editor", cx);
+            window.press("ctrl-end", cx);
+            window.input("fn added() {}\n", cx);
+        })
+        .unwrap();
+        assert!(panel.update(cx, |panel, cx| panel.is_dirty(cx)));
+        assert_eq!(std::fs::read_to_string(project.join("src/new.rs")).unwrap(), "// 新的\n", "nothing is written until asked");
+        // With changes not saved another file does not take the editor, nor another folder the panel.
+        panel.update(cx, |panel, cx| panel.open("README.md", cx));
+        assert_eq!(panel.update(cx, |panel, _| (panel.selected().map(str::to_string), panel.said().map(|said| said.to_string()))), (Some("src/new.rs".into()), Some("有未保存的修改".into())));
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        cx.run_until_parked();
+        assert_eq!(panel.update(cx, |panel, _| panel.root().map(str::to_string)).as_deref(), project.to_str());
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-editor", cx);
+            window.press("ctrl-s", cx);
+        })
+        .unwrap();
+        settle(cx, "the save", &|panel| panel.said().as_deref() == Some("保存成功"));
+        assert_eq!(std::fs::read_to_string(project.join("src/new.rs")).unwrap(), "// 新的\nfn added() {}\n");
+        assert!(!panel.update(cx, |panel, cx| panel.is_dirty(cx)));
+
+        // Something else writes the file; the next save does not go over
+        // it unasked, and loading again shows what is there.
+        std::fs::write(project.join("src/new.rs"), "// 别人改的\n").unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-editor", cx);
+            window.input("// 我的\n", cx);
+            window.render_frame(cx);
+            window.click("files-save", cx);
+        })
+        .unwrap();
+        settle(cx, "the conflict", &|panel| panel.is_in_conflict());
+        assert_eq!(std::fs::read_to_string(project.join("src/new.rs")).unwrap(), "// 别人改的\n");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files-reload", cx);
+        })
+        .unwrap();
+        settle(cx, "the file as it is on disk", &|panel| !panel.is_editing() && matches!(panel.preview(), Preview::Code("rust")));
+        assert_eq!(panel.update(cx, |panel, cx| panel.shown_text(cx)).as_deref(), Some("// 别人改的\n"));
+        // Edited again and written over what is there, when that is what is asked.
+        panel.update(cx, |panel, cx| panel.begin_edit(cx));
+        settle(cx, "editing again", &|panel| panel.is_editing());
+        std::fs::write(project.join("src/new.rs"), "// 又被改了\n").unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-editor", cx);
+            window.press("ctrl-end", cx);
+            window.input("// 以我为准\n", cx);
+            window.press("ctrl-s", cx);
+        })
+        .unwrap();
+        settle(cx, "the second conflict", &|panel| panel.is_in_conflict());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files-overwrite", cx);
+        })
+        .unwrap();
+        settle(cx, "the overwrite", &|panel| !panel.is_in_conflict() && panel.said().as_deref() == Some("保存成功"));
+        assert_eq!(std::fs::read_to_string(project.join("src/new.rs")).unwrap(), "// 别人改的\n// 以我为准\n");
+        panel.update(cx, |panel, cx| panel.discard(cx));
+        settle(cx, "looking only again", &|panel| !panel.is_editing());
+        panel.update(cx, |panel, cx| panel.open("blob.bin", cx));
+        settle(cx, "the file it was on", &|panel| matches!(panel.preview(), Preview::Binary));
 
         // The other conversation works elsewhere: the panel follows, with nothing picked.
         shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));

@@ -242,6 +242,25 @@ pub struct FilesView {
     generation: u64,
     tree_scroll: UniformListScrollHandle,
     preview_scroll: UniformListScrollHandle,
+    /// The file in the editor is being changed, not only looked at.
+    editing: Option<Editing>,
+    /// Something to tell about the file shown: saved, or why not.
+    said: Option<(SharedString, bool)>,
+}
+
+/// A file being edited.
+struct Editing {
+    path: String,
+    /// What the core gave with the text: what it compares the file on
+    /// disk against when asked to write.
+    etag: String,
+    /// The file's lines end in CR LF; the editor's do not.
+    crlf: bool,
+    /// The editor's text as it was read or last saved.
+    saved: String,
+    saving: bool,
+    /// The file on disk is no longer what was read: saving asks first.
+    conflict: bool,
 }
 
 impl FilesView {
@@ -260,6 +279,8 @@ impl FilesView {
             generation: 0,
             tree_scroll: UniformListScrollHandle::new(),
             preview_scroll: UniformListScrollHandle::new(),
+            editing: None,
+            said: None,
         }
     }
 
@@ -296,7 +317,14 @@ impl FilesView {
 
     /// Look at another folder (or none).
     pub fn set_root(&mut self, root: Option<String>, cx: &mut Context<Self>) {
+        // With changes not saved the panel stays where they are, whatever
+        // conversation comes to the front.
+        if self.root != root && self.is_dirty(cx) {
+            return;
+        }
         if self.root != root {
+            self.editing = None;
+            self.said = None;
             self.root = root;
             self.generation += 1;
             self.tree = Tree::default();
@@ -367,6 +395,114 @@ impl FilesView {
         cx.notify();
     }
 
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// Whether the editor holds changes that are not on disk.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.editing.as_ref().is_some_and(|editing| self.editor.read(cx).value().as_ref() != editing.saved)
+    }
+
+    /// Whether the file was found changed on disk when it was to be saved.
+    pub fn is_in_conflict(&self) -> bool {
+        self.editing.as_ref().is_some_and(|editing| editing.conflict)
+    }
+
+    /// What was last said about the file shown.
+    pub fn said(&self) -> Option<SharedString> {
+        self.said.as_ref().map(|(said, _)| said.clone())
+    }
+
+    /// Make the file in the editor one that can be changed: read again
+    /// through the core, which gives with it what it needs back to tell
+    /// whether the file changed before it is saved.
+    pub fn begin_edit(&mut self, cx: &mut Context<Self>) {
+        let (Some(root), Some(path), Preview::Code(_), None) = (self.root.clone(), self.selected.clone(), &self.preview, &self.editing) else { return };
+        self.said = None;
+        self.asked += 1;
+        let (asked, core, window) = (self.asked, self.core.clone(), self.window);
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let (core, path) = (core.clone(), path.clone());
+                async move { core.file_for_edit(root, path).await }
+            });
+            let result = read.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.asked != asked {
+                        return;
+                    }
+                    match result {
+                        Ok(file) if file.readonly => this.said = Some(("File is read-only".into(), true)),
+                        Ok(file) => {
+                            let text = file.text.replace("\r\n", "\n");
+                            this.editor.update(cx, |editor, cx| editor.set_value(text.clone(), window, cx));
+                            this.editing = Some(Editing { path, etag: file.etag, crlf: file.crlf, saved: text, saving: false, conflict: false });
+                        }
+                        Err(error) => this.said = Some((error.into(), true)),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Write the editor's text to the file. Unless `overwrite`, only if
+    /// the file on disk is still what was read: something else having
+    /// written it meanwhile is said, and asked about.
+    pub fn save(&mut self, overwrite: bool, cx: &mut Context<Self>) {
+        let (Some(root), Some(editing)) = (self.root.clone(), self.editing.as_mut()) else { return };
+        if editing.saving {
+            return;
+        }
+        editing.saving = true;
+        let text = self.editor.read(cx).value().to_string();
+        let on_disk = if editing.crlf { text.replace('\n', "\r\n") } else { text.clone() };
+        let (path, expected, core) = (editing.path.clone(), (!overwrite).then(|| editing.etag.clone()), self.core.clone());
+        let bytes = on_disk.len();
+        cx.spawn(async move |this, cx| {
+            let written = core.spawn({
+                let core = core.clone();
+                async move { core.save_file(root, path, on_disk, expected).await }
+            });
+            let result = written.await.unwrap_or_else(|error| Err(crate::core::SaveError::Other(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                let saved = this.catalog.t("McpSettings.toasts.saveSuccess");
+                let Some(editing) = this.editing.as_mut() else { return };
+                editing.saving = false;
+                match result {
+                    Ok(etag) => {
+                        tracing::info!("[native] file saved bytes={bytes}");
+                        editing.etag = etag;
+                        editing.saved = text;
+                        editing.conflict = false;
+                        this.said = Some((saved.into(), false));
+                    }
+                    Err(crate::core::SaveError::ChangedOnDisk) => {
+                        tracing::info!("[native] file not saved: changed on disk");
+                        editing.conflict = true;
+                        this.said = None;
+                    }
+                    Err(crate::core::SaveError::Other(error)) => this.said = Some((error.into(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Give up what was changed: the file is shown again as it is on disk.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing) = self.editing.take() {
+            self.said = None;
+            self.show(editing.path, cx);
+            cx.notify();
+        }
+    }
+
     /// Click a line: a directory opens or closes, a file is shown.
     pub fn pick(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(row) = self.rows.iter().find(|row| row.path == path).cloned() else { return };
@@ -383,6 +519,15 @@ impl FilesView {
 
     fn show(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
+        // Another file would take the editor, and the changes in it with it.
+        if self.is_dirty(cx) {
+            let unsaved = self.catalog.t("AcpAgentSettings.kimiCode.statusDirty");
+            self.said = Some((unsaved.into(), true));
+            cx.notify();
+            return;
+        }
+        self.editing = None;
+        self.said = None;
         self.selected = Some(path.clone());
         self.preview = Preview::Loading;
         self.asked += 1;
@@ -557,6 +702,46 @@ impl Render for FilesView {
                     None => t("Folder.auxPanel.tabs.files"),
                 },
             ))
+            // A file in the editor can be changed; while it is, the ways
+            // to keep the changes and to give them up.
+            .when(matches!(self.preview, Preview::Code(_)) && self.editing.is_none(), |header| {
+                header.child(
+                    div().id("files-edit").test_support().flex_none().child(
+                        Button::new("files-edit-button")
+                            .ghost()
+                            .xsmall()
+                            .label(t("Folder.fileWorkspace.editSource"))
+                            .on_click(cx.listener(|this, _, _, cx| this.begin_edit(cx))),
+                    ),
+                )
+            })
+            .when_some(self.editing.as_ref(), |header, editing| {
+                let dirty = self.is_dirty(cx);
+                header
+                    .when(dirty, |header| {
+                        header.child(div().flex_none().text_xs().text_color(cx.theme().warning).child(t("Folder.fileWorkspacePanel.unsaved")))
+                    })
+                    .child(
+                        div().id("files-save").test_support().flex_none().child(
+                            Button::new("files-save-button")
+                                .xsmall()
+                                .when(dirty, |button| button.primary())
+                                .when(!dirty, |button| button.ghost())
+                                .label(t("Folder.conversationCard.save"))
+                                .loading(editing.saving)
+                                .on_click(cx.listener(|this, _, _, cx| this.save(false, cx))),
+                        ),
+                    )
+                    .child(
+                        div().id("files-discard").test_support().flex_none().child(
+                            Button::new("files-discard-button")
+                                .ghost()
+                                .xsmall()
+                                .label(t(if dirty { "Folder.workspaceDialog.discardPending" } else { "Folder.fileWorkspace.close" }))
+                                .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
+                        ),
+                    )
+            })
             .child(
                 div().id("files-refresh").test_support().child(
                     Button::new("files-refresh-button")
@@ -566,6 +751,48 @@ impl Render for FilesView {
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 ),
             );
+        // Under the header: what was said about the file, or, when it was
+        // found changed on disk, the question of what to do about it.
+        let word = if self.is_in_conflict() {
+            let path = self.selected.clone().unwrap_or_default();
+            let changed = self.catalog.tf("Folder.fileTreeTab.externalConflictDialog.descriptionWithPath", &[("path", path.as_str().into())]);
+            Some(
+                h_flex()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().flex_1().min_w_0().text_color(cx.theme().warning).child(changed))
+                    .child(
+                        div().id("files-reload").test_support().flex_none().child(
+                            Button::new("files-reload-button")
+                                .outline()
+                                .xsmall()
+                                .label(t("Folder.fileTreeTab.reloadFromDisk"))
+                                .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
+                        ),
+                    )
+                    .child(
+                        div().id("files-overwrite").test_support().flex_none().child(
+                            Button::new("files-overwrite-button")
+                                .danger()
+                                .xsmall()
+                                .label(t("BackupSettings.restore.external.forceOverwrite"))
+                                .on_click(cx.listener(|this, _, _, cx| this.save(true, cx))),
+                        ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            self.said.clone().map(|(said, grave)| {
+                let colour = if grave { cx.theme().danger } else { cx.theme().muted_foreground };
+                div().flex_none().px_3().py_1().text_xs().text_color(colour).child(said).into_any_element()
+            })
+        };
         let note = |text: SharedString, cx: &mut Context<Self>| {
             div().flex_1().p_4().text_sm().text_color(cx.theme().muted_foreground).child(text).into_any_element()
         };
@@ -592,9 +819,14 @@ impl Render for FilesView {
             ),
             Preview::Code(_) => Some(
                 div()
+                    .id("file-editor")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
-                    .child(Editor::new(&self.editor).readonly(true).appearance(false).bordered(false).h_full())
+                    // Ctrl+S with the keyboard in the editor saves.
+                    .key_context(crate::keys::FILE_EDITOR)
+                    .on_action(cx.listener(|this, _: &crate::keys::SaveFile, _, cx| this.save(false, cx)))
+                    .child(Editor::new(&self.editor).readonly(self.editing.is_none()).appearance(false).bordered(false).h_full())
                     .into_any_element(),
             ),
             Preview::Plain(lines) => Some(
@@ -621,6 +853,7 @@ impl Render for FilesView {
             .border_l_1()
             .border_color(cx.theme().border)
             .child(header)
+            .children(word)
             .child(div().flex_1().min_h_0().child(body))
     }
 }

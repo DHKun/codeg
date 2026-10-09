@@ -90,6 +90,8 @@ pub enum DevCommand {
     DragAcross(usize),
     /// Put what is selected in the transcript into the composer as a quote.
     Quote,
+    /// Make the file shown in the files panel one that can be changed.
+    FileEdit,
     /// Bring the palette up (or put it away), with this typed into it.
     Palette(Option<String>),
     /// Drag the mouse along a row of the terminal in front, from one
@@ -161,6 +163,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "drag-across" => Some(DevCommand::DragAcross(value("answer").and_then(|back| back.parse().ok()).unwrap_or(0))),
         "quote" => Some(DevCommand::Quote),
         "palette" => Some(DevCommand::Palette(value("query"))),
+        "file-edit" => Some(DevCommand::FileEdit),
         "terminal-select" => Some(DevCommand::TerminalSelect {
             row: value("row")?.parse().ok()?,
             from: value("from").and_then(|from| from.parse().ok()).unwrap_or(0),
