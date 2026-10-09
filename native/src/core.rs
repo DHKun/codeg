@@ -1139,6 +1139,61 @@ impl Core {
         codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(words!())
     }
 
+    /// What the sessions cost over `range`, from the core's table of it.
+    pub async fn usage_report(&self, range: crate::usage::Range) -> Result<crate::usage::Report, String> {
+        use codeg_lib::models::token_usage::{TokenUsageBreakdownItem, TokenUsageFilter};
+        use crate::usage::{Costly, Point, Range, Report, Share};
+        let conn = &self.state.db.conn;
+        let now = chrono::Utc::now();
+        let offset = chrono::Local::now().offset().local_minus_utc() / 60;
+        let filter = TokenUsageFilter {
+            start: match range {
+                Range::Days(days) => Some(now - chrono::Duration::days(i64::from(days))),
+                Range::All => None,
+            },
+            end: Some(now),
+            tz_offset_minutes: offset,
+            ..Default::default()
+        };
+        let report = codeg_lib::commands::token_usage::token_usage_report_core(conn, filter).await.map_err(words!())?;
+        let status = codeg_lib::commands::token_usage::token_usage_status_core(conn).await.ok();
+        let shares = |items: Vec<TokenUsageBreakdownItem>| -> Vec<Share> {
+            items.into_iter().map(|item| Share { label: item.label, tokens: item.total_tokens, conversations: item.conversation_count }).collect()
+        };
+        // An agent by the name it is shown under, not the one it is stored under.
+        let shown = |agent: &str| AgentType::from_wire(agent).map_or_else(|| agent.to_string(), |agent| agent.to_string());
+        let totals = report.totals;
+        Ok(Report {
+            tokens: [totals.input_tokens, totals.output_tokens, totals.cache_read_tokens, totals.cache_creation_tokens],
+            total: totals.total_tokens,
+            turns: totals.turn_count,
+            conversations: totals.conversation_count,
+            active_days: totals.active_days,
+            took_ms: totals.duration_ms,
+            trend: report.series.into_iter().map(|point| Point { label: point.bucket_key, tokens: point.total_tokens }).collect(),
+            by_agent: shares(report.by_agent).into_iter().map(|share| Share { label: shown(&share.label), ..share }).collect(),
+            by_model: shares(report.by_model),
+            by_folder: shares(report.by_folder),
+            costly: report
+                .top_conversations
+                .into_iter()
+                .map(|item| Costly { conversation: item.conversation_id, title: item.title, agent: shown(&item.agent_type), tokens: item.total_tokens })
+                .collect(),
+            counted_at: status.and_then(|status| status.last_synced_at),
+        })
+    }
+
+    /// Bring the core's table of what sessions cost up to date: reads the
+    /// agents' session records for the conversations that moved since.
+    /// Returns how many were counted, and how many could not be read.
+    pub async fn usage_count(&self) -> Result<(u32, u32), String> {
+        use codeg_lib::commands::token_usage::{token_usage_sync_core, TokenUsageSyncMode};
+        token_usage_sync_core(&self.state.db.conn, &self.state.emitter, TokenUsageSyncMode::Incremental)
+            .await
+            .map(|result| (result.synced, result.failed))
+            .map_err(words!())
+    }
+
     /// The MCP servers in the agents' own configuration files, the agents
     /// whose file could not be read (and why), and the agents a server can
     /// be given to: `(the core's name for it, the name it is shown under)`.

@@ -175,5 +175,47 @@ fn sessions_found_on_disk_are_listed_ticked_and_brought_in(cx: &mut TestAppConte
         "{transcript:?}"
     );
     assert_eq!(sandbox.agents_running(), 0, "reading starts no agent");
+
+    // What they cost, on the usage page: nothing until the agents' records
+    // have been counted, then the two sessions' tokens, which are from last
+    // spring and so only in the range that takes in everything.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("usage-toggle", cx);
+    })
+    .unwrap();
+    let usage = shell.update(cx, |shell, _| shell.usage_page()).expect("the usage page");
+    until(cx, &shell, "the report", |_, cx| usage.read(cx).report().is_some() && !usage.read(cx).is_busy());
+    assert_eq!(usage.update(cx, |usage, _| usage.report().map(|report| (report.total, report.counted_at.is_some()))), Some((0, false)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("usage-count", cx);
+    })
+    .unwrap();
+    until(cx, &shell, "the counting", |_, cx| !usage.read(cx).is_busy() && usage.read(cx).report().is_some_and(|report| report.counted_at.is_some()));
+    assert_eq!(usage.update(cx, |usage, _| usage.report().map(|report| report.total)), Some(0), "nothing in the last thirty days");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("usage-rangeAll", cx);
+    })
+    .unwrap();
+    until(cx, &shell, "all of it", |_, cx| !usage.read(cx).is_busy() && usage.read(cx).report().is_some_and(|report| report.total > 0));
+    let report = usage.update(cx, |usage, _| usage.report().cloned()).unwrap();
+    assert_eq!(report.tokens, [2000, 400, 800, 600], "read, written, read from the cache, written to it: two sessions' worth");
+    assert_eq!((report.conversations, report.turns, report.active_days), (2, 2, 1));
+    assert_eq!(report.by_model.iter().map(|share| (share.label.as_str(), share.conversations)).collect::<Vec<_>>(), [("claude-sonnet-4-6", 2)]);
+    assert_eq!(report.by_agent.len(), 1);
+    assert_eq!(report.by_folder.len(), 2);
+    assert_eq!(report.costly.len(), 2);
+    // One of the costly ones is opened from there.
+    let wanted = report.costly[1].conversation;
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("usage-conversation", 1usize), cx);
+    })
+    .unwrap();
+    until(cx, &shell, "the conversation", |shell, cx| {
+        shell.usage_page().is_none() && shell.front_conversation().is_some_and(|view| view.read(cx).conversation_id() == Some(wanted))
+    });
     runtime.shutdown_timeout(Duration::from_secs(2));
 }

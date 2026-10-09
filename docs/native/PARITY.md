@@ -312,7 +312,7 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 13.1 | 用量看板：筛选、图表、同步 | `token-usage/` | `token_usage_report`、`token_usage_facets`、`token_usage_sync` | `token-usage-sync://progress` | 图表 | 未开始 |
+| 13.1 | 用量看板：筛选、图表、同步 | `token-usage/` | `token_usage_report`、`token_usage_facets`、`token_usage_sync` | `token-usage-sync://progress` | 图表 | 进行中。「Token 用量」页：时间范围、总量和四种 token 的构成、按天趋势、按智能体 / 模型 / 文件夹分布、消耗最高的会话、手动刷新统计。筛选、粒度、对比、热力图、全量重建没做 |
 | 13.2 | 用量分享卡片 | `token-usage/share-card` | — | — | 离屏渲染成图 | 未开始 |
 | 13.3 | 项目启动器：shadcn、hyperframes | `project-boot/`、`app/project-boot` | `detect_package_manager`、`create_shadcn_project`、`create_hyperframes_project` | `folder://open-in-workspace` | shadcn 预览现在是网页，需要替代方案 | 未开始 |
 | 13.4 | 备份与恢复 | `settings/backup-settings` | `backup_*` 11 个：9 个的逻辑在 web handler 里，`backup_create` 只有桌面壳版本，`backup_create_ticket` 是 web 专用 | `backup://progress` | S5 | 未开始 |

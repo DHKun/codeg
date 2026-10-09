@@ -1299,6 +1299,47 @@ def check_fonts() -> dict:
     return result
 
 
+def check_usage() -> dict:
+    """The usage page, against made-up sessions under a home directory of
+    its own: nothing of the user's is read."""
+    data, home, work = (REPO / ".native-work" / name for name in ("usage-data", "usage-home", "usage-work"))
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, home, work):
+        shutil.rmtree(scratch, ignore_errors=True)
+    projects = home / ".claude" / "projects"
+    now = time.time()
+    stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - ago))
+    models = ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-6"]
+    for index in range(24):
+        cwd = work / ("前端" if index % 3 == 0 else "后端" if index % 3 == 1 else "文档")
+        cwd.mkdir(parents=True, exist_ok=True)
+        session, ago = f"usage-sess-{index:03d}", index * 86400 * 1.3 + 3600 * (index % 7)
+        lines = [
+            {"type": "user", "sessionId": session, "timestamp": stamp(ago + 60), "uuid": f"{session}-u", "cwd": str(cwd),
+             "message": {"content": [{"type": "text", "text": f"第 {index} 个问题"}]}},
+            {"type": "assistant", "sessionId": session, "timestamp": stamp(ago), "uuid": f"{session}-a",
+             "message": {"model": models[index % len(models)], "content": [{"type": "text", "text": "答"}],
+                         "usage": {"input_tokens": 800 + 37 * index, "output_tokens": 300 + 91 * (index % 5),
+                                   "cache_creation_input_tokens": 1500 * (index % 4), "cache_read_input_tokens": 9000 + 2100 * (index % 6)}}},
+        ]
+        project = projects / str(cwd).replace("/", "-")
+        project.mkdir(parents=True, exist_ok=True)
+        (project / f"{session}.jsonl").write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines))
+    run = Run("usage", ["--import"], env=dict(os.environ, CODEG_NATIVE_DEV="1", HOME=str(home)), seconds=60, data=data)
+    result = {"imported": run.wait_for("[native] import ", timeout=30)}
+    run.find_window()
+    run.link("codeg://dev/usage")
+    time.sleep(0.8)
+    run.link("codeg://dev/usage?do=count")
+    result["counted"] = run.wait_for("[native] usage counted", timeout=30)
+    run.link("codeg://dev/usage?do=90")
+    time.sleep(1.2)
+    run.screenshot("6-usage.png", shots)
+    result["children"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
+    run.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 #: Checks that measure the real displays, so mean nothing off-screen.
@@ -1307,7 +1348,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "claude": check_claude}
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "claude": check_claude}
 
 
 def main() -> int:

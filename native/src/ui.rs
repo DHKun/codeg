@@ -143,6 +143,8 @@ enum Page {
     Settings,
     /// The sessions the agents keep on this machine, to pick from.
     Import,
+    /// What the sessions have cost.
+    Usage,
 }
 
 /// The main window the application's keys act on: the one made last.
@@ -160,6 +162,7 @@ pub enum Go {
     Key,
     Side(Side),
     Import,
+    Usage,
     Conversation(i32),
     /// A new conversation in this folder.
     NewIn(i32),
@@ -301,6 +304,7 @@ pub struct Shell {
     log: Option<Entity<LogView>>,
     details: Option<Entity<DetailsView>>,
     import_view: Option<Entity<crate::importing::ImportView>>,
+    usage_view: Option<Entity<crate::usage::UsageView>>,
     /// The part of the settings page that is shown.
     section: Section,
     quick_view: Option<Entity<crate::quick::QuickView>>,
@@ -445,6 +449,7 @@ impl Shell {
             log: None,
             details: None,
             import_view: None,
+            usage_view: None,
             section: Section::General,
             quick_view: None,
             logs_view: None,
@@ -1105,6 +1110,7 @@ impl Shell {
             line(self.t("Folder.auxPanel.tabs.commits"), None, Go::Side(Side::Log)),
             line(self.t("Folder.sessionDetails.menuLabel"), None, Go::Side(Side::Details)),
             line(self.t("Folder.conversationCard.importLocalSessions"), None, Go::Import),
+            line(self.t("TokenUsage.title"), None, Go::Usage),
         ]);
         let folders = self
             .sidebar
@@ -1153,6 +1159,11 @@ impl Shell {
                 }
             }
             Some(Go::Import) => self.toggle_import_page(cx),
+            Some(Go::Usage) => {
+                if self.page != Page::Usage {
+                    self.toggle_usage_page(cx);
+                }
+            }
             Some(Go::Conversation(id)) => self.open_conversation(id, cx),
             Some(Go::NewIn(folder)) => self.new_conversation(folder, None, cx),
             Some(Go::File(path)) => {
@@ -2118,6 +2129,7 @@ impl Shell {
             DevCommand::FileRender => "file-render",
             DevCommand::Log => "log",
             DevCommand::Details => "details",
+            DevCommand::Usage(_) => "usage",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
             DevCommand::OpenFolder(_) => "open-folder",
@@ -2274,6 +2286,20 @@ impl Shell {
             }),
             DevCommand::Log => self.toggle_log(cx),
             DevCommand::Details => self.toggle_details(cx),
+            DevCommand::Usage(None) => self.toggle_usage_page(cx),
+            DevCommand::Usage(Some(what)) => {
+                if let Some(page) = self.usage_page() {
+                    page.update(cx, |page, cx| match what.as_str() {
+                        "count" => page.count(cx),
+                        "all" => page.set_range(crate::usage::Range::All, cx),
+                        days => {
+                            if let Ok(days) = days.parse() {
+                                page.set_range(crate::usage::Range::Days(days), cx);
+                            }
+                        }
+                    });
+                }
+            }
             DevCommand::Commit { index, file } => {
                 if let Some(panel) = self.log_panel() {
                     panel.update(cx, |panel, cx| match file.and_then(|file| panel.files().get(file).map(|file| file.path.clone())) {
@@ -2382,6 +2408,40 @@ impl Shell {
         cx.notify();
     }
 
+    /// Show the page of what the sessions have cost, or go back to the
+    /// conversations.
+    pub fn toggle_usage_page(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Usage {
+            self.page = Page::Conversations;
+            self.usage_view = None;
+            self.focus_front = true;
+            cx.notify();
+            return;
+        }
+        let Some(core) = self.core.clone() else { return };
+        let catalog = self.catalog.clone();
+        let view = cx.new(|cx| crate::usage::UsageView::new(core, catalog, cx));
+        cx.subscribe(&view, |this, _, event: &crate::usage::UsageEvent, cx| match event {
+            crate::usage::UsageEvent::Open(id) => {
+                this.usage_view = None;
+                this.open_conversation(*id, cx);
+            }
+            crate::usage::UsageEvent::Closed => {
+                if this.page == Page::Usage {
+                    this.toggle_usage_page(cx);
+                }
+            }
+        })
+        .detach();
+        self.usage_view = Some(view);
+        self.page = Page::Usage;
+        cx.notify();
+    }
+
+    pub fn usage_page(&self) -> Option<Entity<crate::usage::UsageView>> {
+        self.usage_view.clone().filter(|_| self.page == Page::Usage)
+    }
+
     pub fn import_page(&self) -> Option<Entity<crate::importing::ImportView>> {
         self.import_view.clone().filter(|_| self.page == Page::Import)
     }
@@ -2469,6 +2529,10 @@ impl Shell {
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.import_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.usage_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -2868,14 +2932,30 @@ impl Shell {
                 .flex_1()
                 .into_any_element()
         };
-        let footer = h_flex().flex_none().p_2().border_t_1().border_color(cx.theme().border).child(
-            Button::new("settings")
-                .ghost()
-                .small()
-                .selected(self.page == Page::Settings)
-                .label(self.t("SettingsShell.title"))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
-        );
+        let footer = h_flex()
+            .flex_none()
+            .p_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("settings")
+                    .ghost()
+                    .small()
+                    .selected(self.page == Page::Settings)
+                    .label(self.t("SettingsShell.title"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+            )
+            .child(
+                div().id("usage-toggle").test_support().child(
+                    Button::new("usage-toggle-button")
+                        .ghost()
+                        .small()
+                        .selected(self.page == Page::Usage)
+                        .label(self.t("TokenUsage.title"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_usage_page(cx))),
+                ),
+            );
         v_flex().size_full().bg(cx.theme().sidebar).child(header).child(search).child(body).child(footer)
     }
 
@@ -3261,6 +3341,10 @@ impl Render for Shell {
             Page::Conversations => self.render_conversation(cx),
             Page::Settings => self.render_settings(cx),
             Page::Import => match &self.import_view {
+                Some(view) => div().size_full().child(view.clone()).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Page::Usage => match &self.usage_view {
                 Some(view) => div().size_full().child(view.clone()).into_any_element(),
                 None => div().into_any_element(),
             },

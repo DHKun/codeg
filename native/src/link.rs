@@ -104,6 +104,10 @@ pub enum DevCommand {
     Log,
     /// Show or hide what is known about the conversation in front.
     Details,
+    /// The usage page: shown or hidden; or, with it up, the agents'
+    /// records counted (`count`), or another range looked at (`all`, or a
+    /// number of days).
+    Usage(Option<String>),
     /// In that panel: click the commit at this place, or, with a file
     /// named by its place, that file of the commit that is open.
     Commit { index: usize, file: Option<usize> },
@@ -177,6 +181,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         }),
         "log" => Some(DevCommand::Log),
         "details" => Some(DevCommand::Details),
+        "usage" => Some(DevCommand::Usage(value("do"))),
         "commit" => Some(DevCommand::Commit {
             index: value("index").and_then(|index| index.parse().ok()).unwrap_or(0),
             file: value("file").and_then(|file| file.parse().ok()),

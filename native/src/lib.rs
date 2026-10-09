@@ -34,4 +34,5 @@ pub mod terminal;
 pub mod tool;
 pub mod tools_setting;
 pub mod ui;
+pub mod usage;
 pub mod window_state;
