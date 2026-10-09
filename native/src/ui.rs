@@ -152,6 +152,17 @@ struct Front(WeakEntity<Shell>, AnyWindowHandle);
 
 impl Global for Front {}
 
+/// The colours new tags are given, in turn.
+const TAG_COLOURS: [&str; 8] = ["#3b82f6", "#22c55e", "#f59e0b", "#ef4444", "#a855f7", "#14b8a6", "#ec4899", "#64748b"];
+
+/// A tag's colour as stored (`#rrggbb`), for drawing; grey when it is not one.
+fn tag_colour(stored: &str) -> Hsla {
+    match u32::from_str_radix(stored.trim_start_matches('#'), 16) {
+        Ok(value) if stored.len() == 7 => rgb(value).into(),
+        _ => rgb(0x64748b).into(),
+    }
+}
+
 /// The form a repository is cloned from.
 struct Cloning {
     url: Entity<InputState>,
@@ -310,6 +321,10 @@ pub struct Shell {
     deleting: Option<i32>,
     /// The folder whose row is a box to type its alias into.
     aliasing: Option<(i32, Entity<InputState>)>,
+    /// Only conversations with this tag are listed.
+    tag_filter: Option<i32>,
+    /// The conversation whose row is a box to type a new tag's name into.
+    tagging: Option<(i32, Entity<InputState>)>,
     /// The box to search actions, conversations and files in, while it is up.
     palette: Option<Entity<CommandState>>,
     /// The front folder's files, for it: read when it comes up.
@@ -463,6 +478,8 @@ impl Shell {
             renaming_since: Instant::now(),
             deleting: None,
             aliasing: None,
+            tag_filter: None,
+            tagging: None,
             palette: None,
             palette_files: Rc::new(Vec::new()),
             changes: None,
@@ -1657,6 +1674,124 @@ impl Shell {
         .detach();
     }
 
+    /// The tags there are: `(id, name)`, in their own order.
+    pub fn tags(&self) -> Vec<(i32, String)> {
+        self.sidebar.tags.iter().map(|tag| (tag.id, tag.name.clone())).collect()
+    }
+
+    /// The tag only whose conversations are listed, if the list is narrowed to one.
+    pub fn tag_filter(&self) -> Option<i32> {
+        self.tag_filter
+    }
+
+    /// List only the conversations with this tag; asked for the tag that
+    /// is in force already, or for none, list them all again.
+    pub fn filter_by_tag(&mut self, tag: Option<i32>, cx: &mut Context<Self>) {
+        self.tag_filter = tag.filter(|tag| self.tag_filter != Some(*tag));
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Give a conversation a tag, or take it off it.
+    pub fn set_tag(&mut self, conversation: i32, tag: i32, on: bool, cx: &mut Context<Self>) {
+        self.change(cx, move |core| async move { core.set_tag(conversation, tag, on).await });
+    }
+
+    /// Turn a conversation's row into a box for the name of a new tag,
+    /// which the conversation is then given. Enter makes it; leaving the
+    /// box does not.
+    pub fn begin_tag(&mut self, conversation: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(self.t("ConversationTags.form.createTitle")));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.subscribe(&input, move |this, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let name = input.read(cx).value().to_string();
+                this.create_tag(conversation, name, cx);
+            }
+            InputEvent::Blur => {
+                let settled = this.renaming_since.elapsed() > Duration::from_millis(300);
+                if settled && this.tagging.as_ref().is_some_and(|(tagged, _)| *tagged == conversation) {
+                    this.tagging = None;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        self.renaming = None;
+        self.deleting = None;
+        self.tagging = Some((conversation, input));
+        self.renaming_since = Instant::now();
+        cx.notify();
+    }
+
+    /// Make a tag of this name and give it to the conversation. A name
+    /// that is taken gives the conversation the tag that has it.
+    pub fn create_tag(&mut self, conversation: i32, name: String, cx: &mut Context<Self>) {
+        self.tagging = None;
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            cx.notify();
+            return;
+        }
+        if let Some(existing) = self.sidebar.tags.iter().find(|tag| tag.name == name && tag.folder.is_none()).map(|tag| tag.id) {
+            self.set_tag(conversation, existing, true, cx);
+            return;
+        }
+        // The next colour round the wheel.
+        let colour = TAG_COLOURS[self.sidebar.tags.len() % TAG_COLOURS.len()].to_string();
+        self.change(cx, move |core| async move {
+            let tag = core.create_tag(name, colour).await?;
+            core.set_tag(conversation, tag, true).await
+        });
+        cx.notify();
+    }
+
+    /// Delete a tag: it comes off every conversation that has it.
+    pub fn delete_tag(&mut self, tag: i32, cx: &mut Context<Self>) {
+        if self.tag_filter == Some(tag) {
+            self.tag_filter = None;
+        }
+        self.change(cx, move |core| async move { core.delete_tag(tag).await });
+    }
+
+    /// Under the search box, once there are tags: one chip to a tag, to
+    /// list only what has it.
+    fn render_tags(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.sidebar.tags.is_empty() {
+            return None;
+        }
+        let delete = self.t("Folder.conversationCard.delete");
+        let shell = cx.entity().downgrade();
+        let chips = self.sidebar.tags.iter().enumerate().map(|(index, tag)| {
+            let (id, on) = (tag.id, self.tag_filter == Some(tag.id));
+            let (delete, shell) = (delete.clone(), shell.clone());
+            h_flex()
+                .id(("tag", index))
+                .test_support()
+                .flex_none()
+                .px_2()
+                .gap_1()
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(if on { cx.theme().primary } else { cx.theme().border })
+                .when(on, |chip| chip.bg(cx.theme().accent))
+                .text_xs()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.filter_by_tag(Some(id), cx)))
+                .child(div().size_2().rounded_full().bg(tag_colour(&tag.colour)))
+                .child(tag.name.clone())
+                .context_menu(move |menu, _, _| {
+                    let shell = shell.clone();
+                    menu.item(PopupMenuItem::new(delete.clone()).on_click(move |_, _, cx| {
+                        let _ = shell.update(cx, |this, cx| this.delete_tag(id, cx));
+                    }))
+                })
+        });
+        Some(h_flex().id("tags").flex_none().px_2().pb_1().gap_1().flex_wrap().children(chips).into_any_element())
+    }
+
     /// Say that a conversation is done with, or that it is not after all.
     pub fn set_conversation_done(&mut self, id: i32, done: bool, cx: &mut Context<Self>) {
         let status = if done { "completed" } else { "pending_review" };
@@ -2534,7 +2669,7 @@ impl Shell {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = flatten(&self.sidebar, &self.collapsed, &self.query);
+        self.rows = flatten(&self.sidebar, &self.collapsed, &self.query, self.tag_filter);
     }
 
     /// Show the page that lists what the agents keep on this machine, to
@@ -2967,6 +3102,10 @@ impl Shell {
         if let Some((_, input)) = self.renaming.as_ref().filter(|(renamed, _)| *renamed == id) {
             return row.child(div().flex_1().min_w_0().child(Input::new(input).small())).into_any_element();
         }
+        // Being given a new tag: a box for its name.
+        if let Some((_, input)) = self.tagging.as_ref().filter(|(tagged, _)| *tagged == id) {
+            return row.child(div().flex_1().min_w_0().child(Input::new(input).small())).into_any_element();
+        }
         // Asked whether to delete it.
         if self.deleting == Some(id) {
             return row
@@ -3002,9 +3141,21 @@ impl Shell {
             self.t(if done { "Folder.conversationCard.reopen" } else { "Folder.conversationCard.markCompleted" }),
         );
         let shell = cx.entity().downgrade();
+        // Its tags: a dot each for the first few, and for the menu, each tag with whether it has it.
+        let its: Vec<&crate::core::Tag> = self.sidebar.tags.iter().filter(|tag| summary.tag_ids.contains(&tag.id)).collect();
+        let dots = its.iter().take(4).map(|tag| div().flex_none().size_2().rounded_full().bg(tag_colour(&tag.colour)));
+        let offered: Vec<(i32, String, bool)> = self
+            .sidebar
+            .tags
+            .iter()
+            .filter(|tag| tag.folder.is_none() || tag.folder == Some(summary.folder_id))
+            .map(|tag| (tag.id, tag.name.clone(), summary.tag_ids.contains(&tag.id)))
+            .collect();
+        let (tags_label, new_tag) = (self.t("ConversationTags.tags"), self.t("ConversationTags.newTag"));
         row.cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id, cx)))
             .child(div().flex_1().min_w_0().truncate().text_sm().child(self.title_of(summary)))
+            .children(dots)
             .child(
                 div()
                     .flex_none()
@@ -3012,8 +3163,25 @@ impl Shell {
                     .text_color(cx.theme().muted_foreground)
                     .child(short_time(summary.updated_at)),
             )
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, window, cx| {
                 let (to_rename, to_pin, to_delete, to_mark) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
+                let (to_tag, to_name, offered, new_tag) = (shell.clone(), shell.clone(), offered.clone(), new_tag.clone());
+                let menu = menu.submenu(tags_label.clone(), window, cx, move |mut menu, _, _| {
+                    for (tag, name, has) in &offered {
+                        let (shell, tag, has) = (to_tag.clone(), *tag, *has);
+                        menu = menu.item(PopupMenuItem::new(name.clone()).checked(has).on_click(move |_, _, cx| {
+                            let _ = shell.update(cx, |this, cx| this.set_tag(id, tag, !has, cx));
+                        }));
+                    }
+                    let shell = to_name.clone();
+                    menu.separator().item(PopupMenuItem::new(new_tag.clone()).on_click(move |_, window, cx| {
+                        // Once the menus have closed: they take the focus back as they go.
+                        let shell = shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |this, cx| this.begin_tag(id, window, cx));
+                        });
+                    }))
+                });
                 menu.item(PopupMenuItem::new(rename.clone()).on_click(move |_, window, cx| {
                     // Once the menu has closed: it takes the focus back as it goes.
                     let shell = to_rename.clone();
@@ -3131,7 +3299,15 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_usage_page(cx))),
                 ),
             );
-        v_flex().size_full().bg(cx.theme().sidebar).child(header).children(self.render_clone(cx)).child(search).child(body).child(footer)
+        v_flex()
+            .size_full()
+            .bg(cx.theme().sidebar)
+            .child(header)
+            .children(self.render_clone(cx))
+            .child(search)
+            .children(self.render_tags(cx))
+            .child(body)
+            .child(footer)
     }
 
     /// The tabs' titles and states, read out of the views that exist.
@@ -3588,10 +3764,14 @@ impl Render for Shell {
 /// With a `query`, only conversations whose title contains it (in any
 /// case) are listed, folders without a match are left out, and a collapsed
 /// folder is opened: a match must not hide.
-fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str) -> Vec<Row> {
+fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str, tag: Option<i32>) -> Vec<Row> {
     let query = query.trim().to_lowercase();
+    // Looking for something, by what it is called or what it is tagged with.
+    let narrowed = !query.is_empty() || tag.is_some();
     let matches = |index: &usize| {
-        query.is_empty() || sidebar.conversations[*index].title.as_deref().unwrap_or_default().to_lowercase().contains(&query)
+        let conversation = &sidebar.conversations[*index];
+        (query.is_empty() || conversation.title.as_deref().unwrap_or_default().to_lowercase().contains(&query))
+            && tag.is_none_or(|tag| conversation.tag_ids.contains(&tag))
     };
     // The conversation of an agent that was handed work belongs to the
     // tool call that started it, not to the list; and what is in a folder
@@ -3627,13 +3807,13 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str) -> Vec<Row>
             continue;
         }
         let mut conversations = by_folder.remove(&id).unwrap_or_default();
-        let hidden = if query.is_empty() { sidebar.folders[folder].kind == FolderKind::Chat } else { true };
+        let hidden = if narrowed { true } else { sidebar.folders[folder].kind == FolderKind::Chat };
         if conversations.is_empty() && hidden {
             continue;
         }
         conversations.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
         rows.push(Row::Folder { folder, conversations: conversations.len() });
-        if !query.is_empty() || !collapsed.contains(&id) {
+        if narrowed || !collapsed.contains(&id) {
             rows.extend(conversations.into_iter().map(Row::Conversation));
         }
     }
@@ -5293,6 +5473,62 @@ mod tests {
         assert!(shell.update(cx, |shell, _| shell.tabs.is_empty()));
         assert_eq!(shell.update(cx, |shell, _| title_of(shell, ids[1])).as_deref(), Some("乙"));
 
+        // Tagged: a tag made from the row and given to the conversation; the
+        // list narrowed to what has it; taken off again; and deleted.
+        let third = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = conversation_service::get_by_id(conn, ids[1]).await.unwrap().folder_id;
+            conversation_service::create(conn, folder, AgentType::ClaudeCode, Some("丙".into()), None).await.unwrap().id
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the third", |shell| shell.sidebar.conversations.len() == 2);
+        assert!(shell.update(cx, |shell, _| shell.tags().is_empty()));
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.begin_tag(ids[1], window, cx));
+            window.render_frame(cx);
+            window.input("待办", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let tags_of = |shell: &Shell, id: i32| shell.sidebar.conversations.iter().find(|row| row.id == id).map(|row| row.tag_ids.clone()).unwrap_or_default();
+        until(cx, &shell, "the tag", |shell| shell.tags().len() == 1 && tags_of(shell, ids[1]).len() == 1);
+        let tag = shell.update(cx, |shell, _| shell.tags()[0].clone());
+        assert_eq!(tag.1, "待办");
+        assert!(shell.update(cx, |shell, _| tags_of(shell, third).is_empty()));
+        // Its chip narrows the list to what has it; pressed again, everything is listed.
+        let listed = |shell: &Shell| {
+            shell.rows.iter().filter_map(|row| match row { Row::Conversation(at) => Some(shell.sidebar.conversations[*at].id), _ => None }).collect::<Vec<_>>()
+        };
+        assert_eq!(shell.update(cx, |shell, _| listed(shell).len()), 2);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("tag", 0usize), cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| (shell.tag_filter(), listed(shell))), (Some(tag.0), vec![ids[1]]));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("tag", 0usize), cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| (shell.tag_filter(), listed(shell).len())), (None, 2));
+        // The same name again gives the tag that has it, and makes no second one.
+        shell.update(cx, |shell, cx| shell.create_tag(third, "待办".into(), cx));
+        until(cx, &shell, "the third to have it", |shell| tags_of(shell, third) == [tag.0]);
+        assert_eq!(shell.update(cx, |shell, _| shell.tags().len()), 1);
+        shell.update(cx, |shell, cx| shell.set_tag(third, tag.0, false, cx));
+        until(cx, &shell, "the third to lose it", |shell| tags_of(shell, third).is_empty());
+        // Deleted while the list is narrowed to it: the list is whole again, and no conversation has it.
+        shell.update(cx, |shell, cx| {
+            shell.filter_by_tag(Some(tag.0), cx);
+            shell.delete_tag(tag.0, cx);
+        });
+        until(cx, &shell, "the tag to go", |shell| shell.tags().is_empty() && tags_of(shell, ids[1]).is_empty());
+        assert_eq!(shell.update(cx, |shell, _| (shell.tag_filter(), listed(shell).len())), (None, 2));
+        runtime.block_on(core.delete_conversation(third)).unwrap();
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the third to go", |shell| shell.sidebar.conversations.len() == 1);
+
         // Marked as done, and not after all.
         let status_of = |shell: &Shell, id: i32| shell.sidebar.conversations.iter().find(|row| row.id == id).map(|row| row.status.to_string());
         shell.update(cx, |shell, cx| shell.set_conversation_done(ids[1], true, cx));
@@ -5683,21 +5919,21 @@ mod tests {
         // The most recently opened folder first, its newest conversation
         // first; the folder with nothing in it keeps its header, which is
         // where a first conversation is started from.
-        let rows = flatten(&sidebar, &HashSet::new(), "");
+        let rows = flatten(&sidebar, &HashSet::new(), "", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
         assert_eq!(shown, ["[newer:2]", "c", "b", "[empty:0]", "[older:1]", "a"]);
 
         // A collapsed folder keeps its header and its count.
-        let rows = flatten(&sidebar, &HashSet::from([newer]), "");
+        let rows = flatten(&sidebar, &HashSet::from([newer]), "", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
         assert_eq!(shown, ["[newer:2]", "[empty:0]", "[older:1]", "a"]);
 
         // A search lists the titles that contain it, in any case, with the
         // folders they are in and nothing else; a collapsed folder opens.
-        let rows = flatten(&sidebar, &HashSet::from([newer]), " B ");
+        let rows = flatten(&sidebar, &HashSet::from([newer]), " B ", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
         assert_eq!(shown, ["[newer:1]", "b"]);
-        assert!(flatten(&sidebar, &HashSet::new(), "nothing like this").is_empty());
+        assert!(flatten(&sidebar, &HashSet::new(), "nothing like this", None).is_empty());
 
         // Pinned conversations move under their own heading, the one pinned
         // last first, and leave their folders.
@@ -5706,11 +5942,11 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
         let sidebar = core.sidebar().await.expect("the sidebar loads");
-        let rows = flatten(&sidebar, &HashSet::new(), "");
+        let rows = flatten(&sidebar, &HashSet::new(), "", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
         assert_eq!(shown, ["[pinned]", "c", "a", "[newer:1]", "b", "[empty:0]", "[older:0]"]);
         // A search reaches them too.
-        let rows = flatten(&sidebar, &HashSet::new(), "a");
+        let rows = flatten(&sidebar, &HashSet::new(), "a", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
         assert_eq!(shown, ["[pinned]", "a"]);
     }

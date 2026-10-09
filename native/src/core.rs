@@ -195,9 +195,22 @@ pub struct Sidebar {
     /// looked up in, whether or not the list shows it.
     pub folders: Vec<FolderDetail>,
     pub conversations: Vec<DbConversationSummary>,
+    /// The tags conversations can be given, in their own order.
+    pub tags: Vec<Tag>,
     /// The folders that are not on the list: taken off it by the user, or
     /// only ever known because an agent was handed work there.
     pub closed: std::collections::HashSet<i32>,
+}
+
+/// A tag conversations are marked with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub id: i32,
+    pub name: String,
+    /// `#rrggbb`.
+    pub colour: String,
+    /// The folder it belongs to, when it is one folder's own.
+    pub folder: Option<i32>,
 }
 
 /// The outcome of importing the agents' own session files.
@@ -532,7 +545,11 @@ impl Core {
             .filter(|folder| folder.kind == codeg_lib::db::entities::folder::FolderKind::Regular && !open.contains(&folder.id))
             .map(|folder| folder.id)
             .collect();
-        Ok(Sidebar { folders, conversations, closed })
+        let tags = codeg_lib::commands::conversation_tags::list_conversation_tags_core(&state.db)
+            .await
+            .map(|tags| tags.into_iter().map(|tag| Tag { id: tag.id, name: tag.name, colour: tag.color, folder: tag.folder_id }).collect())
+            .unwrap_or_default();
+        Ok(Sidebar { folders, conversations, tags, closed })
     }
 
     /// The turns of a stored conversation, parsed from the agent's own
@@ -1352,6 +1369,30 @@ impl Core {
         let state = &self.state;
         native_api::rename_conversation(&state.db.conn, &state.emitter, &state.chat_channel_manager, id, title)
             .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Make a tag any conversation can be given. Returns its id.
+    pub async fn create_tag(&self, name: String, colour: String) -> Result<i32, String> {
+        codeg_lib::commands::conversation_tags::create_conversation_tag_core(&self.state.emitter, &self.state.db, None, name, colour)
+            .await
+            .map(|tag| tag.id)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Delete a tag: it comes off every conversation that has it.
+    pub async fn delete_tag(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::conversation_tags::delete_conversation_tag_core(&self.state.emitter, &self.state.db, id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Give a conversation a tag, or take it off it.
+    pub async fn set_tag(&self, conversation: i32, tag: i32, on: bool) -> Result<(), String> {
+        let (add, remove) = if on { (vec![tag], vec![]) } else { (vec![], vec![tag]) };
+        codeg_lib::commands::conversation_tags::update_conversation_tags_core(&self.state.emitter, &self.state.db, conversation, add, remove)
+            .await
+            .map(drop)
             .map_err(|error| error.to_string())
     }
 

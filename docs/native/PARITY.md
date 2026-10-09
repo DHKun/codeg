@@ -148,7 +148,7 @@
 | 2.4 | 导入本地会话：扫描、勾选、导入 | `import-sessions/`、`app/import-sessions` | `scan_importable_sessions`、`import_selected_sessions`、`import_local_conversations` | `import-scan://progress` | — | 完成。「导入本地会话」打开一页：扫描、按文件夹分组、勾选（全选、清空、按文件夹）、导入所选、已删除的可恢复、导入后重新扫描。按 agent 筛选、搜索标题没做 |
 | 2.5 | 查看各 agent 的历史会话（15 个解析器） | `message/session-viewer-host` | `get_conversation`、`get_folder_conversation` | — | — | 进行中。Claude Code 和自定义 agent 的历史已在界面里看过；其余解析器走的是同一条路，还没逐个在界面上核对 |
 | 2.6 | 重命名、置顶、改状态、删除 | `conversations/conversation-manage-dialog` | `update_conversation_title`、`update_conversation_pinned`、`update_conversation_status`、`delete_conversation` | `conversation://changed` | — | 进行中。重命名（行内输入框）、置顶、标记为已完成或重新打开、删除（先确认）都在右键菜单里；批量操作没做 |
-| 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 未开始 |
+| 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 进行中。新建标签、给会话贴和撕、行上的色点、按一个标签筛选、删除标签。改名改色、排序、多标签筛选、文件夹专属标签、分支标签没做 |
 | 2.8 | 会话详情面板 | `conversations/conversation-detail-panel`、`session-details-content` | `acp_get_session_snapshot_by_conversation` | — | — | 完成。右侧「会话详情」面板：元信息、Token 用量、时长，点一行复制。旧版的详情是弹出层，这里放在侧面板里 |
 | 2.9 | 子会话（委托产生的） | `message/sub-agent-session-dialog`、`subagent-session-button` | `list_child_conversations` | — | — | 进行中。子会话不进列表，从父会话里子 agent 的卡片打开成普通标签页。侧栏里展开子会话的做法没做 |
 | 2.10 | 无文件夹的纯聊天会话 | `chat/` | `create_chat_conversation`、`create_chat_dir` | — | — | 未开始 |
