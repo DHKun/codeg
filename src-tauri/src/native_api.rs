@@ -254,6 +254,29 @@ pub async fn set_proxy_settings(
     Ok(settings)
 }
 
+/// `commands::version_control::detect_git_core`: the git this machine has
+/// (or the one the settings name), with its version.
+pub async fn detect_git(conn: &DatabaseConnection) -> Result<crate::models::GitDetectResult, crate::app_error::AppCommandError> {
+    crate::commands::version_control::detect_git_core(conn).await
+}
+
+/// Store the list of accounts git servers are signed in to, the way the
+/// desktop command `update_github_accounts` does (it exists only in the
+/// desktop build): as JSON under the `github_accounts` key, which is where
+/// `git_credential::load_github_accounts` and the forge code read it. The
+/// tokens are not in it; they are kept by `keyring_store`.
+pub async fn save_accounts(
+    conn: &DatabaseConnection,
+    settings: &crate::models::GitHubAccountsSettings,
+) -> Result<(), crate::app_error::AppCommandError> {
+    use crate::app_error::AppCommandError;
+    let serialized = serde_json::to_string(settings)
+        .map_err(|e| AppCommandError::invalid_input("Failed to serialize GitHub accounts").with_detail(e.to_string()))?;
+    crate::db::service::app_metadata_service::upsert_value(conn, "github_accounts", &serialized)
+        .await
+        .map_err(AppCommandError::from)
+}
+
 /// `commands::system_settings::resolve_effective_shell`: what a terminal
 /// opened with this stored choice would start.
 pub fn effective_terminal_shell(default_shell: Option<&str>) -> String {
