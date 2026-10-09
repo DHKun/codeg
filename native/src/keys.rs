@@ -59,6 +59,53 @@ pub const FILE_EDITOR: &str = "CodegFileEditor";
 /// while a terminal has the keyboard.
 const LEFT_TO_THE_SHELL: [&str; 9] = ["ctrl-k", "ctrl-b", "ctrl-e", "ctrl-t", "ctrl-o", "ctrl-w", "ctrl-p", "alt-up", "alt-down"];
 
+/// What the chords do, for the settings page to list: where each is named
+/// in the catalog, and the chords that do it.
+pub const SHOWN: &[(&str, &[&str])] = &[
+    ("Folder.search.dialogTitle", &["ctrl-p", "ctrl-shift-p"]),
+    ("ShortcutSettings.actions.toggle_search.title", &["ctrl-k"]),
+    ("ShortcutSettings.actions.new_conversation.title", &["ctrl-t"]),
+    ("ShortcutSettings.actions.open_folder.title", &["ctrl-o"]),
+    ("ShortcutSettings.actions.open_settings.title", &["ctrl-,"]),
+    ("ShortcutSettings.actions.toggle_sidebar.title", &["ctrl-b"]),
+    ("ShortcutSettings.actions.toggle_aux_panel.title", &["ctrl-e"]),
+    ("ShortcutSettings.actions.toggle_terminal.title", &["ctrl-j", "ctrl-`"]),
+    ("ShortcutSettings.actions.new_terminal_tab.title", &["ctrl-shift-t"]),
+    ("ShortcutSettings.actions.close_current_terminal_tab.title", &["ctrl-shift-w"]),
+    ("ShortcutSettings.actions.close_current_tab.title", &["ctrl-w"]),
+    ("ShortcutSettings.actions.reopen_last_closed_tab.title", &["ctrl-shift-t"]),
+    ("ShortcutSettings.actions.next_tab.title", &["ctrl-tab"]),
+    ("ShortcutSettings.actions.prev_tab.title", &["ctrl-shift-tab"]),
+    ("ShortcutSettings.actions.switch_tab_1.title", &["ctrl-1"]),
+    ("Folder.chat.messageNav.title", &["alt-up", "alt-down"]),
+    ("Folder.fileWorkspacePanel.imageZoomIn", &["ctrl-="]),
+    ("Folder.fileWorkspacePanel.imageZoomOut", &["ctrl--"]),
+    ("Folder.fileWorkspacePanel.imageZoomReset", &["ctrl-0"]),
+    ("Folder.conversationCard.save", &["ctrl-s"]),
+    ("Folder.chat.messageInput.copy", &["ctrl-shift-c"]),
+    ("Folder.chat.messageInput.pasteAsPlainText", &["ctrl-shift-v"]),
+];
+
+/// A chord as it is written for a reader: `Ctrl+Shift+T`.
+pub fn written(chord: &str) -> String {
+    // The key itself may be a dash: only the dashes between the parts are taken apart.
+    let (modifiers, key) = match chord.strip_suffix("--") {
+        Some(modifiers) => (modifiers, "-"),
+        None => chord.rsplit_once('-').unwrap_or(("", chord)),
+    };
+    let named = |part: &str| match part {
+        "ctrl" => "Ctrl".to_string(),
+        "shift" => "Shift".to_string(),
+        "alt" => "Alt".to_string(),
+        "up" => "↑".to_string(),
+        "down" => "↓".to_string(),
+        "tab" => "Tab".to_string(),
+        one if one.chars().count() == 1 => one.to_uppercase(),
+        other => other.to_string(),
+    };
+    modifiers.split('-').filter(|part| !part.is_empty()).map(named).chain([named(key)]).collect::<Vec<_>>().join("+")
+}
+
 struct Bound;
 impl Global for Bound {}
 
@@ -106,4 +153,26 @@ pub fn bind(cx: &mut App) {
     ];
     bindings.extend(LEFT_TO_THE_SHELL.map(|chord| KeyBinding::new(chord, NoAction, Some(TERMINAL))));
     cx.bind_keys(bindings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{written, SHOWN};
+
+    #[test]
+    fn chords_are_written_for_a_reader() {
+        let said = ["ctrl-k", "ctrl-shift-t", "ctrl-`", "ctrl--", "ctrl-=", "alt-up", "ctrl-shift-tab", "ctrl-,"].map(written);
+        assert_eq!(said, ["Ctrl+K", "Ctrl+Shift+T", "Ctrl+`", "Ctrl+-", "Ctrl+=", "Alt+↑", "Ctrl+Shift+Tab", "Ctrl+,"]);
+    }
+
+    #[test]
+    fn what_the_settings_page_lists_has_a_name_and_keys_that_exist() {
+        let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
+        for (name, chords) in SHOWN {
+            assert!(catalog.has(name), "no words for {name}");
+            for chord in *chords {
+                assert!(gpui_kit::Keystroke::parse(chord).is_ok(), "{chord} is not a chord");
+            }
+        }
+    }
 }

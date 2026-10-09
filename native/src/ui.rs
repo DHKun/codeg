@@ -90,6 +90,38 @@ enum Status {
     Failed(String),
 }
 
+/// A part of the settings page: the settings are too many for one page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    General,
+    Appearance,
+    Agents,
+    Collaboration,
+    Shortcuts,
+    System,
+}
+
+impl Section {
+    pub const ALL: [Section; 6] =
+        [Section::General, Section::Appearance, Section::Agents, Section::Collaboration, Section::Shortcuts, Section::System];
+
+    /// Its name in the catalog's list of the settings' parts, and in links.
+    pub fn key(self) -> &'static str {
+        match self {
+            Section::General => "general",
+            Section::Appearance => "appearance",
+            Section::Agents => "agents",
+            Section::Collaboration => "collaboration",
+            Section::Shortcuts => "shortcuts",
+            Section::System => "system",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Section> {
+        Section::ALL.into_iter().find(|section| section.key() == key)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Conversations,
@@ -254,6 +286,8 @@ pub struct Shell {
     log: Option<Entity<LogView>>,
     details: Option<Entity<DetailsView>>,
     import_view: Option<Entity<crate::importing::ImportView>>,
+    /// The part of the settings page that is shown.
+    section: Section,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
@@ -393,6 +427,7 @@ impl Shell {
             log: None,
             details: None,
             import_view: None,
+            section: Section::General,
             side: None,
             terminals: Vec::new(),
             front_terminal: 0,
@@ -2035,7 +2070,7 @@ impl Shell {
             DevCommand::Tools { .. } => "tools",
             DevCommand::Compose(_) => "compose",
             DevCommand::Mention(_) => "mention",
-            DevCommand::Settings => "settings",
+            DevCommand::Settings(_) => "settings",
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
             DevCommand::Files => "files",
@@ -2173,7 +2208,11 @@ impl Shell {
                 })
                 .detach();
             }
-            DevCommand::Settings => self.toggle_settings(cx),
+            DevCommand::Settings(None) => self.toggle_settings(cx),
+            DevCommand::Settings(Some(section)) => match Section::parse(&section) {
+                Some(section) => self.show_settings(section, cx),
+                None => tracing::warn!("[native] no such part of the settings"),
+            },
             DevCommand::Font { slot, family, size } => {
                 let (window, view) = (self.window, self.fonts_view.clone());
                 cx.spawn(async move |_, cx| {
@@ -2927,6 +2966,19 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Show the settings page, at this part of it.
+    pub fn show_settings(&mut self, section: Section, cx: &mut Context<Self>) {
+        if self.page != Page::Settings {
+            self.toggle_settings(cx);
+        }
+        self.section = section;
+        cx.notify();
+    }
+
+    pub fn settings_section(&self) -> Section {
+        self.section
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let section = |title: SharedString| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
 
@@ -2966,18 +3018,68 @@ impl Shell {
                 }))
         });
 
-        v_flex()
-            .id("settings-page")
-            .size_full()
-            .overflow_y_scroll()
-            .p_6()
-            .gap_4()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(self.t("SettingsShell.title")))
-            .child(section(self.t("AppearanceSettings.themeMode")))
-            .child(h_flex().gap_2().children(appearance))
-            .children(self.fonts_view.clone().map(|view| div().max_w(px(860.)).child(view)))
-            .child(section(self.t("DesktopNotificationSettings.title")))
-            .child(
+        // The parts down the left; the one chosen beside them.
+        let nav = Section::ALL.map(|part| {
+            div().id(SharedString::from(format!("settings-nav-{}", part.key()))).test_support().child(
+                Button::new(SharedString::from(format!("settings-nav-button-{}", part.key())))
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .selected(self.section == part)
+                    .label(self.t(&format!("SettingsShell.nav.{}", part.key())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = part;
+                        cx.notify();
+                    })),
+            )
+        });
+        let nav = v_flex()
+            .flex_none()
+            .w_40()
+            .h_full()
+            .p_3()
+            .gap_1()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(div().px_2().pb_2().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("SettingsShell.title")))
+            .children(nav);
+        let page = v_flex().id("settings-page").flex_1().min_w_0().h_full().overflow_y_scroll().p_6().gap_4();
+        let page = match self.section {
+            Section::Appearance => page
+                .child(section(self.t("AppearanceSettings.themeMode")))
+                .child(h_flex().gap_2().children(appearance))
+                .children(self.fonts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::Agents => page.children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents))),
+            Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::System => page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::Shortcuts => {
+                let rows = keys::SHOWN.iter().map(|(name, chords)| {
+                    h_flex()
+                        .max_w(px(640.))
+                        .py_1()
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().flex_1().min_w_0().text_sm().child(self.t(name)))
+                        .children(chords.iter().map(|chord| {
+                            div()
+                                .flex_none()
+                                .px_2()
+                                .rounded_md()
+                                .bg(cx.theme().muted)
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(keys::written(chord))
+                        }))
+                });
+                page.child(section(self.t("ShortcutSettings.sectionTitle"))).child(v_flex().children(rows))
+            }
+            Section::General => page
+                .child(section(self.t("SystemSettings.languageTitle")))
+                .child(h_flex().gap_2().flex_wrap().child(follow_system).children(languages))
+                .child(section(self.t("DesktopNotificationSettings.title")))
+                .child(
                 h_flex()
                     .gap_2()
                     .child(
@@ -3002,13 +3104,9 @@ impl Shell {
                             .label(self.t("DesktopNotificationSettings.sendTest"))
                             .on_click(cx.listener(|this, _, _, _| this.send_test_notification())),
                     ),
-            )
-            .child(section(self.t("SystemSettings.languageTitle")))
-            .child(h_flex().gap_2().flex_wrap().child(follow_system).children(languages))
-            .children(self.shell_setting.clone().map(|view| div().pt_2().max_w(px(860.)).child(view)))
-            .children(self.tools_setting.clone().map(|view| div().pt_2().max_w(px(860.)).child(view)))
-            .children(self.agents.clone().map(|agents| div().pt_2().max_w(px(860.)).child(agents)))
-            .into_any_element()
+            ),
+        };
+        h_flex().size_full().items_start().child(nav).child(page).into_any_element()
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4959,6 +5057,15 @@ mod tests {
         until(cx, &shell, "the palette again", |shell| shell.palette_is_up());
         press(cx, &["enter"], "设置");
         until(cx, &shell, "the settings page", |shell| shell.page == Page::Settings && !shell.palette_is_up());
+        // The page's parts are chosen down its left side.
+        assert_eq!(shell.update(cx, |shell, _| shell.settings_section()), super::Section::General);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("settings-nav-shortcuts", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| shell.settings_section()), super::Section::Shortcuts);
         press(cx, &["ctrl-p"], "");
         until(cx, &shell, "the palette once more", |shell| shell.palette_is_up());
         press(cx, &["escape"], "");

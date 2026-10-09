@@ -24,7 +24,7 @@ use codeg_lib::models::AgentType;
 use codeg_native::agents::{AgentRow, Kind, Standing};
 use codeg_native::core::Core;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
-use codeg_native::ui::{Booted, Launch, Shell};
+use codeg_native::ui::{Booted, Launch, Section, Shell};
 use common::{register_fake_agent, register_missing_agent, Sandbox};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -81,7 +81,7 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
         shell.agent_choices().contains(&fake) && shell.agent_choices().contains(&missing)
     });
 
-    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Agents, cx));
     let view = shell.update(cx, |shell, _| shell.agents_view()).expect("the agents part of the page");
     until(cx, &shell, "the list", |_, cx| view.read(cx).is_loaded() && view.read(cx).row(fake).is_some());
     let row = |cx: &mut TestAppContext, agent: AgentType| -> AgentRow { view.update(cx, |view, _| view.row(agent).cloned()).expect("its row") };
@@ -161,6 +161,7 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     let chosen = chosen.to_str().unwrap().to_string();
 
     // Asking for a path stores nothing; a path that names nothing is warned about.
+    shell.update(cx, |shell, cx| shell.show_settings(Section::System, cx));
     press(cx, "shell-custom");
     assert!(setting.update(cx, |setting, _| setting.is_custom()));
     cx.update_window(window, |_, window, cx| {
@@ -220,6 +221,7 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(chosen(cx), Fonts::default());
 
     // The interface a pixel larger: on the theme at once, and stored.
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Appearance, cx));
     press(cx, "font-larger-interface");
     assert_eq!(chosen(cx).interface.size, Some(size + 1.));
     assert_eq!(on_theme(cx).0, size + 1.);

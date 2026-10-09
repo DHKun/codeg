@@ -1085,7 +1085,7 @@ def check_agents() -> dict:
     run.wait_for("[native] sidebar folders=")
     run.find_window()
     t0 = time.monotonic()
-    run.link("codeg://dev/settings")
+    run.link("codeg://dev/settings?section=agents")
     listed = run.wait_for("[native] agents listed=", timeout=40)
     result = {"listed": listed, "list_seconds": round(time.monotonic() - t0, 2),
               "agents": run.number(r"agents listed=(\d+)"), "installed": run.number(r"agents listed=\d+ installed=(\d+)")}
@@ -1151,7 +1151,7 @@ def check_ask() -> dict:
     run.screenshot("7-question-answered.png", shots)
     # Notes for an agent at work: the tool for them is switched on at the
     # settings page, and a session opened after that is given it.
-    run.link("codeg://dev/settings")
+    run.link("codeg://dev/settings?section=collaboration")
     time.sleep(0.8)
     run.link("codeg://dev/tools?group=feedback")
     time.sleep(0.6)
@@ -1171,7 +1171,7 @@ def check_ask() -> dict:
     run.screenshot("8-note.png", shots)
     # Work handed to another agent: switched on the same way, then a third
     # session whose agent hands a question to another of itself.
-    run.link("codeg://dev/settings")
+    run.link("codeg://dev/settings?section=collaboration")
     time.sleep(0.6)
     run.link("codeg://dev/tools?group=delegation")
     time.sleep(0.6)
@@ -1256,7 +1256,7 @@ def check_fonts() -> dict:
     run.find_window()
     run.link("codeg://dev/new?folder=1&agent=custom:codeg-missing-agent")
     time.sleep(0.6)
-    run.link("codeg://dev/settings")
+    run.link("codeg://dev/settings?section=appearance")
     time.sleep(1.0)
     result: dict = {"family": family}
 

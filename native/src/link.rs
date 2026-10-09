@@ -69,8 +69,9 @@ pub enum DevCommand {
     Compose(String),
     /// Take the file at this place of those an `@` in the composer offers.
     Mention(usize),
-    /// Show the settings page, or go back to the conversations.
-    Settings,
+    /// Show the settings page, or go back to the conversations; with a
+    /// part of it named, show the page at that part.
+    Settings(Option<String>),
     /// On the settings page: choose a font's family (an empty one is the
     /// toolkit's own) and, when given, its size.
     Font { slot: String, family: Option<String>, size: Option<f32> },
@@ -153,7 +154,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "tools" => Some(DevCommand::Tools { group: value("group")?, on: value("on").as_deref() != Some("0") }),
         "compose" => value("text").map(DevCommand::Compose),
         "mention" => value("index")?.parse().ok().map(DevCommand::Mention),
-        "settings" => Some(DevCommand::Settings),
+        "settings" => Some(DevCommand::Settings(value("section"))),
         "font" => Some(DevCommand::Font {
             slot: value("slot")?,
             family: value("family"),
@@ -256,7 +257,8 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/delete?id=3"), Some(DevCommand::Delete(3)));
         assert_eq!(dev_command("codeg://dev/search?text=abc"), Some(DevCommand::Search("abc".into())));
         assert_eq!(dev_command("codeg://dev/changes"), Some(DevCommand::Changes));
-        assert_eq!(dev_command("codeg://dev/settings"), Some(DevCommand::Settings));
+        assert_eq!(dev_command("codeg://dev/settings"), Some(DevCommand::Settings(None)));
+        assert_eq!(dev_command("codeg://dev/settings?section=agents"), Some(DevCommand::Settings(Some("agents".into()))));
         assert_eq!(dev_command("codeg://dev/compose?text=%E7%9C%8B%20%40ma"), Some(DevCommand::Compose("看 @ma".into())));
         assert_eq!(dev_command("codeg://dev/mention?index=1"), Some(DevCommand::Mention(1)));
         assert_eq!(dev_command("codeg://dev/tools?group=feedback"), Some(DevCommand::Tools { group: "feedback".into(), on: true }));

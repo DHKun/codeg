@@ -19,7 +19,7 @@ use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{ConversationView, Item};
 use codeg_native::core::Core;
 use codeg_native::tools_setting::ToolGroups;
-use codeg_native::ui::{Booted, Launch, Shell};
+use codeg_native::ui::{Booted, Launch, Section, Shell};
 use common::{companions_running, register_fake_agent_with_mcp, Sandbox};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
@@ -187,7 +187,7 @@ fn an_agent_asks_is_left_notes_and_hands_work_on_through_the_companion(cx: &mut 
     assert!(!view.update(cx, |view, _| view.takes_notes()));
 
     // Switched on at the settings page: for sessions opened from now on.
-    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Collaboration, cx));
     until(cx, &shell, "the tools part of the settings", |shell, cx| {
         shell.tools_setting_view().is_some_and(|tools| tools.read(cx).is_loaded())
     });
@@ -259,7 +259,7 @@ fn an_agent_asks_is_left_notes_and_hands_work_on_through_the_companion(cx: &mut 
     // ---- work handed to another agent ---------------------------------------
 
     // Switched on at the settings page too; then a third conversation.
-    shell.update(cx, |shell, cx| shell.toggle_settings(cx));
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Collaboration, cx));
     click(cx, "tools-delegation".into());
     runtime.block_on(core.in_order(async {})).unwrap();
     assert!(runtime.block_on(core.tool_groups()).delegation);
