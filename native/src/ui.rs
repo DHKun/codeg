@@ -383,6 +383,8 @@ pub struct Shell {
     notice: Option<SharedString>,
     /// The last things said in passing (see [`Shell::say`]), oldest first.
     said: Vec<(Said, SharedString)>,
+    /// How the companion's service stood when last asked.
+    companion: Option<crate::core::Companion>,
     importing: bool,
     loading: bool,
     reload_wanted: bool,
@@ -528,6 +530,7 @@ impl Shell {
             appearance: Appearance::System,
             notice: None,
             said: Vec::new(),
+            companion: None,
             importing: false,
             loading: false,
             reload_wanted: false,
@@ -1454,6 +1457,13 @@ impl Shell {
         if let Some(core) = self.core.clone() {
             crate::quick::load(core, cx);
         }
+        // The listener was told to start as the core came up, and may be a
+        // moment in doing so: asked once it has had that moment.
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(800)).await;
+            let _ = this.update(cx, |this, cx| this.refresh_companion(cx));
+        });
+        self._tasks.push(task);
         self.tabs = TabSet::from_opened(stored);
         self.drop_tabs_of_gone_conversations();
         tracing::info!("[native] restored {} tab(s)", self.tabs.len());
@@ -1624,6 +1634,80 @@ impl Shell {
             let _ = this.update(cx, |this, cx| this.say(Said::Failed, failure, cx));
         })
         .detach();
+    }
+
+    // ---- the companion's service ------------------------------------------
+
+    /// How the companion's service stood when last asked.
+    pub fn companion(&self) -> Option<&crate::core::Companion> {
+        self.companion.as_ref()
+    }
+
+    /// Ask how the companion's service stands.
+    pub fn refresh_companion(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let asked = core.spawn({
+                let core = core.clone();
+                async move { core.companion().await }
+            });
+            let Ok(status) = asked.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.companion.as_ref() != Some(&status) {
+                    tracing::info!("[native] companion service {:?} sessions={}", status.state, status.sessions);
+                    this.companion = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Start the listener again, and say how that went.
+    pub fn start_companion(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let started = core.spawn({
+                let core = core.clone();
+                async move { core.start_companion().await }
+            });
+            let result = started.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.say(Said::Failed, this.catalog.tf("Folder.statusBar.mcp.actionFailed", &[("message", error.as_str().into())]), cx);
+                }
+                this.refresh_companion(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The lines of the companion's menu: what it is and how it stands,
+    /// then what is known of it.
+    pub fn companion_lines(&self) -> Vec<String> {
+        use crate::core::CompanionState;
+        let t = |key: &str| self.catalog.t(&format!("Folder.statusBar.mcp.{key}"));
+        let Some(status) = &self.companion else {
+            return vec![format!("{} · {}", t("title"), t("state.unknown"))];
+        };
+        let key = match status.state {
+            CompanionState::Running => "running",
+            CompanionState::Stopped => "stopped",
+            CompanionState::Disabled => "disabled",
+            CompanionState::Missing => "unavailable",
+        };
+        let mut lines = vec![format!("{} · {}", t("title"), t(&format!("state.{key}"))), t(&format!("hint.{key}")).to_string()];
+        if !status.socket.is_empty() {
+            lines.push(format!("{}  {}", t("socketPath"), status.socket));
+        }
+        lines.push(format!("{}  {}", t("binary"), status.program.clone().unwrap_or_else(|| t("binaryMissing").to_string())));
+        lines.push(format!("{}  {}", t("sessions"), status.sessions));
+        lines.push(format!("{}  {}", t("activeDelegations"), status.delegations));
+        lines.push(format!("{}  {}", t("depthLimit"), status.depth_limit));
+        if let Some(error) = &status.last_error {
+            lines.push(self.catalog.tf("Folder.statusBar.mcp.lastError", &[("message", error.as_str().into())]));
+        }
+        lines
     }
 
     // ---- things said in passing -------------------------------------------
@@ -1862,6 +1946,56 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The companion's service in the status bar: a dot for how it
+    /// stands, and a menu with what is known of it.
+    fn render_companion(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::core::CompanionState;
+        let theme = cx.theme();
+        let colour = match self.companion.as_ref().map(|status| status.state) {
+            Some(CompanionState::Running) => theme.success,
+            Some(CompanionState::Stopped) => theme.danger,
+            Some(CompanionState::Missing) => theme.warning,
+            Some(CompanionState::Disabled) | None => theme.muted_foreground,
+        };
+        let shell = cx.entity().downgrade();
+        let lines = self.companion_lines();
+        let can_start = self.companion.as_ref().is_some_and(|status| status.state == CompanionState::Stopped && status.can_start);
+        let (start, refresh, settings) =
+            (self.t("Folder.statusBar.mcp.start"), self.t("Folder.statusBar.mcp.refresh"), self.t("Folder.statusBar.mcp.openSettings"));
+        h_flex()
+            .id("companion")
+            .test_support()
+            .items_center()
+            .gap_1()
+            // Asked again as the mouse comes over it, so that the menu says how it is now.
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if *over {
+                    this.refresh_companion(cx);
+                }
+            }))
+            .child(div().flex_none().size_1p5().rounded_full().bg(colour))
+            .child(Button::new("companion-button").ghost().xsmall().label("codeg-mcp").dropdown_menu(move |mut menu, _, _| {
+                for line in &lines {
+                    menu = menu.label(line.clone());
+                }
+                menu = menu.separator();
+                if can_start {
+                    let shell = shell.clone();
+                    menu = menu.item(PopupMenuItem::new(start.clone()).on_click(move |_, _, cx| {
+                        let _ = shell.update(cx, |this, cx| this.start_companion(cx));
+                    }));
+                }
+                let to_refresh = shell.clone();
+                menu = menu.item(PopupMenuItem::new(refresh.clone()).on_click(move |_, _, cx| {
+                    let _ = to_refresh.update(cx, |this, cx| this.refresh_companion(cx));
+                }));
+                let to_settings = shell.clone();
+                menu.item(PopupMenuItem::new(settings.clone()).on_click(move |_, _, cx| {
+                    let _ = to_settings.update(cx, |this, cx| this.show_settings(Section::Collaboration, cx));
+                }))
+            }))
     }
 
     /// Over the status bar while a command is being added.
@@ -3916,9 +4050,23 @@ impl Shell {
             .text_color(cx.theme().muted_foreground)
             .border_t_1()
             .border_color(cx.theme().border)
-            .child(state)
+            .child(
+                // How many conversations there are: the way to what they cost.
+                div()
+                    .id("stats-conversations")
+                    .test_support()
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(cx.theme().foreground))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if matches!(this.status, Status::Ready) && this.page != Page::Usage {
+                            this.toggle_usage_page(cx);
+                        }
+                    }))
+                    .child(state),
+            )
             .children(self.notice.clone())
             .child(div().flex_1())
+            .child(self.render_companion(cx))
             // The commands kept for the folder in front, to run in a terminal there.
             .when(self.commands.0.is_some(), |bar| {
                 let shell = cx.entity().downgrade();
@@ -4839,6 +4987,79 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         cx.run_until_parked();
         assert_eq!(shell.update(cx, |shell, _| shell.sidebar.folders.len()), 1);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// The status bar says how the companion's service stands, in the
+    /// words for each way it can stand; and the count of conversations
+    /// leads to what they cost.
+    #[gpui_kit::test]
+    fn the_status_bar_says_how_the_companion_stands_and_leads_to_the_usage(cx: &mut TestAppContext) {
+        use crate::core::{Companion, CompanionState};
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        assert_eq!(shell.update(cx, |shell, _| shell.companion_lines()), ["codeg-mcp 服务 · 未知"], "not asked yet");
+
+        let status = Companion {
+            state: CompanionState::Stopped,
+            socket: "/run/somewhere/codeg.sock".into(),
+            program: Some("/opt/codeg/codeg-mcp".into()),
+            sessions: 2,
+            delegations: 1,
+            depth_limit: 3,
+            last_error: Some("address in use".into()),
+            can_start: true,
+        };
+        shell.update(cx, |shell, _| shell.companion = Some(status.clone()));
+        assert_eq!(
+            shell.update(cx, |shell, _| shell.companion_lines()),
+            [
+                "codeg-mcp 服务 · 未运行",
+                "Broker 套接字没有响应，伴生进程连不回 codeg。",
+                "地址  /run/somewhere/codeg.sock",
+                "伴生程序  /opt/codeg/codeg-mcp",
+                "智能体会话  2",
+                "进行中的委派  1",
+                "深度上限  3",
+                "上次错误：address in use",
+            ]
+        );
+        // No program on disk: said so, and no place it listens at.
+        shell.update(cx, |shell, _| {
+            shell.companion = Some(Companion { state: CompanionState::Missing, socket: String::new(), program: None, last_error: None, sessions: 0, delegations: 0, ..status.clone() });
+        });
+        assert_eq!(
+            shell.update(cx, |shell, _| shell.companion_lines()),
+            ["codeg-mcp 服务 · 伴生程序缺失", "磁盘上找不到 codeg-mcp 可执行文件。", "伴生程序  未找到", "智能体会话  0", "进行中的委派  0", "深度上限  3"]
+        );
+        for (state, word) in [(CompanionState::Running, "运行中"), (CompanionState::Disabled, "未启用工具")] {
+            shell.update(cx, |shell, _| shell.companion = Some(Companion { state, ..status.clone() }));
+            assert_eq!(shell.update(cx, |shell, _| shell.companion_lines()[0].clone()), format!("codeg-mcp 服务 · {word}"));
+        }
+        // Asked for real: this process has an answer, whatever it is.
+        shell.update(cx, |shell, cx| {
+            shell.companion = None;
+            shell.refresh_companion(cx);
+        });
+        until(cx, &shell, "word of the service", |shell| shell.companion.is_some());
+
+        // The count of conversations, pressed, shows the usage page; pressed again it stays.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("stats-conversations", cx);
+        })
+        .unwrap();
+        assert!(shell.update(cx, |shell, _| shell.page == Page::Usage));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("stats-conversations", cx);
+        })
+        .unwrap();
+        assert!(shell.update(cx, |shell, _| shell.page == Page::Usage));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

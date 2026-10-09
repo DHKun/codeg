@@ -202,6 +202,39 @@ pub struct Sidebar {
     pub closed: std::collections::HashSet<i32>,
 }
 
+/// How the service the companion program talks to stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionState {
+    /// Agents started from here get the application's own tools.
+    Running,
+    /// The listener is not answering: a companion could not reach the core.
+    Stopped,
+    /// Every group of tools is switched off, so no agent is handed the companion.
+    Disabled,
+    /// The companion program is not on disk.
+    Missing,
+}
+
+/// What is known of that service, for the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Companion {
+    pub state: CompanionState,
+    /// Where the companions call in. Empty when this process listens nowhere.
+    pub socket: String,
+    /// Where the companion program is, when it was found.
+    pub program: Option<String>,
+    /// Agent sessions that hold a companion now.
+    pub sessions: u32,
+    /// Work handed to another agent and not yet back.
+    pub delegations: u32,
+    /// How deep work may be handed on.
+    pub depth_limit: u32,
+    /// Why the listener last failed to start, when it did.
+    pub last_error: Option<String>,
+    /// Whether there is a listener here to start at all.
+    pub can_start: bool,
+}
+
 /// A tag conversations are marked with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tag {
@@ -1545,6 +1578,48 @@ impl Core {
     /// it looks. Refused when no turn is running.
     pub async fn leave_note(&self, connection_id: &str, text: String) -> Result<(), String> {
         self.state.connection_manager.submit_feedback(connection_id, text, None).await.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    /// How the companion's service stands. The listener is really asked
+    /// (one round trip on its socket), so this is not a field read.
+    pub async fn companion(&self) -> Companion {
+        use codeg_lib::commands::mcp_service::{codeg_mcp_service_status_core, CodegMcpServiceState, CodegMcpStatusSources};
+        let state = &self.state;
+        let status = codeg_mcp_service_status_core(CodegMcpStatusSources {
+            broker: &state.delegation_broker,
+            tokens: &state.delegation_tokens,
+            feedback: &state.feedback_config,
+            question: &state.question_config,
+            session_info: &state.session_info_config,
+            authoring: &state.chat_authoring_config,
+            browser: &state.browser_tools_config,
+            computer: &state.computer_tools_config,
+        })
+        .await;
+        Companion {
+            // The core names a dead listener first, as the one thing it can
+            // mend. With no program on disk there is no listener to mend
+            // (none is started here without it), so that is what is said.
+            state: match status.state {
+                _ if status.binary_path.is_none() => CompanionState::Missing,
+                CodegMcpServiceState::Running => CompanionState::Running,
+                CodegMcpServiceState::Stopped => CompanionState::Stopped,
+                CodegMcpServiceState::Disabled => CompanionState::Disabled,
+                CodegMcpServiceState::Unavailable => CompanionState::Missing,
+            },
+            socket: status.socket_path,
+            program: status.binary_path,
+            sessions: status.session_count,
+            delegations: status.active_delegations,
+            depth_limit: status.depth_limit,
+            last_error: status.last_error,
+            can_start: status.can_start,
+        }
+    }
+
+    /// Start the listener again when it has stopped.
+    pub async fn start_companion(&self) -> Result<(), String> {
+        codeg_lib::commands::mcp_service::start_codeg_mcp_service_core().await.map_err(words!())
     }
 
     /// Which groups of the companion's tools agents are given.

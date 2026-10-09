@@ -167,7 +167,7 @@
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 进行中。`Ctrl+P` 弹出：快捷操作、会话（按标题）、在某文件夹新建会话、当前文件夹的文件；回车执行。按 agent 筛选、搜会话内容没做 |
 | 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。自定义键位没做 |
 | 3.10 | 标题栏与窗口控制 | `layout/app-title-bar`、`folder-title-bar`、`window-controls` | — | — | 用系统标题栏还是自绘，阶段 2 定 | 未开始 |
-| 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 未开始 |
+| 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 进行中。左边的会话数点了打开 Token 用量页；`codeg-mcp` 一项带状态圆点（运行中绿、未运行红、伴生程序缺失黄、没开工具组灰），菜单里是地址、伴生程序位置、会话数、进行中的委派、深度上限、上次错误，以及刷新、启动服务、打开设置。任务、computer use、更新、告警没做 |
 | 3.12 | 文件夹命令（一键跑脚本） | `layout/command-dropdown`、`command-manage-dialog` | `list_folder_commands` 等 6 个 | — | 配合终端 | 进行中。状态栏「命令」：列出最前面那个会话所在文件夹的命令，点一条就在该文件夹里新开一个终端跑它；添加、删除。改名、改内容、拖动排序、停止正在跑的命令没做 |
 | 3.13 | 用外部程序打开 | `layout/open-in-menu` | `open_in_code`、`open_folder` | — | S6 | 进行中。文件面板和侧栏文件夹的右键菜单里「打开于」：文件管理器、终端（应用内的终端，开在那个目录）、VS Code（核心找得到才行）、系统默认程序（只对文件）。可配置的外部编辑器列表没做 |
 | 3.14 | 应用内提示（toast） | `sonner` 的调用处 | — | — | 浮层提示 | 完成（机制）。窗口左下角的提示条，约 5 秒后自己消失；现在说这些事：打开 / 移除文件夹、导入结果、各种存库失败、终端起不来、VS Code 打不开。各面板自己的结果（提交、推送、保存文件等）仍显示在面板里，没改成提示条 |
@@ -235,7 +235,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
 | 7.1 | `@` 多个 agent 并行开工，子智能体卡片实时填充 | `message/delegation-*`、`collab-agent-card`、`delegated-sub-thread`、`chat/sub-agent-overlay` | `acp/delegation/`（经 `codeg-mcp`） | `acp://event` | — | 进行中。子 agent 的卡片（谁、状态、任务、结果）挂在那次工具调用下面，实时更新；能点开子会话。`@` 提及、子 agent 的输出实时内嵌、取消与恢复、重启后从历史重建卡片没做 |
-| 7.2 | codeg-mcp 服务状态与重启 | `layout/status-bar-mcp` | `get_codeg_mcp_service_status`、`start_codeg_mcp_service` | — | — | 进行中。伴生程序随构建放在可执行文件旁边，监听随启动拉起；状态显示和手动重启没做 |
+| 7.2 | codeg-mcp 服务状态与重启 | `layout/status-bar-mcp` | `get_codeg_mcp_service_status`、`start_codeg_mcp_service` | — | — | 完成。伴生程序随构建放在可执行文件旁边，监听随启动拉起；状态栏显示状态，监听停了可以从菜单里重新启动 |
 | 7.3 | 待办任务看板与列表 | `tasks/tasks-page`、`board-columns`、`task-list` | `work_task_list`、`work_task_reorder` | `task://changed` | 看板，拖拽 | 未开始 |
 | 7.4 | 任务的新建、编辑、定时、模板、目录级设置 | `tasks/task-editor-dialog`、`task-schedule-dialog`、`task-settings-dialog` | `work_task_create`、`work_task_schedule`、`work_task_template_*`、`work_task_settings_*` | `task://changed` | — | 未开始 |
 | 7.5 | 任务的启动、重试、取消、退回 | `tasks/task-actions`、`task-restart-dialog`、`task-cancel-dialog` | `work_task_start`、`work_task_retry`、`work_task_cancel`、`work_task_return` | `task://changed` | — | 未开始 |

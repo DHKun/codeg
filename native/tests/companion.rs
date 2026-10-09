@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::{ConversationView, Item};
-use codeg_native::core::Core;
+use codeg_native::core::{CompanionState, Core};
 use codeg_native::tools_setting::ToolGroups;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
 use common::{companions_running, register_fake_agent_with_mcp, Sandbox};
@@ -96,6 +96,14 @@ fn an_agent_asks_is_left_notes_and_hands_work_on_through_the_companion(cx: &mut 
     let view = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();
     until(cx, &shell, "the session", |_, cx| view.read(cx).is_connected());
     assert_eq!(companions_running(), 0, "an agent starts its companion when it first uses it");
+
+    // The status bar knows the listener answers, and how many sessions it serves.
+    shell.update(cx, |shell, cx| shell.refresh_companion(cx));
+    until(cx, &shell, "word of the companion's service", |shell, _| shell.companion().is_some_and(|status| status.state == CompanionState::Running));
+    let status = shell.update(cx, |shell, _| shell.companion().cloned()).unwrap();
+    assert_eq!((status.sessions, status.delegations), (1, 0), "the one session that is open, handing nothing on");
+    assert!(status.can_start && status.program.is_some() && !status.socket.is_empty() && status.last_error.is_none());
+    assert_eq!(shell.update(cx, |shell, _| shell.companion_lines()[0].clone()), "codeg-mcp 服务 · 运行中");
 
     let question = |cx: &mut TestAppContext| view.update(cx, |view, _| view.question());
     let asked = |cx: &mut TestAppContext, shell: &Entity<Shell>, what: &str| {
