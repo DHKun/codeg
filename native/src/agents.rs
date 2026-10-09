@@ -156,8 +156,11 @@ pub struct AgentsView {
 }
 
 impl AgentsView {
-    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
+    /// Made empty: the list is asked for when this part of the settings is
+    /// shown ([`Self::show`]), since asking looks at what is installed on
+    /// the machine.
+    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, _: &mut Context<Self>) -> Self {
+        Self {
             core,
             catalog,
             rows: Vec::new(),
@@ -168,9 +171,14 @@ impl AgentsView {
             next_task: 0,
             removing: None,
             failed: HashMap::new(),
-        };
-        view.reload(cx);
-        view
+        }
+    }
+
+    /// This part of the settings came up: ask for the list if it has not been.
+    pub fn show(&mut self, cx: &mut Context<Self>) {
+        if !self.loaded && !self.loading {
+            self.reload(cx);
+        }
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {

@@ -302,5 +302,27 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(runtime.block_on(core.fonts()), Fonts::default());
 
     runtime.block_on(core.shut_down());
+    // ---- the log ------------------------------------------------------------
+
+    // Nothing of it is read until its part of the page is shown; the level
+    // chosen there is stored.
+    use codeg_lib::logging::LogLevel;
+    let logs = shell.update(cx, |shell, _| shell.logs_view()).expect("the log's part of the page");
+    until(cx, &shell, "the level", |_, cx| logs.read(cx).level().is_some());
+    let (level, locked) = runtime.block_on(core.log_level()).unwrap();
+    assert!(!sandbox.data.join("logs").exists(), "the page being open made no directory");
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Logs, cx));
+    if !locked {
+        assert_eq!(level, LogLevel::Info, "what the core starts with");
+        press(cx, "log-level-debug");
+        assert_eq!(logs.update(cx, |logs, _| logs.level()), Some(LogLevel::Debug));
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert_eq!(runtime.block_on(core.log_level()).unwrap().0, LogLevel::Debug, "stored");
+    }
+    // Looking again reads whatever there is, and is no failure where there is nothing.
+    press(cx, "log-refresh");
+    assert!(logs.update(cx, |logs, _| logs.files().is_empty()));
+    assert!(!sandbox.data.join("logs").exists(), "looking made no directory either");
+
     runtime.shutdown_timeout(Duration::from_secs(2));
 }

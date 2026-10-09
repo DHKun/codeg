@@ -1130,6 +1130,50 @@ impl Core {
         codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(words!())
     }
 
+    /// How much the log records, and whether that is set from outside
+    /// (the environment), where it cannot be changed from here.
+    pub async fn log_level(&self) -> Result<(codeg_lib::logging::LogLevel, bool), String> {
+        codeg_lib::commands::logging::get_log_settings_core(&self.state.db.conn)
+            .await
+            .map(|settings| (settings.level, settings.env_locked))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Record at this level from now on. What is set for single modules stays.
+    pub async fn set_log_level(&self, level: codeg_lib::logging::LogLevel) -> Result<(), String> {
+        let conn = &self.state.db.conn;
+        let targets = codeg_lib::commands::logging::get_log_settings_core(conn).await.map(|settings| settings.targets).unwrap_or_default();
+        codeg_lib::commands::logging::set_log_settings_core(conn, codeg_lib::logging::LogSettings { level, targets }, &self.state.emitter)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The latest of the log held in memory (at least `at_least` grave),
+    /// the log files with their sizes, newest first, and the directory
+    /// they are in.
+    pub fn recent_logs(&self, limit: usize, at_least: Option<codeg_lib::logging::LogLevel>) -> (Vec<crate::logs::Line>, Vec<(String, u64)>, String) {
+        let lines = codeg_lib::commands::logging::get_recent_logs_core(limit, at_least, None)
+            .into_iter()
+            .map(|record| crate::logs::Line {
+                at_ms: record.timestamp_ms,
+                level: record.level.into(),
+                target: record.target.into(),
+                message: record.message.into(),
+            })
+            .collect();
+        let files = codeg_lib::commands::logging::list_log_files_core().into_iter().map(|file| (file.name, file.size_bytes)).collect();
+        // Where they are: said, not made. (Only opening it makes it.)
+        let directory = codeg_lib::paths::codeg_logs_root().to_string_lossy().into_owned();
+        (lines, files, directory)
+    }
+
+    /// The directory the log files are in, made if it is not there: for
+    /// opening it in the file manager.
+    pub fn logs_directory(&self) -> Result<String, String> {
+        codeg_lib::commands::logging::open_logs_dir_core().map_err(|error| error.to_string())
+    }
+
     /// The quick messages, in the order they are kept in.
     pub async fn quick_messages(&self) -> Result<Vec<crate::quick::Quick>, String> {
         codeg_lib::db::service::quick_message_service::list(&self.state.db.conn)

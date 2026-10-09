@@ -21,6 +21,7 @@ pub mod instance;
 pub mod keys;
 pub mod link;
 pub mod live;
+pub mod logs;
 pub mod notify;
 pub mod picture;
 pub mod pointer;

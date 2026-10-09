@@ -100,10 +100,11 @@ pub enum Section {
     QuickMessages,
     Shortcuts,
     System,
+    Logs,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
@@ -111,6 +112,7 @@ impl Section {
         Section::QuickMessages,
         Section::Shortcuts,
         Section::System,
+        Section::Logs,
     ];
 
     /// Its name in the catalog's list of the settings' parts, and in links.
@@ -123,6 +125,7 @@ impl Section {
             Section::QuickMessages => "quick_messages",
             Section::Shortcuts => "shortcuts",
             Section::System => "system",
+            Section::Logs => "logs",
         }
     }
 
@@ -298,6 +301,7 @@ pub struct Shell {
     /// The part of the settings page that is shown.
     section: Section,
     quick_view: Option<Entity<crate::quick::QuickView>>,
+    logs_view: Option<Entity<crate::logs::LogsView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
@@ -439,6 +443,7 @@ impl Shell {
             import_view: None,
             section: Section::General,
             quick_view: None,
+            logs_view: None,
             side: None,
             terminals: Vec::new(),
             front_terminal: 0,
@@ -880,6 +885,7 @@ impl Shell {
             if let Some(core) = self.core.clone() {
                 let catalog = self.catalog.clone();
                 self.agents = Some(cx.new(|cx| AgentsView::new(core.clone(), catalog.clone(), cx)));
+                self.logs_view = Some(cx.new(|cx| crate::logs::LogsView::new(core.clone(), catalog.clone(), cx)));
                 self.tools_setting = Some(cx.new(|cx| ToolsSettingView::new(core, catalog, cx)));
             }
         }
@@ -2459,6 +2465,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.logs_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(agents) = &self.agents {
                 let catalog = self.catalog.clone();
                 agents.update(cx, |agents, cx| agents.set_catalog(catalog, cx));
@@ -2993,6 +3003,14 @@ impl Shell {
             self.toggle_settings(cx);
         }
         self.section = section;
+        // What looks at the machine does so when its part comes up, not
+        // because the page was opened: the log, and what agents are installed.
+        if let (Section::Logs, Some(view)) = (section, &self.logs_view) {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        if let (Section::Agents, Some(view)) = (section, &self.agents) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         cx.notify();
     }
 
@@ -3002,6 +3020,10 @@ impl Shell {
 
     pub fn quick_view(&self) -> Option<Entity<crate::quick::QuickView>> {
         self.quick_view.clone()
+    }
+
+    pub fn logs_view(&self) -> Option<Entity<crate::logs::LogsView>> {
+        self.logs_view.clone()
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3052,10 +3074,7 @@ impl Shell {
                     .w_full()
                     .selected(self.section == part)
                     .label(self.t(&format!("SettingsShell.nav.{}", part.key())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.section = part;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_settings(part, cx))),
             )
         });
         let nav = v_flex()
@@ -3078,6 +3097,7 @@ impl Shell {
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::System => page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::QuickMessages => page.children(self.quick_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::Logs => page.children(self.logs_view.clone().map(|view| div().max_w(px(980.)).child(view))),
             Section::Shortcuts => {
                 let rows = keys::SHOWN.iter().map(|(name, chords)| {
                     h_flex()
