@@ -190,7 +190,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
 | 5.1 | 文件树：浏览、新建、重命名、移动、删除、复制路径 | `layout/aux-panel-file-tree-tab`、`file-tree-copy-menu` | `get_file_tree`、`create_file_tree_entry`、`rename_file_tree_entry`、`move_file_tree_entry`、`delete_file_tree_entry`、`copy_files_to_clipboard` | `folder://workspace-state-event` | 树控件，剪贴板放文件 | 进行中。「文件」面板里浏览（逐层展开，跟随最前面的会话，回合结束自动刷新）、复制相对或绝对路径、新建文件和目录、重命名、删除（先确认）。移动（拖动）、把文件本身放上剪贴板没做 |
-| 5.2 | 工作区状态流（文件变化实时刷新） | `lib/` | `start_workspace_state_stream`、`get_workspace_snapshot` | `folder://workspace-state-event` | — | 未开始 |
+| 5.2 | 工作区状态流（文件变化实时刷新） | `lib/` | `start_workspace_state_stream`、`get_workspace_snapshot` | `folder://workspace-state-event` | — | 完成。「变更」「文件」「提交」面板开着时，核心监视最前面会话的文件夹，磁盘上有变化面板就重读。用的是核心的监视流，但只要「有变化」这个信号，树和 git 状态由面板自己读 |
 | 5.3 | 代码查看与编辑、保存、外部修改冲突 | `files/file-document-view`、`file-workspace-panel`、`external-conflict-dialog` | `read_file_for_edit`、`read_file_preview`、`save_file_content`、`save_file_copy` | — | 代码编辑器 | 进行中。工具包的代码编辑器（着色、行号、选中复制、搜索），过长的文件退回纯文本列表。点「编辑源码」后可改，保存（`Ctrl+S`）时核心核对文件有没有被别人改过，改过就问是重新加载还是覆盖。另存为副本、与磁盘对比、多个文件同时开着编辑没做 |
 | 5.4 | 图片、Markdown、HTML、office 文档预览 | `files/image-preview`、`markdown-document-preview`、`html-preview`、`office-preview` | `read_file_base64`、`officecli_render_html`、`start_office_watch` | — | 图片；HTML 和 office 要走浏览器辅助进程 | 进行中。图片在文件面板里直接显示；Markdown 可切换成排版后的预览；HTML、office 没做 |
 | 5.5 | diff 查看：并排、统一、图片 | `diff/` | `git_diff`、`git_diff_with_branch`、`git_show_diff`、`git_show_file` | — | diff 视图 | 进行中。统一格式的 diff，红绿着色，虚拟列表；没有并排、图片对比、语法高亮、与分支对比 |

@@ -1847,6 +1847,21 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    // ---- watching a folder ---------------------------------------------------
+
+    /// Have the core watch a folder: what changes in it is announced on
+    /// `folder://workspace-state-event`, a burst of changes as one event.
+    /// Only that something changed is asked for, not the tree or git's
+    /// view of it: the panels read those themselves.
+    pub async fn watch(&self, root: String) -> Result<(), String> {
+        codeg_lib::workspace_state::start_workspace_state_stream_core(self.state.emitter.clone(), root, false).await.map(drop).map_err(words!())
+    }
+
+    /// Stop watching a folder [`Self::watch`] was asked to.
+    pub async fn unwatch(&self, root: String) {
+        let _ = codeg_lib::workspace_state::stop_workspace_state_stream_core(root, false).await;
+    }
+
     // ---- the tasks of the board ----------------------------------------------
 
     /// Every task that is not archived, in the board's order.

@@ -404,6 +404,9 @@ pub struct Shell {
     task_draft: Option<(String, String, Option<i32>)>,
     /// How many tasks wait for the user.
     tasks_waiting: u64,
+    /// The folder the core watches for this window: the one the panel
+    /// beside the conversation shows.
+    watching: Option<String>,
     /// The part of the settings page that is shown.
     section: Section,
     /// A repository is being asked for, to clone: the form under the
@@ -568,6 +571,7 @@ impl Shell {
             tasks_view: None,
             task_draft: None,
             tasks_waiting: 0,
+            watching: None,
             section: Section::General,
             cloning: None,
             commands: (None, Vec::new()),
@@ -695,6 +699,11 @@ impl Shell {
     fn on_events(&mut self, events: &[WebEvent], cx: &mut Context<Self>) {
         if events.iter().any(|event| SIDEBAR_CHANNELS.contains(&event.channel.as_str())) {
             self.reload_sidebar(cx);
+        }
+        // Something changed in the folder that is watched: the panel that
+        // shows it reads it again. (The core gathers a burst into one event.)
+        if self.watching.is_some() && events.iter().any(|event| event.channel == "folder://workspace-state-event") {
+            self.sync_side(true, cx);
         }
         // A task was made or changed, or moved on by the engine.
         if events.iter().any(|event| event.channel == "task://changed" || event.channel == RESYNC) {
@@ -2608,6 +2617,7 @@ impl Shell {
     /// look again when `refresh` says something may have changed there. The
     /// one that is not shown is left as it is until it is shown.
     fn sync_side(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        self.sync_watch(cx);
         let directory = self.front_directory();
         match self.side {
             Some(Side::Changes) => {
@@ -2648,6 +2658,42 @@ impl Shell {
             }
             None => {}
         }
+    }
+
+    /// Have the core watch the folder a panel is showing, and no other:
+    /// what an agent (or anything else) changes on disk then shows in the
+    /// panel as it happens, not only when a turn ends.
+    fn sync_watch(&mut self, cx: &mut Context<Self>) {
+        let wanted = match self.side {
+            Some(Side::Changes | Side::Files | Side::Log) => self.front_directory(),
+            Some(Side::Details) | None => None,
+        };
+        if wanted == self.watching {
+            return;
+        }
+        let Some(core) = self.core.clone() else { return };
+        let was = std::mem::replace(&mut self.watching, wanted.clone());
+        tracing::info!("[native] watching a folder: {}", wanted.is_some());
+        // One after the other, in the order asked: see `Core::in_order`.
+        cx.background_spawn(core.in_order({
+            let core = core.clone();
+            async move {
+                if let Some(was) = was {
+                    core.unwatch(was).await;
+                }
+                if let Some(wanted) = wanted {
+                    if let Err(error) = core.watch(wanted).await {
+                        tracing::warn!("[native] the folder is not watched: {error}");
+                    }
+                }
+            }
+        }))
+        .detach();
+    }
+
+    /// The folder the core watches for this window, when it watches one.
+    pub fn watching(&self) -> Option<&str> {
+        self.watching.as_deref()
     }
 
     // ---- terminals ---------------------------------------------------------
@@ -5798,10 +5844,13 @@ mod tests {
         let log = std::process::Command::new("git").args(["log", "--format=%s", "--name-only", "-1"]).current_dir(&repo).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&log.stdout).split_whitespace().collect::<Vec<_>>(), ["改成中文问候", "main.rs"]);
 
-        // Changed again, and put back: the row asks first, then the file is what the commit has.
+        // Changed again on disk, behind the window's back: the folder the
+        // panel shows is watched, so the change is there without anyone
+        // asking the panel to look.
+        assert_eq!(shell.update(cx, |shell, _| shell.watching().map(str::to_string)).as_deref(), repo.to_str());
         std::fs::write(repo.join("main.rs"), "乱改一通\n").unwrap();
-        panel.update(cx, |panel, cx| panel.refresh(cx));
         settle(cx, "the new change", &|panel| panel.changes().len() == 2);
+        // Put back: the row asks first, then the file is what the commit has.
         panel.update(cx, |panel, cx| panel.ask_rollback("main.rs".into(), cx));
         assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "乱改一通\n", "asking changes nothing");
         cx.update_window(window, |_, window, cx| {
@@ -5822,6 +5871,13 @@ mod tests {
         shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
         settle(cx, "the repository again", &|panel| panel.root() == repo.to_str() && panel.changes().len() == 1);
         assert!(panel.update(cx, |panel, _| panel.is_repository()));
+        // The watch follows the folder in front, and ends with the panel.
+        assert_eq!(shell.update(cx, |shell, _| shell.watching().map(str::to_string)).as_deref(), repo.to_str());
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        settle(cx, "the other folder once more", &|panel| panel.root() == plain.to_str());
+        assert_eq!(shell.update(cx, |shell, _| shell.watching().map(str::to_string)).as_deref(), plain.to_str());
+        shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        assert_eq!(shell.update(cx, |shell, _| shell.watching().map(str::to_string)), None);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
