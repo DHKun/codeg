@@ -165,6 +165,13 @@ pub async fn build_session_runtime_env(
     crate::commands::acp::build_session_runtime_env(db, agent_type, session_id, data_dir).await
 }
 
+/// `commands::folders::clone_repository_core`: clone the repository at `url`
+/// into `target_dir`, with the accounts stored in the app standing in for a
+/// prompt.
+pub async fn git_clone(url: &str, target_dir: &str, db: &AppDatabase, data_dir: &Path) -> Result<(), crate::app_error::AppCommandError> {
+    crate::commands::folders::clone_repository_core(url, target_dir, None, db, data_dir).await
+}
+
 /// `commands::folders::git_fetch_core`: fetch every remote of the repository
 /// at `path`, with the accounts stored in the app standing in for a prompt.
 pub async fn git_fetch(path: &str, db: &AppDatabase, data_dir: &Path) -> Result<String, crate::app_error::AppCommandError> {
