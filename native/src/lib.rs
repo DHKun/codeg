@@ -32,6 +32,7 @@ pub mod proxy;
 pub mod quick;
 pub mod shell_setting;
 pub mod tabs;
+pub mod tasks;
 pub mod term;
 pub mod terminal;
 pub mod tool;

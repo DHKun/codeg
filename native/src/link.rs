@@ -106,6 +106,10 @@ pub enum DevCommand {
     Details,
     /// In the changes panel: show the repository's remotes for managing.
     Remotes,
+    /// The board of tasks: shown or hidden; with a title and a description,
+    /// a task is made first (for the first agent offered unless one is
+    /// named, in this folder); with `start`, the first still to do is started.
+    Tasks { make: Option<(String, String)>, folder: Option<i32>, agent: Option<String>, start: bool },
     /// The page of automations: shown or hidden; with a name and a prompt,
     /// one is made first (for the first agent offered, in this folder, by
     /// this cron line when one is given); with `run`, the one selected is
@@ -197,6 +201,12 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "log" => Some(DevCommand::Log),
         "details" => Some(DevCommand::Details),
         "remotes" => Some(DevCommand::Remotes),
+        "tasks" => Some(DevCommand::Tasks {
+            make: value("title").zip(value("prompt")),
+            folder: value("folder").and_then(|folder| folder.parse().ok()),
+            agent: value("agent"),
+            start: value("start").is_some(),
+        }),
         "automations" => Some(DevCommand::Automations {
             make: value("name").zip(value("prompt")),
             folder: value("folder").and_then(|folder| folder.parse().ok()),
@@ -338,6 +348,12 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/say?kind=failed&text=no"), Some(DevCommand::Say { failed: true, text: "no".into() }));
         assert_eq!(dev_command("codeg://dev/say"), None);
         assert_eq!(dev_command("codeg://dev/remotes"), Some(DevCommand::Remotes));
+        assert_eq!(dev_command("codeg://dev/tasks"), Some(DevCommand::Tasks { make: None, folder: None, agent: None, start: false }));
+        assert_eq!(
+            dev_command("codeg://dev/tasks?title=t&prompt=do%20it&folder=2"),
+            Some(DevCommand::Tasks { make: Some(("t".into(), "do it".into())), folder: Some(2), agent: None, start: false })
+        );
+        assert_eq!(dev_command("codeg://dev/tasks?start=1"), Some(DevCommand::Tasks { make: None, folder: None, agent: None, start: true }));
         assert_eq!(dev_command("codeg://dev/automations"), Some(DevCommand::Automations { make: None, folder: None, agent: None, cron: None, run: false }));
         assert_eq!(
             dev_command("codeg://dev/automations?name=n&prompt=do%20it&folder=1&agent=custom:x&cron=0%209%20*%20*%20*"),

@@ -251,6 +251,26 @@ fn automation_prompt(config: &serde_json::Value) -> String {
     blocks.into_iter().flatten().find_map(|block| block["text"].as_str()).unwrap_or_default().to_string()
 }
 
+fn task_of(info: codeg_lib::models::WorkTaskInfo) -> crate::tasks::Task {
+    // By the name the core writes it under, so that its type need not be named here.
+    let status = serde_json::to_value(info.status).ok().and_then(|status| crate::tasks::Status::parse(status.as_str()?));
+    crate::tasks::Task {
+        id: info.id,
+        folder: info.folder_id,
+        prompt: automation_prompt(&info.config),
+        title: info.title,
+        status: status.unwrap_or(crate::tasks::Status::Failed),
+        agent: info.agent_type,
+        conversation: info.conversation_id,
+        said: info.result_summary,
+        error: info.last_error.or(info.failure_reason),
+        changed: info.files_changed.map(|files| (files, info.additions.unwrap_or(0), info.deletions.unwrap_or(0))),
+        work_branch: info.work_branch,
+        base_branch: info.base_branch,
+        merge_waits: info.merge_queued.is_some(),
+    }
+}
+
 fn automation_of(info: codeg_lib::models::AutomationInfo) -> crate::automations::Automation {
     // By the names the core writes them under, so that its types need not be named here.
     let written = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default();
@@ -547,6 +567,24 @@ impl Core {
                     tracing::info!("[native] automation engine up");
                 }
                 None => tracing::warn!("[native] no automation engine: another program runs this data directory's"),
+            }
+        }
+        // What runs the tasks of the board: the same one-to-a-process,
+        // one-to-a-data-directory arrangement as the engine above.
+        if codeg_lib::work_task::engine().is_none() {
+            let engine = codeg_lib::work_task::build_task_engine(
+                codeg_lib::db::AppDatabase { conn: state.db.conn.clone() },
+                state.connection_manager.clone_ref(),
+                state.emitter.clone(),
+                state.acp_event_bus.clone(),
+                state.data_dir.clone(),
+            );
+            match engine {
+                Some(engine) => {
+                    tokio::spawn(codeg_lib::work_task::run_task_engine(engine));
+                    tracing::info!("[native] task engine up");
+                }
+                None => tracing::warn!("[native] no task engine: another program runs this data directory's"),
             }
         }
         std::thread::spawn(|| {
@@ -1794,6 +1832,106 @@ impl Core {
         native_api::uninstall_agent(agent, task, &self.state.db, &self.state.emitter)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    // ---- the tasks of the board ----------------------------------------------
+
+    /// Every task that is not archived, in the board's order.
+    pub async fn tasks(&self) -> Result<Vec<crate::tasks::Task>, String> {
+        let listed = codeg_lib::commands::work_task::work_task_list_core(&self.state.db, None).await.map_err(|error| error.to_string())?;
+        Ok(listed.into_iter().filter(|info| info.archived_at.is_none()).map(task_of).collect())
+    }
+
+    /// Store a task: a new one in `folder`, or with `id` the one there is,
+    /// with another title, description or agent. Its other settings (the
+    /// mode and options its agent runs with, pictures in its description,
+    /// the branch it starts from) are kept. Returns its id.
+    pub async fn save_task(&self, id: Option<i32>, folder: i32, title: String, prompt: String, agent: Option<String>) -> Result<i32, String> {
+        use codeg_lib::commands::work_task::{work_task_create_core, work_task_get_core, work_task_update_core};
+        use serde_json::json;
+        let state = &self.state;
+        let stored = match id {
+            Some(id) => Some(work_task_get_core(&state.db, id).await.map_err(|error| error.to_string())?),
+            None => None,
+        };
+        let mut config = stored.as_ref().map_or_else(|| json!({}), |stored| stored.config.clone());
+        if stored.as_ref().map(|stored| automation_prompt(&stored.config)).as_deref() != Some(prompt.as_str()) {
+            config["prompt_blocks"] = json!([{ "type": "text", "text": prompt }]);
+            config["display_text"] = json!(prompt);
+        }
+        config["agent_type"] = json!(agent);
+        let draft = serde_json::from_value(json!({ "folder_id": folder, "title": title, "config": config })).map_err(|error| error.to_string())?;
+        let saved = match id {
+            Some(id) => work_task_update_core(&state.emitter, &state.db, &state.chat_channel_manager, id, draft).await,
+            None => work_task_create_core(&state.emitter, &state.db, draft).await,
+        };
+        saved.map(|info| info.id).map_err(|error| error.to_string())
+    }
+
+    /// Have a task done: it waits its turn, gets a worktree of its own,
+    /// and its agent is started there.
+    pub async fn start_task(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::work_task::work_task_start_core(id).await.map_err(|error| error.to_string())
+    }
+
+    /// Stop a task. Its worktree is kept, so that it can be queued again.
+    pub async fn cancel_task(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::work_task::work_task_cancel_core(id, None, false).await.map_err(|error| error.to_string())
+    }
+
+    /// Try a task that failed once more.
+    pub async fn retry_task(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::work_task::work_task_retry_core(id, None, Vec::new(), false).await.map_err(|error| error.to_string())
+    }
+
+    /// Put a cancelled task back among those to do.
+    pub async fn requeue_task(&self, id: i32) -> Result<(), String> {
+        let state = &self.state;
+        codeg_lib::commands::work_task::work_task_requeue_core(&state.emitter, &state.db, id, None, Vec::new(), false).await.map_err(|error| error.to_string())
+    }
+
+    /// Hand a task that is up for review back to its agent, with what is
+    /// still to be done. It goes on in the same conversation.
+    pub async fn return_task(&self, id: i32, feedback: String) -> Result<(), String> {
+        codeg_lib::commands::work_task::work_task_return_core(id, feedback, None, Vec::new()).await.map_err(|error| error.to_string())
+    }
+
+    /// Accept a task: what it changed is committed under `message` and
+    /// merged into the branch it started from, and its worktree removed.
+    /// `true` when the merge waits for another of the same folder.
+    pub async fn merge_task(&self, id: i32, message: String) -> Result<bool, String> {
+        codeg_lib::commands::work_task::work_task_merge_core(id, Some(message), true, None).await.map_err(|error| error.to_string())
+    }
+
+    /// Accept a task without merging anything: its branch and worktree stay.
+    pub async fn complete_task(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::work_task::work_task_complete_core(id, false).await.map_err(|error| error.to_string())
+    }
+
+    /// Put a finished task out of sight.
+    pub async fn archive_task(&self, id: i32) -> Result<(), String> {
+        let state = &self.state;
+        codeg_lib::commands::work_task::work_task_archive_core(&state.emitter, &state.db, id, true).await.map_err(|error| error.to_string())
+    }
+
+    /// Delete a task, and its worktree and branch with it.
+    pub async fn delete_task(&self, id: i32) -> Result<(), String> {
+        let state = &self.state;
+        codeg_lib::commands::work_task::work_task_delete_core(&state.emitter, &state.db, id, true).await.map_err(|error| error.to_string())
+    }
+
+    /// The files a task changed against where it started, with how many
+    /// lines came and went in each.
+    pub async fn task_changed(&self, id: i32) -> Result<Vec<(String, i32, i32)>, String> {
+        codeg_lib::commands::work_task::work_task_changed_files_core(&self.state.db, id)
+            .await
+            .map(|files| files.into_iter().map(|file| (file.file, file.additions, file.deletions)).collect())
+            .map_err(words!())
+    }
+
+    /// What a task changed in one file, as a diff.
+    pub async fn task_diff(&self, id: i32, file: String) -> Result<String, String> {
+        codeg_lib::commands::work_task::work_task_diff_core(&self.state.db, id, Some(file)).await.map_err(words!())
     }
 
     // ---- automations --------------------------------------------------------

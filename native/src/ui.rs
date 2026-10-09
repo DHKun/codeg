@@ -148,6 +148,8 @@ enum Page {
     Usage,
     /// What agents are told to do by a schedule or when asked.
     Automations,
+    /// The board of tasks.
+    Tasks,
 }
 
 /// The main window the application's keys act on: the one made last.
@@ -196,6 +198,7 @@ pub enum Go {
     Import,
     Usage,
     Automations,
+    Tasks,
     /// A new conversation that belongs to no folder.
     Chat,
     Conversation(i32),
@@ -358,6 +361,7 @@ pub struct Shell {
     import_view: Option<Entity<crate::importing::ImportView>>,
     usage_view: Option<Entity<crate::usage::UsageView>>,
     automations_view: Option<Entity<crate::automations::AutomationsView>>,
+    tasks_view: Option<Entity<crate::tasks::TasksView>>,
     /// The part of the settings page that is shown.
     section: Section,
     /// A repository is being asked for, to clone: the form under the
@@ -519,6 +523,7 @@ impl Shell {
             import_view: None,
             usage_view: None,
             automations_view: None,
+            tasks_view: None,
             section: Section::General,
             cloning: None,
             commands: (None, Vec::new()),
@@ -645,6 +650,12 @@ impl Shell {
     fn on_events(&mut self, events: &[WebEvent], cx: &mut Context<Self>) {
         if events.iter().any(|event| SIDEBAR_CHANNELS.contains(&event.channel.as_str())) {
             self.reload_sidebar(cx);
+        }
+        // A task was made or changed, or moved on by the engine.
+        if events.iter().any(|event| event.channel == "task://changed" || event.channel == RESYNC) {
+            if let Some(view) = &self.tasks_view {
+                view.update(cx, |view, cx| view.reload(cx));
+            }
         }
         // An automation was changed, or one of its runs began or ended.
         if events.iter().any(|event| event.channel == "automation://changed" || event.channel == RESYNC) {
@@ -1209,6 +1220,7 @@ impl Shell {
             line(self.t("Folder.conversationCard.importLocalSessions"), None, Go::Import),
             line(self.t("TokenUsage.title"), None, Go::Usage),
             line(self.t("Automations.title"), None, Go::Automations),
+            line(self.t("Tasks.title"), None, Go::Tasks),
             line(self.t("Folder.sidebar.newChatAction"), None, Go::Chat),
         ]);
         let folders = self
@@ -1267,6 +1279,11 @@ impl Shell {
             Some(Go::Automations) => {
                 if self.page != Page::Automations {
                     self.toggle_automations_page(cx);
+                }
+            }
+            Some(Go::Tasks) => {
+                if self.page != Page::Tasks {
+                    self.toggle_tasks_page(cx);
                 }
             }
             Some(Go::Conversation(id)) => self.open_conversation(id, cx),
@@ -2843,6 +2860,7 @@ impl Shell {
             DevCommand::Changes => "changes",
             DevCommand::Remotes => "remotes",
             DevCommand::Automations { .. } => "automations",
+            DevCommand::Tasks { .. } => "tasks",
             DevCommand::Files => "files",
             DevCommand::Fork => "fork",
             DevCommand::StopTask(_) => "stop-task",
@@ -3009,6 +3027,26 @@ impl Shell {
                     changes.update(cx, |changes, cx| changes.manage_remotes(true, cx));
                 }
             }
+            DevCommand::Tasks { start: true, .. } => {
+                if let Some(view) = self.tasks_page() {
+                    view.update(cx, |view, cx| view.start_first(cx));
+                }
+            }
+            DevCommand::Tasks { make: Some((title, prompt)), folder: Some(folder), agent, .. } => {
+                let agent = agent.or_else(|| self.choices.first().map(|agent| agent.as_wire().into_owned()));
+                if let Some(core) = self.core.clone() {
+                    // A tokio task goes on by itself: nothing to hold.
+                    drop(core.spawn({
+                        let core = core.clone();
+                        async move {
+                            if let Err(error) = core.save_task(None, folder, title, prompt, agent).await {
+                                tracing::warn!("[native] the task was not made: {error}");
+                            }
+                        }
+                    }));
+                }
+            }
+            DevCommand::Tasks { .. } => self.toggle_tasks_page(cx),
             DevCommand::Automations { run: true, .. } => {
                 if let Some(view) = self.automations_page() {
                     view.update(cx, |view, cx| {
@@ -3125,8 +3163,12 @@ impl Shell {
             if let Some(id) = self.pending_open {
                 self.open_conversation(id, cx);
             }
-            // The folders an automation can be made for are these.
+            // The folders an automation or a task can be made for are these.
             if let Some(view) = &self.automations_view {
+                let folders = self.folder_names();
+                view.update(cx, |view, cx| view.set_folders(folders, cx));
+            }
+            if let Some(view) = &self.tasks_view {
                 let folders = self.folder_names();
                 view.update(cx, |view, cx| view.set_folders(folders, cx));
             }
@@ -3285,7 +3327,58 @@ impl Shell {
             Page::Import => "import",
             Page::Usage => "usage",
             Page::Automations => "automations",
+            Page::Tasks => "tasks",
         }
+    }
+
+    /// Show the board of tasks, or go back to the conversations.
+    pub fn toggle_tasks_page(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Tasks {
+            self.page = Page::Conversations;
+            self.tasks_view = None;
+            self.focus_front = true;
+            cx.notify();
+            return;
+        }
+        let Some(core) = self.core.clone() else { return };
+        self.page = Page::Tasks;
+        // Making it takes the window (it has boxes to type in).
+        let (window, catalog, folders) = (self.window, self.catalog.clone(), self.folder_names());
+        let agents: Vec<(String, SharedString)> = self.choices.iter().map(|agent| (agent.as_wire().into_owned(), agent.to_string().into())).collect();
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let view = cx.new(|cx| crate::tasks::TasksView::new(core, catalog, agents, folders, window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    cx.subscribe(&view, |this, _, event: &crate::tasks::TasksEvent, cx| match event {
+                        crate::tasks::TasksEvent::Open(id) => {
+                            this.open_conversation(*id, cx);
+                            // A conversation the list does not have yet is
+                            // opened when it does: until then this page stays.
+                            if this.page != Page::Tasks {
+                                this.tasks_view = None;
+                            }
+                        }
+                        crate::tasks::TasksEvent::Closed => {
+                            if this.page == Page::Tasks {
+                                this.toggle_tasks_page(cx);
+                            }
+                        }
+                    })
+                    .detach();
+                    // Gone back from meanwhile: not shown after all.
+                    if this.page == Page::Tasks {
+                        this.tasks_view = Some(view);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn tasks_page(&self) -> Option<Entity<crate::tasks::TasksView>> {
+        self.tasks_view.clone().filter(|_| self.page == Page::Tasks)
     }
 
     pub fn automations_page(&self) -> Option<Entity<crate::automations::AutomationsView>> {
@@ -3389,6 +3482,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.automations_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.tasks_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -3902,6 +3999,16 @@ impl Shell {
                         .label(self.t("Automations.title"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_automations_page(cx))),
                 ),
+            )
+            .child(
+                div().id("tasks-toggle").test_support().child(
+                    Button::new("tasks-toggle-button")
+                        .ghost()
+                        .small()
+                        .selected(self.page == Page::Tasks)
+                        .label(self.t("Tasks.title"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_tasks_page(cx))),
+                ),
             );
         v_flex()
             .size_full()
@@ -4377,6 +4484,10 @@ impl Render for Shell {
                 None => div().into_any_element(),
             },
             Page::Automations => match &self.automations_view {
+                Some(view) => div().size_full().child(view.clone()).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Page::Tasks => match &self.tasks_view {
                 Some(view) => div().size_full().child(view.clone()).into_any_element(),
                 None => div().into_any_element(),
             },

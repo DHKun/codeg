@@ -93,7 +93,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 原生能力 | 状态 |
 |---|---|---|---|---|---|
 | 0.1 | 工程结构，依赖 `codeg_lib` 并关默认 feature | — | — | — | 完成 |
-| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 进行中。已启动 B1–B10、B11、B14、B17、B19，其余按功能启动，见 `ARCHITECTURE.md` |
+| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 进行中。已启动 B1–B10、B11、B14、B17、B19、B20，其余按功能启动，见 `ARCHITECTURE.md` |
 | 0.3 | 事件通道与节流 | `lib/transport/` | 见「事件怎么到界面」 | 跨线程通道 | 完成。旁路事件和每个连接的 ACP 流式事件都已接通，批量处理，落后时从快照补齐 |
 | 0.4 | 单实例、日志 | — | S2、B2 | — | 完成 |
 | 0.5 | 主窗口与布局骨架 | `layout/sidebar`、`app-title-bar`、`status-bar` | — | 分栏、标题栏 | 完成。侧栏、主区、状态栏、可拖动分栏；标题栏用系统的 |
@@ -236,11 +236,11 @@
 |---|---|---|---|---|---|---|
 | 7.1 | `@` 多个 agent 并行开工，子智能体卡片实时填充 | `message/delegation-*`、`collab-agent-card`、`delegated-sub-thread`、`chat/sub-agent-overlay` | `acp/delegation/`（经 `codeg-mcp`） | `acp://event` | — | 进行中。子 agent 的卡片（谁、状态、任务、结果）挂在那次工具调用下面，实时更新；能点开子会话。`@` 提及、子 agent 的输出实时内嵌、取消与恢复、重启后从历史重建卡片没做 |
 | 7.2 | codeg-mcp 服务状态与重启 | `layout/status-bar-mcp` | `get_codeg_mcp_service_status`、`start_codeg_mcp_service` | — | — | 完成。伴生程序随构建放在可执行文件旁边，监听随启动拉起；状态栏显示状态，监听停了可以从菜单里重新启动 |
-| 7.3 | 待办任务看板与列表 | `tasks/tasks-page`、`board-columns`、`task-list` | `work_task_list`、`work_task_reorder` | `task://changed` | 看板，拖拽 | 未开始 |
-| 7.4 | 任务的新建、编辑、定时、模板、目录级设置 | `tasks/task-editor-dialog`、`task-schedule-dialog`、`task-settings-dialog` | `work_task_create`、`work_task_schedule`、`work_task_template_*`、`work_task_settings_*` | `task://changed` | — | 未开始 |
-| 7.5 | 任务的启动、重试、取消、退回 | `tasks/task-actions`、`task-restart-dialog`、`task-cancel-dialog` | `work_task_start`、`work_task_retry`、`work_task_cancel`、`work_task_return` | `task://changed` | — | 未开始 |
-| 7.6 | 验收：看 diff、合并、发 PR、完成、清理 | `tasks/task-acceptance`、`task-merge-dialog`、`task-deliver-pr-dialog`、`task-complete-dialog` | `work_task_diff`、`work_task_changed_files`、`work_task_merge`、`work_task_deliver_pr`、`work_task_complete`、`work_task_cleanup` | `task://changed` | diff 视图 | 未开始 |
-| 7.7 | 任务详情与执行记录 | `tasks/task-detail-sheet`、`task-transcript-dialog` | `work_task_get`、`work_task_events` | — | — | 未开始 |
+| 7.3 | 待办任务看板与列表 | `tasks/tasks-page`、`board-columns`、`task-list` | `work_task_list`、`work_task_reorder` | `task://changed` | 看板，拖拽 | 进行中。侧栏底部「待办任务」一页：四列看板（待办、进行中、等你处理、已完成），卡片上有状态、文件夹、改动量。列表视图、筛选、已取消和已归档的显示、拖动排序没做 |
+| 7.4 | 任务的新建、编辑、定时、模板、目录级设置 | `tasks/task-editor-dialog`、`task-schedule-dialog`、`task-settings-dialog` | `work_task_create`、`work_task_schedule`、`work_task_template_*`、`work_task_settings_*` | `task://changed` | — | 进行中。新建和编辑（标题、任务描述、智能体、文件夹）；没开始的任务才能改。定时开始、模板、基准分支、目录级设置（并发数、自动处理、初始化命令等）没做，用的是核心的默认值 |
+| 7.5 | 任务的启动、重试、取消、退回 | `tasks/task-actions`、`task-restart-dialog`、`task-cancel-dialog` | `work_task_start`、`work_task_retry`、`work_task_cancel`、`work_task_return` | `task://changed` | — | 进行中。开始、取消、失败后重试、取消后重新排队、验收时退回（带一段说明，在同一会话里接着做）都有；重试和重新排队时不能补充说明，取消时不能填原因 |
+| 7.6 | 验收：看 diff、合并、发 PR、完成、清理 | `tasks/task-acceptance`、`task-merge-dialog`、`task-deliver-pr-dialog`、`task-complete-dialog` | `work_task_diff`、`work_task_changed_files`、`work_task_merge`、`work_task_deliver_pr`、`work_task_complete`、`work_task_cleanup` | `task://changed` | diff 视图 | 进行中。验收时看改了哪些文件和每个文件的 diff；合并（填提交信息，默认是任务标题；合并后删 worktree）；不合并直接完成；归档；删除（先确认）。合并排队的修改、发 PR、预检命令的红绿灯、清理失败的重试没做 |
+| 7.7 | 任务详情与执行记录 | `tasks/task-detail-sheet`、`task-transcript-dialog` | `work_task_get`、`work_task_events` | — | — | 进行中。右侧详情：状态、智能体、文件夹、分支、任务描述、智能体最后说的话、出错原因；「查看会话」打开任务的会话。执行记录（事件时间线）、token 用量没做 |
 | 7.8 | 自动化：列表、编辑、cron、模板、立即运行、运行记录 | `automations/` | `automation_*` 11 个 | `automation://changed` | cron 编辑器 | 进行中。侧栏底部「自动化」一页：列表、新建和编辑（名称、提示词、智能体、文件夹、手动或按计划、cron 和三个预设、下次运行时间的预览、是否每次新建 worktree）、立即运行、取消运行、运行历史、打开某次运行的会话、启用停用、删除（先确认）。模板、计划生成器、每个智能体的模式和配置项、指定分支、「任务入队」动作、按文件夹筛选没做 |
 | 7.9 | 在对话里创建自动化和任务 | `message/codeg-mcp-tool-card` | `*_chat_authoring_settings` | `chat-authoring-settings://changed` | — | 未开始 |
 

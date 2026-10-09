@@ -1,0 +1,208 @@
+//! The board of tasks, in the whole window, against the scripted agent, a
+//! home of its own and a repository of its own.
+//!
+//! A task is made through the form, which says what it is missing; started,
+//! it is done by the agent in a worktree of its own and comes up for
+//! review with what it changed; handed back, it is done some more in the
+//! same place; merged, what it changed is on the branch it started from;
+//! and it is put away. Another is deleted before it was ever started.
+//!
+//! The engine that runs them is one to a process, which is why this is a
+//! test of its own.
+
+mod common;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use codeg_lib::db::service::folder_service;
+use codeg_native::core::Core;
+use codeg_native::tasks::{Asking, Status};
+use codeg_native::ui::{Booted, Launch, Shell};
+use common::{register_fake_agent, Sandbox};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
+
+fn until(cx: &mut TestAppContext, shell: &Entity<Shell>, what: &str, done: impl Fn(&Shell, &gpui_kit::App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        if shell.update(cx, |shell, cx| done(shell, cx)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "waiting for {what}: still not there after thirty seconds");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn open_shell(cx: &mut TestAppContext, sandbox: &Sandbox, runtime: &tokio::runtime::Runtime) -> (AnyWindowHandle, Entity<Shell>, Booted) {
+    let launch = Launch { data_dir: sandbox.data.clone(), ..Default::default() };
+    let booted = Booted::default();
+    let (runtime, slot) = (runtime.handle().clone(), booted.clone());
+    let (window, shell) = cx.update(|cx| {
+        let bounds = Bounds { origin: Point::default(), size: size(px(1600.), px(1800.)) };
+        gpui_kit::open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            cx,
+            move |window, cx| cx.new(|cx| Shell::new(launch, runtime, slot, window, cx)),
+        )
+        .expect("open the test window")
+    });
+    (window, shell, booted)
+}
+
+fn git(at: &Path, args: &[&str]) -> String {
+    let done = std::process::Command::new("git").args(args).current_dir(at).output().expect("git runs");
+    assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    String::from_utf8_lossy(&done.stdout).trim().to_string()
+}
+
+#[gpui_kit::test]
+fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut TestAppContext) {
+    // SAFETY: the only test in this process, and nothing has started yet.
+    let sandbox = unsafe { Sandbox::enter() };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+
+    // The folder is a repository with something in it: a task works in a
+    // worktree of it, and is merged back into the branch it has out.
+    let repo = sandbox.workspace.clone();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    for (key, value) in [("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
+        git(&repo, &["config", key, value]);
+    }
+    std::fs::write(repo.join("README.md"), "# 仓库\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+
+    let (window, shell, booted) = open_shell(cx, &sandbox, &runtime);
+    until(cx, &shell, "the shell to start", |shell, _| shell.is_started());
+    let core: std::sync::Arc<Core> = booted.lock().unwrap().clone().expect("the core is up");
+    let (agent, folder) = runtime.block_on(async {
+        let agent = register_fake_agent(&core).await;
+        let folder = folder_service::add_folder(&core.state.db.conn, &sandbox.workspace()).await.unwrap().id;
+        (agent, folder)
+    });
+    shell.update(cx, |shell, cx| shell.open_folder(sandbox.workspace.clone(), cx));
+    until(cx, &shell, "the folder and the agent", |shell, _| shell.has_folder(folder) && shell.agent_choices().contains(&agent));
+
+    let tap = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let write = |cx: &mut TestAppContext, id: &'static str, text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.press("ctrl-a", cx);
+            window.input(text, cx);
+        })
+        .unwrap();
+    };
+
+    // The board, from the foot of the sidebar: nothing on it yet.
+    tap(cx, "tasks-toggle");
+    until(cx, &shell, "the board", |shell, cx| shell.tasks_page().is_some_and(|page| page.read(cx).is_loaded()));
+    let page = shell.update(cx, |shell, _| shell.tasks_page()).unwrap();
+    assert!(page.update(cx, |page, _| page.listed().is_empty()));
+    let told = |cx: &mut TestAppContext| page.update(cx, |page, _| page.said());
+    let status = |cx: &mut TestAppContext, id: i32| page.update(cx, |page, _| page.task(id).map(|task| task.status));
+
+    // The form says what it is missing, a thing at a time.
+    tap(cx, "task-new");
+    assert_eq!(page.update(cx, |page, _| page.form_of()), Some(None));
+    tap(cx, "task-save");
+    assert_eq!(told(cx), Some((true, "请输入标题".to_string())));
+    write(cx, "task-title", "写个产出");
+    tap(cx, "task-save");
+    assert_eq!(told(cx), Some((true, "请输入任务描述".to_string())));
+    write(cx, "task-prompt", "落盘：把结果写进文件");
+    page.update(cx, |page, cx| page.choose_agent(&agent.as_wire(), cx));
+    tap(cx, "task-save");
+    until(cx, &shell, "the task", |_, cx| page.read(cx).listed().len() == 1);
+    let made = page.update(cx, |page, _| page.listed()[0].clone());
+    assert_eq!((made.title.as_str(), made.prompt.as_str(), made.status, made.folder), ("写个产出", "落盘：把结果写进文件", Status::Todo, folder));
+    assert_eq!((made.agent.as_deref(), made.conversation, made.changed), (Some(agent.as_wire().as_ref()), None, None));
+    assert_eq!(page.update(cx, |page, _| (page.form_of(), page.selected())), (None, Some(made.id)));
+    assert_eq!(sandbox.agents_running(), 0, "making one starts nothing");
+    let id = made.id;
+
+    // Started: the agent does it in a worktree of the task's own, and when
+    // its turn ends the task is up for review with what it changed.
+    tap(cx, "task-start");
+    until(cx, &shell, "the task to be up for review", |_, cx| page.read(cx).task(id).is_some_and(|task| task.status == Status::Review || task.status == Status::Failed));
+    let reviewed = page.update(cx, |page, _| page.task(id).cloned()).unwrap();
+    assert_eq!(reviewed.status, Status::Review, "{:?}", reviewed.error);
+    assert!(reviewed.conversation.is_some() && reviewed.work_branch.is_some());
+    assert!(!repo.join("task-output.txt").exists(), "the folder itself is untouched: the work is in the worktree");
+    until(cx, &shell, "what it changed", |_, cx| !page.read(cx).changed().is_empty());
+    assert_eq!(page.update(cx, |page, _| page.changed().to_vec()), [("task-output.txt".to_string(), 1, 0)]);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("task-file", 0usize), cx);
+    })
+    .unwrap();
+    until(cx, &shell, "the file's changes", |_, cx| page.read(cx).shown().is_some());
+    assert!(page.update(cx, |page, _| page.shown().is_some_and(|(file, lines)| file == "task-output.txt" && lines > 0)));
+
+    // Handed back with what is still to be done: the same agent goes on in
+    // the same worktree, and the task comes up for review again.
+    tap(cx, "task-return");
+    assert_eq!(page.update(cx, |page, _| page.asking()), Some(Asking::Feedback));
+    write(cx, "task-words", "再落盘一次");
+    tap(cx, "task-answer");
+    until(cx, &shell, "the task to be taken up again", |_, cx| page.read(cx).task(id).is_some_and(|task| task.status != Status::Review));
+    until(cx, &shell, "the task to be up for review again", |_, cx| page.read(cx).task(id).is_some_and(|task| task.status == Status::Review || task.status == Status::Failed));
+    assert_eq!(status(cx, id), Some(Status::Review));
+    until(cx, &shell, "the second line", |_, cx| page.read(cx).changed().first().is_some_and(|(_, added, _)| *added == 2));
+
+    // Merged, under a message that starts as the task's title: what it
+    // changed is on the branch the folder has out, committed.
+    tap(cx, "task-merge");
+    assert_eq!(page.update(cx, |page, _| page.asking()), Some(Asking::MergeMessage));
+    tap(cx, "task-answer");
+    until(cx, &shell, "the task to be merged", |_, cx| page.read(cx).task(id).is_some_and(|task| matches!(task.status, Status::Done | Status::Failed | Status::Review)) && page.read(cx).asking().is_none());
+    until(cx, &shell, "the merge to land", |_, cx| page.read(cx).task(id).is_some_and(|task| task.status == Status::Done || task.status == Status::Failed));
+    let merged = page.update(cx, |page, _| page.task(id).cloned()).unwrap();
+    assert_eq!(merged.status, Status::Done, "{:?}", merged.error);
+    assert_eq!(std::fs::read_to_string(repo.join("task-output.txt")).unwrap().lines().count(), 2);
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+    assert!(git(&repo, &["log", "--format=%s", "-5"]).lines().any(|subject| subject.contains("写个产出")), "{}", git(&repo, &["log", "--format=%s", "-5"]));
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "", "nothing left uncommitted in the folder");
+
+    // Put away: off the board.
+    tap(cx, "task-archive");
+    until(cx, &shell, "the task to be put away", |_, cx| page.read(cx).listed().is_empty());
+
+    // Another, deleted before it was ever started; deleting asks first.
+    tap(cx, "task-new");
+    write(cx, "task-title", "不做了");
+    write(cx, "task-prompt", "which model?");
+    page.update(cx, |page, cx| page.choose_agent(&agent.as_wire(), cx));
+    tap(cx, "task-save");
+    until(cx, &shell, "the second task", |_, cx| page.read(cx).listed().len() == 1);
+    let second = page.update(cx, |page, _| page.listed()[0].id);
+    tap(cx, "task-delete");
+    assert_eq!(page.update(cx, |page, _| page.asks_to_remove()), Some(second));
+    cx.run_until_parked();
+    assert_eq!(page.update(cx, |page, _| page.listed().len()), 1, "asking deletes nothing");
+    tap(cx, "task-delete-confirm");
+    until(cx, &shell, "the second task to go", |_, cx| page.read(cx).listed().is_empty());
+
+    tap(cx, "tasks-close");
+    assert!(shell.update(cx, |shell, _| shell.tasks_page().is_none()));
+    drop(page);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sandbox.agents_running() > 0 {
+        assert!(Instant::now() < deadline, "an agent outlived the test");
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    runtime.shutdown_timeout(Duration::from_secs(2));
+}

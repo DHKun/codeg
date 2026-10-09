@@ -1408,6 +1408,47 @@ def check_automations() -> dict:
     return result
 
 
+def check_tasks() -> dict:
+    """The board of tasks against the scripted agent and a repository of
+    its own: two tasks are made, and one is started, done in a worktree
+    and comes up for review."""
+    data, repo = REPO / ".native-work" / "tasks-data", REPO / ".native-work" / "tasks-repo"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, repo, repo.parent / "tasks-repo-task-1"):
+        shutil.rmtree(scratch, ignore_errors=True)
+    repo.mkdir(parents=True)
+    git = lambda *args: subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+    git("init", "-q", "-b", "main")
+    for key, value in (("user.name", "smoke"), ("user.email", "smoke@example.invalid"), ("commit.gpgsign", "false")):
+        git("config", key, value)
+    (repo / "README.md").write_text("# 演示\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "first")
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(repo)], capture_output=True, text=True, timeout=60, check=False)
+
+    run = Run("tasks", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    result: dict = {"engine": run.wait_for("[native] task engine up", 5)}
+    make = lambda **fields: run.link("codeg://dev/tasks?" + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
+    make(title="把结果写进文件", prompt="落盘：把结果写进文件", folder=1, agent="custom:codeg-fake-agent")
+    time.sleep(0.5)
+    make(title="整理一下 README", prompt="which model? 顺便看看 README。", folder=1, agent="custom:codeg-fake-agent")
+    time.sleep(0.5)
+    run.link("codeg://dev/tasks")
+    result["listed"] = run.wait_for("[native] tasks=2", 8)
+    time.sleep(0.6)
+    run.link("codeg://dev/tasks?start=1")
+    result["reviewed"] = run.wait_for("[native] tasks=2 review=1", 20)
+    time.sleep(1.2)
+    run.screenshot("7-tasks.png", shots)
+    result["worktrees"] = len(git("worktree", "list").stdout.strip().splitlines())
+    result["folder_untouched"] = not (repo / "task-output.txt").exists()
+    result["memory_mb"] = run.memory_mb()
+    run.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 #: Checks that measure the real displays, so mean nothing off-screen.
@@ -1416,7 +1457,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "claude": check_claude}
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "claude": check_claude}
 
 
 def main() -> int:

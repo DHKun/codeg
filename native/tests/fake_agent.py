@@ -36,6 +36,16 @@ each as it goes, and how full its context is.
 A prompt of the form "环境变量 NAME" is answered with what that variable
 is in the agent's own environment.
 
+A prompt that is the application's recipe for landing an accepted task
+("land it onto the base branch") is followed with git itself: what the
+worktree holds is committed, the base branch taken in, and the command the
+recipe gives for the checkout run.
+
+A prompt containing "落盘" really writes a file, `task-output.txt`, into
+the directory its session works in, and says so. It is looked for before
+anything else, since it comes wrapped in whatever the application adds
+around a task's description.
+
 A prompt containing "画图" makes a picture: a tool call that comes back
 with an image in its content.
 
@@ -67,6 +77,7 @@ cancelled = threading.Event()
 next_id = [1000]
 config = {"model": "fast"}
 mcp_servers = {}  # session id -> the MCP servers handed over with it
+working_dirs = {}  # session id -> the directory it works in
 background = {}  # id of something left running behind a turn -> its session
 
 
@@ -174,6 +185,35 @@ def run_prompt(request_id, params):
     session = params["sessionId"]
     said = " ".join(block.get("text", "") for block in params.get("prompt", []) if block.get("type") == "text")
     cancelled.clear()
+
+    if "land it onto the base branch" in said:
+        # The application's recipe for landing an accepted task, followed
+        # the way an agent follows it: commit what the worktree holds, take
+        # in the base branch, and run the command given for the checkout.
+        here = working_dirs.get(session) or os.getcwd()
+        base = re.search(r"base branch `([^`]+)`", said).group(1)
+        given = re.search(r"Use exactly this commit message:\n\s*(.+)", said)
+        message = given.group(1).strip() if given else "chore: land the task"
+        land = re.search(r"Land onto the base checkout at `[^`]+`:\n\s*(.+)", said).group(1).strip().replace("<message>", message)
+        steps = [
+            subprocess.run(["git", "add", "-A"], cwd=here, capture_output=True, text=True),
+            subprocess.run(["git", "commit", "-q", "-m", message], cwd=here, capture_output=True, text=True),
+            subprocess.run(["git", "merge", "-q", base], cwd=here, capture_output=True, text=True),
+            subprocess.run(land, shell=True, cwd=here, capture_output=True, text=True),
+        ]
+        failed = steps[-1].returncode != 0
+        text(session, f"没有合进去：{steps[-1].stderr.strip()}" if failed else f"已合并到 {base}")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "落盘" in said:
+        target = os.path.join(working_dirs.get(session) or os.getcwd(), "task-output.txt")
+        with open(target, "a", encoding="utf-8") as written:
+            written.write("由假 agent 写入\n")
+        text(session, "已写入 task-output.txt")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
 
     pictures = [block for block in params.get("prompt", []) if block.get("type") == "image"]
     if pictures:
@@ -446,6 +486,7 @@ def main():
             # agent's are: the core will not have one session under two conversations.
             session = f"fake-session-{os.getpid()}-{sessions}"
             mcp_servers[session] = params.get("mcpServers") or []
+            working_dirs[session] = params.get("cwd") or os.getcwd()
             send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": session, "configOptions": config_options()}})
             offer_commands(session)
         elif method == "session/set_config_option":
