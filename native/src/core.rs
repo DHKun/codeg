@@ -1130,6 +1130,33 @@ impl Core {
         codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(words!())
     }
 
+    /// The quick messages, in the order they are kept in.
+    pub async fn quick_messages(&self) -> Result<Vec<crate::quick::Quick>, String> {
+        codeg_lib::db::service::quick_message_service::list(&self.state.db.conn)
+            .await
+            .map(|items| items.into_iter().map(|item| crate::quick::Quick { id: item.id, title: item.title, content: item.content }).collect())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Keep a new quick message. Returns its id.
+    pub async fn quick_create(&self, title: String, content: String) -> Result<i32, String> {
+        codeg_lib::db::service::quick_message_service::create(&self.state.db.conn, &title, &content)
+            .await
+            .map(|item| item.id)
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn quick_update(&self, id: i32, title: String, content: String) -> Result<(), String> {
+        codeg_lib::db::service::quick_message_service::update(&self.state.db.conn, id, Some(title), Some(content))
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn quick_delete(&self, id: i32) -> Result<(), String> {
+        codeg_lib::db::service::quick_message_service::delete(&self.state.db.conn, id).await.map_err(|error| error.to_string())
+    }
+
     /// Open a file or directory in Visual Studio Code, where the core finds one.
     pub async fn open_in_code(&self, path: String) -> Result<(), String> {
         codeg_lib::commands::open_in::open_in_code_core(path).await.map_err(words!())

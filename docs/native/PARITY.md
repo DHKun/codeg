@@ -317,7 +317,7 @@
 | 13.3 | 项目启动器：shadcn、hyperframes | `project-boot/`、`app/project-boot` | `detect_package_manager`、`create_shadcn_project`、`create_hyperframes_project` | `folder://open-in-workspace` | shadcn 预览现在是网页，需要替代方案 | 未开始 |
 | 13.4 | 备份与恢复 | `settings/backup-settings` | `backup_*` 11 个：9 个的逻辑在 web handler 里，`backup_create` 只有桌面壳版本，`backup_create_ticket` 是 web 专用 | `backup://progress` | S5 | 未开始 |
 | 13.5 | 配置同步（WebDAV） | `settings/config-sync-settings`、`data-sync-settings` | `config_sync_*` 15 个 | `config-sync://status` | S5 | 未开始 |
-| 13.6 | 快捷消息 | `settings/quick-messages-settings` | `quick_messages_*` 5 个 | — | — | 未开始 |
+| 13.6 | 快捷消息 | `settings/quick-messages-settings` | `quick_messages_*` 5 个 | — | — | 进行中。设置页「快捷消息」一栏：新建、修改、删除；输入框旁的下拉把选中的一条放进输入框。拖动排序、搜索没做 |
 
 ## 14. 桌宠
 

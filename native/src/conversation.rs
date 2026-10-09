@@ -1249,6 +1249,19 @@ impl ConversationView {
         self.composer.update(cx, |composer, cx| composer.focus(window, cx));
     }
 
+    /// Put the quick message at this place into the composer, after what
+    /// is there, with the cursor after it.
+    pub fn use_quick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(quick) = crate::quick::Kept::current(cx).get(index).cloned() else { return };
+        let draft = self.composer.read(cx).value().to_string();
+        let both = match draft.trim_end().is_empty() {
+            true => quick.content,
+            false => format!("{}\n{}", draft.trim_end(), quick.content),
+        };
+        self.compose(both, window, cx);
+        self.focus(window, cx);
+    }
+
     /// What is in the composer.
     pub fn draft(&self, cx: &App) -> String {
         self.composer.read(cx).value().to_string()
@@ -3295,6 +3308,23 @@ impl ConversationView {
                         )
                     })
                     .child(h_flex().flex_1().min_w_0().gap_1().flex_wrap().children(self.render_selectors(cx)))
+                    // The quick messages, where there are any: one picked goes into the box.
+                    .when(!crate::quick::Kept::current(cx).is_empty(), |row| {
+                        let (kept, view) = (crate::quick::Kept::current(cx), cx.entity().downgrade());
+                        row.child(div().id("quick-messages").test_support().flex_none().child(
+                            Button::new("quick-messages-button").ghost().xsmall().label(self.t("Folder.chat.messageInput.quickMessages")).dropdown_menu(
+                                move |mut menu, _, _| {
+                                    for (index, item) in kept.iter().enumerate() {
+                                        let view = view.clone();
+                                        menu = menu.item(PopupMenuItem::new(item.title.clone()).on_click(move |_, window, cx| {
+                                            let _ = view.update(cx, |this, cx| this.use_quick(index, window, cx));
+                                        }));
+                                    }
+                                    menu.max_h(px(420.)).scrollable(true)
+                                },
+                            ),
+                        ))
+                    })
                     .child(
                         div().id("attach-button").test_support().child(
                             Button::new("attach").ghost().xsmall().label("📎").on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),

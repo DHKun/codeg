@@ -97,13 +97,21 @@ pub enum Section {
     Appearance,
     Agents,
     Collaboration,
+    QuickMessages,
     Shortcuts,
     System,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] =
-        [Section::General, Section::Appearance, Section::Agents, Section::Collaboration, Section::Shortcuts, Section::System];
+    pub const ALL: [Section; 7] = [
+        Section::General,
+        Section::Appearance,
+        Section::Agents,
+        Section::Collaboration,
+        Section::QuickMessages,
+        Section::Shortcuts,
+        Section::System,
+    ];
 
     /// Its name in the catalog's list of the settings' parts, and in links.
     pub fn key(self) -> &'static str {
@@ -112,6 +120,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Agents => "agents",
             Section::Collaboration => "collaboration",
+            Section::QuickMessages => "quick_messages",
             Section::Shortcuts => "shortcuts",
             Section::System => "system",
         }
@@ -288,6 +297,7 @@ pub struct Shell {
     import_view: Option<Entity<crate::importing::ImportView>>,
     /// The part of the settings page that is shown.
     section: Section,
+    quick_view: Option<Entity<crate::quick::QuickView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
@@ -428,6 +438,7 @@ impl Shell {
             details: None,
             import_view: None,
             section: Section::General,
+            quick_view: None,
             side: None,
             terminals: Vec::new(),
             front_terminal: 0,
@@ -879,9 +890,11 @@ impl Shell {
                 let Some(core) = core else { return };
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
+                    let quick_view = cx.new(|cx| crate::quick::QuickView::new(core.clone(), catalog.clone(), window, cx));
                     let fonts_view = cx.new(|cx| FontsView::new(core, catalog, window, cx));
                     let _ = this.update(cx, |this, cx| {
                         this.shell_setting = Some(view);
+                        this.quick_view = Some(quick_view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
@@ -1344,6 +1357,10 @@ impl Shell {
         }
         let Some(stored) = self.restore.take() else { return };
         self.started = true;
+        // The quick messages, for every composer to offer.
+        if let Some(core) = self.core.clone() {
+            crate::quick::load(core, cx);
+        }
         self.tabs = TabSet::from_opened(stored);
         self.drop_tabs_of_gone_conversations();
         tracing::info!("[native] restored {} tab(s)", self.tabs.len());
@@ -2438,6 +2455,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.quick_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(agents) = &self.agents {
                 let catalog = self.catalog.clone();
                 agents.update(cx, |agents, cx| agents.set_catalog(catalog, cx));
@@ -2979,6 +3000,10 @@ impl Shell {
         self.section
     }
 
+    pub fn quick_view(&self) -> Option<Entity<crate::quick::QuickView>> {
+        self.quick_view.clone()
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let section = |title: SharedString| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
 
@@ -3052,6 +3077,7 @@ impl Shell {
             Section::Agents => page.children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::System => page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::QuickMessages => page.children(self.quick_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Shortcuts => {
                 let rows = keys::SHOWN.iter().map(|(name, chords)| {
                     h_flex()
@@ -5071,6 +5097,103 @@ mod tests {
         press(cx, &["escape"], "");
         until(cx, &shell, "it to go", |shell| !shell.palette_is_up());
         assert!(shell.update(cx, |shell, _| shell.page == Page::Settings), "nothing was done");
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// Quick messages: made, changed and deleted on the settings page, and
+    /// put into a conversation's composer.
+    #[gpui_kit::test]
+    fn a_quick_message_is_kept_changed_used_and_deleted(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let id = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, dir.path().to_str().unwrap()).await.unwrap().id;
+            conversation_service::create(conn, folder, AgentType::ClaudeCode, Some("甲".into()), None).await.unwrap().id
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 1);
+
+        shell.update(cx, |shell, cx| shell.show_settings(super::Section::QuickMessages, cx));
+        until(cx, &shell, "the part of the page", |shell| shell.quick_view.is_some());
+        let view = shell.update(cx, |shell, _| shell.quick_view()).unwrap();
+        let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&crate::quick::QuickView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !view.update(cx, |view, _| done(view)) {
+                assert!(Instant::now() < deadline, "waiting for {what}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(cx, "the list", &|view| view.is_loaded());
+        assert!(view.update(cx, |view, _| view.items().is_empty()));
+
+        // A new one: typed into the boxes and saved.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("quick-new", cx);
+            window.render_frame(cx);
+            window.click("quick-title", cx);
+            window.input("跑测试", cx);
+            window.click("quick-content", cx);
+            window.input("跑一遍测试，把失败的列出来。", cx);
+            window.click("quick-save", cx);
+        })
+        .unwrap();
+        settle(cx, "it to be kept", &|view| view.items().len() == 1 && view.selected().is_some());
+        let kept = runtime.block_on(core.quick_messages()).unwrap();
+        assert_eq!(kept.iter().map(|item| (item.title.as_str(), item.content.as_str())).collect::<Vec<_>>(), [("跑测试", "跑一遍测试，把失败的列出来。")]);
+        // Changed: what is in the boxes is stored as the same one.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("quick-content", cx);
+            window.press("ctrl-a", cx);
+            window.input("只跑失败过的测试。", cx);
+            window.click("quick-save", cx);
+        })
+        .unwrap();
+        settle(cx, "the change", &|view| view.items().first().is_some_and(|item| item.content == "只跑失败过的测试。"));
+        assert_eq!(view.update(cx, |view, _| view.items().len()), 1);
+
+        // Every composer offers it: picked, it goes in after what was typed.
+        shell.update(cx, |shell, cx| shell.open_conversation(id, cx));
+        until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+        let conversation = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("quick-messages");
+            conversation.update(cx, |view, cx| {
+                view.compose("先看这个".into(), window, cx);
+                view.use_quick(0, window, cx);
+            });
+        })
+        .unwrap();
+        assert_eq!(conversation.update(cx, |view, cx| view.draft(cx)), "先看这个\n只跑失败过的测试。");
+
+        // Deleted, after the button has asked: no composer offers it any more.
+        shell.update(cx, |shell, cx| shell.show_settings(super::Section::QuickMessages, cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("quick", 0usize), cx);
+            window.render_frame(cx);
+            window.click("quick-delete", cx);
+        })
+        .unwrap();
+        assert_eq!(runtime.block_on(core.quick_messages()).unwrap().len(), 1, "asking deletes nothing");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("quick-delete", cx);
+        })
+        .unwrap();
+        settle(cx, "the deletion", &|view| view.items().is_empty());
+        assert!(runtime.block_on(core.quick_messages()).unwrap().is_empty());
+        assert!(cx.update(|cx| crate::quick::Kept::current(cx).is_empty()));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
