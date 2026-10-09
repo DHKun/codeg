@@ -104,6 +104,9 @@ pub enum DevCommand {
     Log,
     /// Show or hide what is known about the conversation in front.
     Details,
+    /// Say this in passing, over the corner of the window: as word of a
+    /// failure when `failed`, of a thing done otherwise.
+    Say { failed: bool, text: String },
     /// The commands of the folder in front: with a line, keep it as one
     /// (under the name, when one is given); with a place, run the one
     /// there (in the shell named, when one is); with neither, show or put
@@ -186,6 +189,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         }),
         "log" => Some(DevCommand::Log),
         "details" => Some(DevCommand::Details),
+        "say" => Some(DevCommand::Say { failed: value("kind").as_deref() == Some("failed"), text: value("text")? }),
         "command" => Some(DevCommand::FolderCommand {
             name: value("name"),
             line: value("line"),
@@ -315,6 +319,9 @@ mod tests {
             dev_command("codeg://dev/command?run=1&shell=%2Fbin%2Fsh"),
             Some(DevCommand::FolderCommand { name: None, line: None, run: Some(1), shell: Some("/bin/sh".into()) })
         );
+        assert_eq!(dev_command("codeg://dev/say?text=%E5%A5%BD"), Some(DevCommand::Say { failed: false, text: "好".into() }));
+        assert_eq!(dev_command("codeg://dev/say?kind=failed&text=no"), Some(DevCommand::Say { failed: true, text: "no".into() }));
+        assert_eq!(dev_command("codeg://dev/say"), None);
         assert_eq!(dev_command("codeg://dev/terminal"), Some(DevCommand::Terminal(None)));
         assert_eq!(dev_command("codeg://dev/terminal?shell=%2Fbin%2Fsh"), Some(DevCommand::Terminal(Some("/bin/sh".into()))));
         // A carriage return is how Enter is typed.

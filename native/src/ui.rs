@@ -22,8 +22,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::{Notification, NotificationDelivery};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -229,6 +230,15 @@ impl Render for DraggedTab {
     }
 }
 
+/// How a thing said in passing is meant: a remark, word that something was
+/// done, or word that it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    Note,
+    Done,
+    Failed,
+}
+
 /// What stands beside the conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -371,6 +381,8 @@ pub struct Shell {
     language: SystemLanguageSettings,
     appearance: Appearance,
     notice: Option<SharedString>,
+    /// The last things said in passing (see [`Shell::say`]), oldest first.
+    said: Vec<(Said, SharedString)>,
     importing: bool,
     loading: bool,
     reload_wanted: bool,
@@ -515,6 +527,7 @@ impl Shell {
             language: SystemLanguageSettings::default(),
             appearance: Appearance::System,
             notice: None,
+            said: Vec::new(),
             importing: false,
             loading: false,
             reload_wanted: false,
@@ -1583,24 +1596,72 @@ impl Shell {
     where
         F: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
+        self.change_and_say(None, cx, call);
+    }
+
+    /// The same, with something to say once it is done.
+    fn change_and_say<F>(&mut self, done_word: Option<SharedString>, cx: &mut Context<Self>, call: impl FnOnce(Arc<Core>) -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
         let Some(core) = self.core.clone() else { return };
         let done = core.spawn(call(core.clone()));
         cx.spawn(async move |this, cx| {
             let failure = match done.await {
                 Ok(Ok(())) => {
-                    let _ = this.update(cx, |this, cx| this.reload_sidebar(cx));
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(word) = done_word {
+                            this.say(Said::Done, word, cx);
+                        }
+                        this.reload_sidebar(cx);
+                    });
                     return;
                 }
                 Ok(Err(error)) => error,
                 Err(error) => error.to_string(),
             };
             tracing::warn!("[native] a change to what is stored failed: {failure}");
-            let _ = this.update(cx, |this, cx| {
-                this.notice = Some(failure.into());
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.say(Said::Failed, failure, cx));
         })
         .detach();
+    }
+
+    // ---- things said in passing -------------------------------------------
+
+    /// Say something over the corner of the window, where it stays a few
+    /// seconds and goes: that a thing was done, or that it failed and why.
+    /// What has to be acted on is not said this way.
+    pub fn say(&mut self, kind: Said, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text: SharedString = text.into();
+        tracing::info!("[native] said kind={kind:?}");
+        self.said.push((kind, text.clone()));
+        if self.said.len() > Self::SAID_KEPT {
+            self.said.remove(0);
+        }
+        // Once this update is over: the window is not to be had inside it.
+        let window = self.window;
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let note = match kind {
+                    Said::Note => Notification::info(text),
+                    Said::Done => Notification::success(text),
+                    Said::Failed => Notification::error(text),
+                };
+                // In the window only: what the desktop is told is told on purpose
+                // (`notify.rs`). At the foot of the sidebar, the corner with the
+                // least to press under it: the top right has the conversation's
+                // buttons, the bottom right the one that sends.
+                window.push_notification(note.delivery(NotificationDelivery::InApp).placement(Anchor::BottomLeft), cx);
+            });
+        });
+        cx.notify();
+    }
+
+    const SAID_KEPT: usize = 20;
+
+    /// What was said in passing, oldest first (the last few).
+    pub fn said(&self) -> Vec<(Said, String)> {
+        self.said.iter().map(|(kind, text)| (*kind, text.to_string())).collect()
     }
 
     // ---- folders -----------------------------------------------------------
@@ -1657,15 +1718,16 @@ impl Shell {
             self.tabs.tabs().iter().enumerate().filter(|(_, tab)| tab.spec.folder_id == folder).map(|(index, _)| index).collect();
         let busy = of_folder.iter().any(|index| self.tabs.tabs()[*index].content.as_ref().is_some_and(|view| view.read(cx).is_busy()));
         if busy {
-            self.notice = Some(self.t("Folder.chat.messageList.forkBusy"));
-            cx.notify();
+            self.say(Said::Note, self.t("Folder.chat.messageList.forkBusy"), cx);
             return;
         }
         for index in of_folder.into_iter().rev() {
             self.tabs.close(index);
         }
         self.tabs_changed(cx);
-        self.change(cx, move |core| async move { core.remove_folder(folder).await });
+        let name = self.sidebar.folders.iter().find(|detail| detail.id == folder).map(|detail| detail.alias.clone().unwrap_or_else(|| detail.name.clone()));
+        let word = name.map(|name| self.catalog.tf("Folder.sidebar.toasts.folderRemoved", &[("name", name.as_str().into())]).into());
+        self.change_and_say(word, cx, move |core| async move { core.remove_folder(folder).await });
         cx.notify();
     }
 
@@ -1678,10 +1740,7 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Err(error)) = opened.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(format!("{}: {error}", this.t("Folder.fileTreeTab.toasts.openInCodeFailed")).into());
-                    cx.notify();
-                });
+                let _ = this.update(cx, |this, cx| this.say(Said::Failed, format!("{}: {error}", this.t("Folder.fileTreeTab.toasts.openInCodeFailed")), cx));
             }
         })
         .detach();
@@ -1796,7 +1855,7 @@ impl Shell {
             let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.notice = Some(format!("{}: {error}", this.t("Folder.commandDropdown.manageDialog.saveFailed")).into());
+                    this.say(Said::Failed, format!("{}: {error}", this.t("Folder.commandDropdown.manageDialog.saveFailed")), cx);
                 }
                 this.sync_commands(true, cx);
             });
@@ -1852,10 +1911,7 @@ impl Shell {
                     this.pending_open = Some(id);
                     this.reload_sidebar(cx);
                 }
-                Err(error) => {
-                    this.notice = Some(error.into());
-                    cx.notify();
-                }
+                Err(error) => this.say(Said::Failed, error, cx),
             });
         })
         .detach();
@@ -2137,11 +2193,13 @@ impl Shell {
     /// top of the list, with the "+" that starts a conversation in it.
     pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some(core) = self.core.clone() else { return };
-        let Some(path) = path.to_str().map(str::to_string) else {
-            self.notice = Some(format!("{}: not a path that can be stored", path.display()).into());
-            cx.notify();
+        // The core keeps whatever path it is given: one that is no directory
+        // would stand in the list with nothing behind it.
+        let Some(path) = path.to_str().filter(|_| path.is_dir()).map(str::to_string) else {
+            self.say(Said::Failed, format!("{}: {}", self.t("Folder.sidebar.toasts.openFolderFailed"), path.display()), cx);
             return;
         };
+        let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
         cx.spawn(async move |this, cx| {
             let opened = core.spawn({
                 let core = core.clone();
@@ -2156,11 +2214,12 @@ impl Shell {
                     Ok(id) => {
                         // Shown open, whatever it was before.
                         this.collapsed.remove(&id);
+                        this.say(Said::Done, this.catalog.tf("Folder.sidebar.toasts.folderOpened", &[("name", name.as_str().into())]), cx);
                         this.reload_sidebar(cx);
                     }
                     Err(error) => {
                         tracing::warn!("[native] the folder was not opened: {error}");
-                        this.notice = Some(error.into());
+                        this.say(Said::Failed, format!("{}: {error}", this.t("Folder.sidebar.toasts.openFolderFailed")), cx);
                     }
                 }
                 cx.notify();
@@ -2387,8 +2446,7 @@ impl Shell {
         });
         if let Some(error) = failure {
             tracing::warn!("[native] no terminal: {error}");
-            self.notice = Some(error.into());
-            cx.notify();
+            self.say(Said::Failed, error, cx);
             return;
         }
         // A shell that ends takes its tab with it.
@@ -2609,6 +2667,7 @@ impl Shell {
             DevCommand::Log => "log",
             DevCommand::Details => "details",
             DevCommand::FolderCommand { .. } => "command",
+            DevCommand::Say { .. } => "say",
             DevCommand::Usage(_) => "usage",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -2794,6 +2853,7 @@ impl Shell {
                 }
             }
             DevCommand::OpenFolder(path) => self.open_folder(path, cx),
+            DevCommand::Say { failed, text } => self.say(if failed { Said::Failed } else { Said::Done }, text, cx),
             DevCommand::FolderCommand { run: Some(index), shell, .. } => self.run_command_in(index, shell, cx),
             DevCommand::FolderCommand { name, line: Some(line), .. } => {
                 if let (Some(folder), Some(core)) = (self.commands.0, self.core.clone()) {
@@ -2960,7 +3020,9 @@ impl Shell {
             };
             let _ = this.update(cx, |this, cx| {
                 this.importing = false;
-                this.notice = Some(this.describe_import(&result));
+                // The line that said how far it was has nothing left to say.
+                this.notice = None;
+                this.say(if result.is_ok() { Said::Done } else { Said::Failed }, this.describe_import(&result), cx);
                 tracing::info!("[native] import {result:?}");
                 this.reload_sidebar(cx);
                 cx.notify();
@@ -4244,11 +4306,12 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{flatten, Booted, Launch, Page, Row, Shell, Side};
+    use super::{flatten, Booted, Launch, Page, Row, Said, Shell, Side};
     use crate::core::Core;
     use codeg_lib::db::service::{conversation_service, folder_service};
     use codeg_lib::models::AgentType;
     use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
     use std::collections::HashSet;
     use std::path::Path;
@@ -4776,6 +4839,65 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         cx.run_until_parked();
         assert_eq!(shell.update(cx, |shell, _| shell.sidebar.folders.len()), 1);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// What is said in passing shows over the window and goes by itself;
+    /// opening a folder and taking it off the list are said, and so is a
+    /// folder that could not be opened.
+    #[gpui_kit::test]
+    fn what_is_said_in_passing_shows_over_the_window_and_goes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let shown = |cx: &mut TestAppContext| cx.update_window(window, |_, window, cx| window.notifications(cx).len()).unwrap();
+        assert_eq!(shown(cx), 0);
+
+        shell.update(cx, |shell, cx| shell.say(Said::Note, "一句话", cx));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), 1);
+        assert_eq!(shell.update(cx, |shell, _| shell.said()), [(Said::Note, "一句话".to_string())]);
+        // A few seconds, and it is gone from the window; what was said is still known.
+        for _ in 0..140 {
+            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+        assert_eq!(shown(cx), 0);
+        assert_eq!(shell.update(cx, |shell, _| shell.said().len()), 1);
+
+        // A folder opened, and taken off the list again.
+        let project = dir.path().join("我的项目");
+        std::fs::create_dir_all(&project).unwrap();
+        shell.update(cx, |shell, cx| shell.open_folder(project.clone(), cx));
+        until(cx, &shell, "the folder", |shell| shell.sidebar.folders.len() == 1);
+        assert_eq!(shell.update(cx, |shell, _| shell.said().last().cloned()), Some((Said::Done, "已打开文件夹 我的项目".to_string())));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), 1);
+        let folder = shell.update(cx, |shell, _| shell.sidebar.folders[0].id);
+        shell.update(cx, |shell, cx| shell.remove_folder(folder, cx));
+        until(cx, &shell, "the folder to go", |shell| shell.sidebar.closed.contains(&folder));
+        assert_eq!(shell.update(cx, |shell, _| shell.said().last().cloned()), Some((Said::Done, "已移除文件夹 我的项目".to_string())));
+
+        // One that is not there: said as a failure, with the reason.
+        shell.update(cx, |shell, cx| shell.open_folder(dir.path().join("没有这个目录"), cx));
+        let (kind, text) = shell.update(cx, |shell, _| shell.said().last().cloned()).unwrap();
+        assert_eq!(kind, Said::Failed);
+        assert!(text.starts_with("打开文件夹失败") && text.ends_with("没有这个目录"), "{text}");
+        cx.run_until_parked();
+        assert_eq!(shell.update(cx, |shell, _| (shell.said().len(), shell.sidebar.folders.len())), (4, 1), "nothing was added");
+
+        // Only the last few are kept.
+        shell.update(cx, |shell, cx| {
+            for index in 0..30 {
+                shell.say(Said::Note, format!("第 {index} 句"), cx);
+            }
+        });
+        let said = shell.update(cx, |shell, _| shell.said());
+        assert_eq!(said.len(), Shell::SAID_KEPT);
+        assert_eq!(said.last().map(|(_, text)| text.as_str()), Some("第 29 句"));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

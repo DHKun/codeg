@@ -170,7 +170,7 @@
 | 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 未开始 |
 | 3.12 | 文件夹命令（一键跑脚本） | `layout/command-dropdown`、`command-manage-dialog` | `list_folder_commands` 等 6 个 | — | 配合终端 | 进行中。状态栏「命令」：列出最前面那个会话所在文件夹的命令，点一条就在该文件夹里新开一个终端跑它；添加、删除。改名、改内容、拖动排序、停止正在跑的命令没做 |
 | 3.13 | 用外部程序打开 | `layout/open-in-menu` | `open_in_code`、`open_folder` | — | S6 | 进行中。文件面板和侧栏文件夹的右键菜单里「打开于」：文件管理器、终端（应用内的终端，开在那个目录）、VS Code（核心找得到才行）、系统默认程序（只对文件）。可配置的外部编辑器列表没做 |
-| 3.14 | 应用内提示（toast） | `sonner` 的调用处 | — | — | 浮层提示 | 未开始 |
+| 3.14 | 应用内提示（toast） | `sonner` 的调用处 | — | — | 浮层提示 | 完成（机制）。窗口左下角的提示条，约 5 秒后自己消失；现在说这些事：打开 / 移除文件夹、导入结果、各种存库失败、终端起不来、VS Code 打不开。各面板自己的结果（提交、推送、保存文件等）仍显示在面板里，没改成提示条 |
 | 3.15 | 关闭确认框 | `workspace/close-request-dialog` | `resolve_close_request` | `app://close-request` | S13 | 进行中。见 S13 |
 | 3.16 | 深链接打开会话 | `workspace/deep-link-bootstrap` | `take_pending_deep_link`、`focus_conversation` | `workspace://deep-link-pending`、`workspace://focus-conversation` | S3 | 进行中。`codeg://session/<数字>` 和 `codeg://workspace?conversationId=` 打开或切到对应标签；按 agent 自己的会话 id 打开还没做 |
 | 3.17 | 工作区背景图 | `settings/workspace-background-section` | `background_*` 6 个 | — | 图片 | 未开始 |

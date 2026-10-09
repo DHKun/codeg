@@ -1086,6 +1086,16 @@ def check_files() -> dict:
     time.sleep(1.5)
     run.screenshot("5-folder-command-run.png", shots)
     result["children_with_the_command_run"] = len(sh(["pgrep", "-P", str(run.proc.pid)]).split())
+
+    # Things said in passing: two of them over the foot of the sidebar,
+    # gone by themselves a few seconds on, and nothing drawn after that.
+    run.link("codeg://dev/say?text=" + urllib.parse.quote("已打开文件夹 files-folder", safe=""))
+    run.link("codeg://dev/say?kind=failed&text=" + urllib.parse.quote("打开文件夹失败: /没有这个目录", safe=""))
+    time.sleep(1.0)
+    run.screenshot("5-said.png", shots)
+    time.sleep(6.5)
+    run.screenshot("5-said-gone.png", shots)
+    result["cpu_percent_after_it_went"] = run.cpu_percent(4)
     run.stop()
     return result
 
