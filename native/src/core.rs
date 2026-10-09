@@ -1879,6 +1879,128 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    // ---- accounts on git servers ---------------------------------------------
+
+    /// The accounts git servers are signed in to through the application.
+    /// Their tokens are not among what is returned, here or anywhere.
+    pub async fn accounts(&self) -> Vec<crate::accounts::Account> {
+        let stored = codeg_lib::git_credential::load_github_accounts(&self.state.db.conn).await.unwrap_or_default();
+        stored
+            .accounts
+            .into_iter()
+            .map(|account| crate::accounts::Account {
+                id: account.id,
+                kind: crate::accounts::Kind::of(account.provider.as_deref(), &account.server_url),
+                server: account.server_url,
+                username: account.username,
+                scopes: account.scopes,
+                default: account.is_default,
+            })
+            .collect()
+    }
+
+    /// Sign in to a git server: the token is tried against the server (for
+    /// the kinds that have a way to try it), kept where tokens are kept,
+    /// and the account listed. An account there already is, by its server
+    /// and name, gets the new token. Returns the name it is listed under.
+    pub async fn add_account(&self, kind: crate::accounts::Kind, server: String, username: String, token: String) -> Result<String, String> {
+        use crate::accounts::Kind;
+        use codeg_lib::commands::version_control as core;
+        let server = match server.trim().trim_end_matches('/') {
+            "" => kind.home().ok_or("a server address is needed")?.to_string(),
+            given => given.to_string(),
+        };
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return Err("a token is needed".to_string());
+        }
+        // Tried against the server, which also says whose it is.
+        let tried = match kind {
+            Kind::GitHub => Some(core::validate_github_token(server.clone(), token.clone()).await),
+            Kind::GitLab => Some(core::validate_gitlab_token(server.clone(), token.clone()).await),
+            Kind::Gitea => Some(core::validate_gitea_token(server.clone(), token.clone()).await),
+            Kind::Plain => None,
+        };
+        let (username, scopes, avatar) = match tried {
+            Some(tried) => {
+                let tried = tried.map_err(words!())?;
+                if !tried.success {
+                    return Err(tried.message.unwrap_or_else(|| "the server did not accept the token".to_string()));
+                }
+                (tried.username.unwrap_or_default(), tried.scopes, tried.avatar_url)
+            }
+            None => (username.trim().to_string(), Vec::new(), None),
+        };
+        if username.is_empty() {
+            return Err("a user name is needed".to_string());
+        }
+        let conn = &self.state.db.conn;
+        let mut stored = codeg_lib::git_credential::load_github_accounts(conn).await.unwrap_or_default();
+        let known = stored.accounts.iter().position(|account| account.server_url == server && account.username == username);
+        let id = match known {
+            Some(at) => {
+                stored.accounts[at].scopes = scopes;
+                stored.accounts[at].avatar_url = avatar;
+                stored.accounts[at].id.clone()
+            }
+            None => {
+                let id = format!("{:x}-{:x}", chrono::Utc::now().timestamp_micros(), std::process::id());
+                stored.accounts.push(codeg_lib::models::GitHubAccount {
+                    id: id.clone(),
+                    // The first for its server is the one used there.
+                    is_default: !stored.accounts.iter().any(|account| account.server_url == server),
+                    server_url: server,
+                    username: username.clone(),
+                    scopes,
+                    avatar_url: avatar,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    provider: kind.provider().map(str::to_string),
+                });
+                id
+            }
+        };
+        core::save_account_token(id.clone(), token).await.map_err(words!())?;
+        if let Err(error) = native_api::save_accounts(conn, &stored).await {
+            // Not listed after all: its token is not left behind.
+            let _ = core::delete_account_token(id).await;
+            return Err(error.to_string());
+        }
+        Ok(username)
+    }
+
+    /// Sign out of an account: off the list, and its token forgotten.
+    pub async fn remove_account(&self, id: String) -> Result<(), String> {
+        let conn = &self.state.db.conn;
+        let mut stored = codeg_lib::git_credential::load_github_accounts(conn).await.unwrap_or_default();
+        let Some(at) = stored.accounts.iter().position(|account| account.id == id) else { return Ok(()) };
+        let gone = stored.accounts.remove(at);
+        // Another for the same server takes its place as the one used there.
+        if gone.is_default {
+            if let Some(next) = stored.accounts.iter_mut().find(|account| account.server_url == gone.server_url) {
+                next.is_default = true;
+            }
+        }
+        native_api::save_accounts(conn, &stored).await.map_err(|error| error.to_string())?;
+        codeg_lib::commands::version_control::delete_account_token(id).await.map_err(words!())
+    }
+
+    /// Make an account the one used for its server.
+    pub async fn set_default_account(&self, id: String) -> Result<(), String> {
+        let conn = &self.state.db.conn;
+        let mut stored = codeg_lib::git_credential::load_github_accounts(conn).await.unwrap_or_default();
+        let Some(server) = stored.accounts.iter().find(|account| account.id == id).map(|account| account.server_url.clone()) else { return Ok(()) };
+        for account in stored.accounts.iter_mut().filter(|account| account.server_url == server) {
+            account.is_default = account.id == id;
+        }
+        native_api::save_accounts(conn, &stored).await.map_err(|error| error.to_string())
+    }
+
+    /// The git this machine has: its version and where it is.
+    pub async fn git_found(&self) -> Option<(String, String)> {
+        let found = native_api::detect_git(&self.state.db.conn).await.ok()?;
+        found.installed.then(|| (found.version.unwrap_or_default(), found.path.unwrap_or_default()))
+    }
+
     // ---- watching a folder ---------------------------------------------------
 
     /// Have the core watch a folder: what changes in it is announced on

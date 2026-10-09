@@ -106,12 +106,14 @@ pub enum Section {
     Mcp,
     QuickMessages,
     Shortcuts,
+    /// Git, and the accounts git servers are signed in to.
+    VersionControl,
     System,
     Logs,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
@@ -119,6 +121,7 @@ impl Section {
         Section::Collaboration,
         Section::QuickMessages,
         Section::Shortcuts,
+        Section::VersionControl,
         Section::System,
         Section::Logs,
     ];
@@ -133,6 +136,7 @@ impl Section {
             Section::Collaboration => "collaboration",
             Section::QuickMessages => "quick_messages",
             Section::Shortcuts => "shortcuts",
+            Section::VersionControl => "version_control",
             Section::System => "system",
             Section::Logs => "logs",
         }
@@ -320,6 +324,7 @@ pub struct Shell {
     shell_setting: Option<Entity<ShellSettingView>>,
     proxy_view: Option<Entity<crate::proxy::ProxyView>>,
     custom_view: Option<Entity<crate::custom::CustomAgentsView>>,
+    accounts_view: Option<Entity<crate::accounts::AccountsView>>,
     /// The part of the settings page that says which of the companion's
     /// tools agents are given.
     tools_setting: Option<Entity<ToolsSettingView>>,
@@ -535,6 +540,7 @@ impl Shell {
             shell_setting: None,
             proxy_view: None,
             custom_view: None,
+            accounts_view: None,
             tools_setting: None,
             fonts_view: None,
             window_state,
@@ -1063,6 +1069,7 @@ impl Shell {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
                     let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
                     let custom_view = cx.new(|cx| crate::custom::CustomAgentsView::new(core.clone(), catalog.clone(), window, cx));
+                    let accounts_view = cx.new(|cx| crate::accounts::AccountsView::new(core.clone(), catalog.clone(), window, cx));
                     let quick_view = cx.new(|cx| crate::quick::QuickView::new(core.clone(), catalog.clone(), window, cx));
                     let mcp_view = cx.new(|cx| crate::mcp::McpView::new(core.clone(), catalog.clone(), window, cx));
                     let fonts_view = cx.new(|cx| FontsView::new(core, catalog, window, cx));
@@ -1074,6 +1081,10 @@ impl Shell {
                             custom_view.update(cx, |view, cx| view.show(cx));
                         }
                         this.custom_view = Some(custom_view);
+                        if this.section == Section::VersionControl {
+                            accounts_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.accounts_view = Some(accounts_view);
                         this.quick_view = Some(quick_view);
                         // Asked for while it was being made: now it can be read.
                         if this.section == Section::Mcp {
@@ -1100,6 +1111,10 @@ impl Shell {
 
     pub fn custom_agents_view(&self) -> Option<Entity<crate::custom::CustomAgentsView>> {
         self.custom_view.clone()
+    }
+
+    pub fn accounts_view(&self) -> Option<Entity<crate::accounts::AccountsView>> {
+        self.accounts_view.clone()
     }
 
     pub fn shell_setting_view(&self) -> Option<Entity<ShellSettingView>> {
@@ -3695,6 +3710,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.accounts_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(view) = &self.fonts_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
@@ -4390,6 +4409,9 @@ impl Shell {
         if let (Section::Agents, Some(view)) = (section, &self.custom_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::VersionControl, Some(view)) = (section, &self.accounts_view) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -4483,6 +4505,7 @@ impl Shell {
                 .children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents)))
                 .children(self.custom_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::VersionControl => page.children(self.accounts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::System => page
                 .children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))
                 .children(self.proxy_view.clone().map(|view| div().max_w(px(860.)).child(view))),

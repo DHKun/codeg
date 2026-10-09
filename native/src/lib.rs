@@ -4,6 +4,7 @@
 //! lives in this library so that tests under `tests/` can drive it from a
 //! process of their own, with their own data directory.
 
+pub mod accounts;
 pub mod agents;
 pub mod asking;
 pub mod attach;

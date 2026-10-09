@@ -48,7 +48,7 @@
 | S8 | Tauri `tray-icon` | 托盘图标和菜单，关闭时隐藏到托盘 | StatusNotifierItem | 未开始 |
 | S9 | `tauri-plugin-autostart` | 开机自启 | XDG autostart 的 `.desktop` | 未开始 |
 | S10 | `tauri-plugin-global-shortcut` | computer use 的全局停止键 | portal GlobalShortcuts。首次需要用户在系统对话框里确认 | 未开始 |
-| S11 | `keyring`（挂在 `tauri-runtime` 下） | 令牌存进系统密钥环 | Secret Service。需要把 `keyring` 从 `tauri-runtime` 里拆出来 | 未开始 |
+| S11 | `keyring`（挂在 `tauri-runtime` 下） | 令牌存进系统密钥环 | Secret Service。需要把 `keyring` 从 `tauri-runtime` 里拆出来 | 完成。核心里拆出了 `os-keyring` 这个 feature（`CORE_PATCHES.md` 第 4、5 条）；原生端只在安装用的构建里打开它 |
 | S12 | `tauri-plugin-updater`、`tauri-plugin-process` | 自动更新与重启 | 另行处理，做之前先问用户 | 未开始 |
 | S13 | `handle_main_close_request` | 关闭主窗口时按设置隐藏、询问或退出；有运行中的终端要确认 | 照搬逻辑 | 进行中。有会话在跑或有终端开着时，关窗先问一句。最小化到托盘和「记住我的选择」没做（托盘还没有） |
 | S14 | `workspace_windows` | 多个工作区窗口，退出时记录、下次启动恢复 | 多窗口 | 未开始 |
@@ -222,7 +222,7 @@
 | 6.9 | 通用：语言、关闭行为、通知与提示音 | `settings/general-settings`、`close-behavior-settings`、`desktop-notification-settings`、`notification-sound-settings` | `*_system_language_settings`、`*_system_close_behavior_settings`、`send_notification`、`notification_identity` | 播放提示音 | 未开始 |
 | 6.10 | 快捷键 | `settings/shortcut-settings` | — | — | 进行中。设置页「快捷键」一栏列出全部键位（只读）。改键、恢复默认没做 |
 | 6.11 | 系统：代理、终端、自启动、渲染 | `settings/system-network-settings` | `*_system_proxy_settings`、`*_system_autostart_settings` | S9。渲染设置是 WebKit 专用，不做 | 进行中。默认终端（系统默认或自定义路径）、网络代理（开关、地址、不走代理的地址）已做。自启动没做（留到阶段 5）；「给 agent 的命令强制上色」开关没有界面 |
-| 6.12 | 版本控制：git 路径、GitHub / GitLab / Gitea 账号与令牌 | `settings/version-control-settings`、`add-git-account-dialog` | `detect_git`、`get_git_settings`、`validate_*_token`、`save_account_token` | S11 | 未开始 |
+| 6.12 | 版本控制：git 路径、GitHub / GitLab / Gitea 账号与令牌 | `settings/version-control-settings`、`add-git-account-dialog` | `detect_git`、`get_git_settings`、`validate_*_token`、`save_account_token` | S11 | 进行中。设置页「版本控制」：显示检测到的 git（版本、路径）；账号列表，添加 GitHub / GitLab / Gitea 账号（令牌先向服务器验证，列出用户名和权限范围）或普通 Git 服务器账号（地址、用户名、密码），设为默认，删除（先确认）。自定义 git 路径、更新已有账号的令牌的专门入口（现在是同服务器同用户再登一次）、「生成令牌」的跳转没做 |
 | 6.13 | 日志：级别、实时查看、打开目录 | `settings/logs-settings` | `get_log_settings`、`get_recent_logs`、`list_log_files`、`read_log_file` | `logs://appended`，虚拟列表 | 进行中。设置页「运行日志」一栏：记录级别、最近 500 条（按级别筛、手动刷新）、日志文件列表、打开文件夹。搜索、按模块覆盖、实时滚动没做 |
 | 6.14 | 协作（委托）设置、codeg-mcp 工具组开关 | `settings/collaboration-settings`、`delegation-settings`、`agent-tools-settings` | `*_delegation_settings`、`set_codeg_mcp_tool_group`、各 `*_settings` | — | 进行中。设置页「会话内工具」：委派、实时反馈、提问、会话信息四个开关。委托深度、各 agent 作为子 agent 时的默认配置、结果缓存上限没做；浏览器、桌面、自动化、看板几组原生端不提供 |
 | 6.15 | 浏览器设置 | `settings/browser-settings` | `browser_set_host_rules` 等 | — | 未开始 |

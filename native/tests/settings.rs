@@ -19,6 +19,11 @@
 //! core, a terminal opened afterwards starts that program, and the system's
 //! own shell can be gone back to.
 //!
+//! Accounts on git servers: a token the server refuses is said to be
+//! refused and not kept, one it takes is kept apart from the list (in this
+//! run's own directory, never the keyring), a plain server's name and
+//! password are taken as given, and signing out forgets the token.
+//!
 //! The proxy: one switched on needs an address, an address the core refuses
 //! is said to be refused, one it takes is stored with its scheme and is in
 //! the environment from then on, and switching it off takes it out again.
@@ -34,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use codeg_lib::models::AgentType;
 use codeg_lib::db::service::folder_service;
+use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::core::Core;
 use codeg_native::custom::Kind as Custom;
@@ -640,6 +646,105 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     press(cx, "log-refresh");
     assert!(logs.update(cx, |logs, _| logs.files().is_empty()));
     assert!(!sandbox.data.join("logs").exists(), "looking made no directory either");
+
+    // ---- accounts on git servers ----------------------------------------------
+
+    // A server of this test's own stands in for a GitHub of one's own: it
+    // knows one token, and says whose it is.
+    let forge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", forge.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for mut stream in forge.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut piece = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut piece) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&piece[..read]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).to_lowercase();
+            let known = request.starts_with("get /api/v3/user ") && request.contains("authorization: bearer good-token");
+            let (status, extra, body) = match known {
+                true => ("200 OK", "x-oauth-scopes: repo, read:org\r\n", r#"{"login":"tester","avatar_url":null}"#),
+                false => ("401 Unauthorized", "", r#"{"message":"Bad credentials"}"#),
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let stored_token = |id: &str| runtime.block_on(codeg_lib::commands::version_control::get_account_token(id.to_string())).unwrap();
+
+    shell.update(cx, |shell, cx| shell.show_settings(Section::VersionControl, cx));
+    let accounts = shell.update(cx, |shell, _| shell.accounts_view()).expect("the accounts' part of the page");
+    until(cx, &shell, "the accounts", |_, cx| accounts.read(cx).is_loaded());
+    assert!(accounts.update(cx, |accounts, _| accounts.listed().is_empty()));
+    assert!(accounts.update(cx, |accounts, _| accounts.git().is_some_and(|git| git.is_some_and(|(version, path)| !version.is_empty() && !path.is_empty()))), "git is on this machine");
+    let heard = |cx: &mut TestAppContext| accounts.update(cx, |accounts, _| accounts.said());
+    let settled = |cx: &mut TestAppContext, what: &str| until(cx, &shell, what, |_, cx| !accounts.read(cx).is_busy() && accounts.read(cx).said().is_some());
+
+    // A GitHub of one's own. Nothing typed: the token is asked for.
+    press(cx, "account-kind-github");
+    assert_eq!(accounts.update(cx, |accounts, _| accounts.adding()), Some(AccountKind::GitHub));
+    press(cx, "account-add");
+    assert_eq!(heard(cx), Some((true, "请输入密码。".to_string())));
+    // A token the server does not know: its refusal is said, and nothing is kept.
+    type_into(cx, "account-server", &address);
+    type_into(cx, "account-token", "bad-token");
+    press(cx, "account-add");
+    settled(cx, "the server's refusal");
+    let (failed, words) = heard(cx).unwrap();
+    assert!(failed && words.starts_with("添加账号失败") && !words.contains("bad-token"), "{words}");
+    assert!(accounts.update(cx, |accounts, _| accounts.listed().is_empty() && accounts.adding().is_some()), "the form stays for another try");
+    // The one it knows: listed under the name the server gave, with what the token may do.
+    type_into(cx, "account-token", "good-token");
+    press(cx, "account-add");
+    until(cx, &shell, "the account", |_, cx| accounts.read(cx).listed().len() == 1);
+    let github = accounts.update(cx, |accounts, _| accounts.listed()[0].clone());
+    assert_eq!((github.username.as_str(), github.kind, github.server.as_str(), github.default), ("tester", AccountKind::GitHub, address.as_str(), true));
+    assert_eq!(github.scopes, ["repo", "read:org"]);
+    assert_eq!(heard(cx), Some((false, "账号 tester 添加成功。".to_string())));
+    assert!(accounts.update(cx, |accounts, _| accounts.adding().is_none()), "the form goes once it is in");
+    // Its token is kept apart from the list, in this run's own directory: not in the list's row, not in the keyring.
+    assert_eq!(stored_token(&github.id).as_deref(), Some("good-token"));
+    assert!(sandbox.data.join("tokens.json").is_file(), "kept in a file of this run's own data directory");
+    let listed_raw = runtime.block_on(codeg_lib::db::service::app_metadata_service::get_value(&core.state.db.conn, "github_accounts")).unwrap().unwrap();
+    assert!(listed_raw.contains("tester") && !listed_raw.contains("good-token"), "the list holds no token");
+
+    // Any other git server: a name and a password, taken as given.
+    press(cx, "account-kind-plain");
+    type_into(cx, "account-token", "a-password");
+    press(cx, "account-add");
+    assert_eq!(heard(cx), Some((true, "请输入服务器地址。".to_string())));
+    type_into(cx, "account-server", "https://git.example.invalid/");
+    press(cx, "account-add");
+    assert_eq!(heard(cx), Some((true, "请输入用户名。".to_string())));
+    type_into(cx, "account-username", "me");
+    type_into(cx, "account-token", "a-password");
+    press(cx, "account-add");
+    until(cx, &shell, "the second account", |_, cx| accounts.read(cx).listed().len() == 2);
+    let plain = accounts.update(cx, |accounts, _| accounts.listed()[1].clone());
+    assert_eq!((plain.username.as_str(), plain.kind, plain.server.as_str(), plain.default), ("me", AccountKind::Plain, "https://git.example.invalid", true));
+    assert_eq!(stored_token(&plain.id).as_deref(), Some("a-password"));
+
+    // Signed in again where there is an account already: the same account, with the new token.
+    press(cx, "account-kind-github");
+    type_into(cx, "account-server", &address);
+    type_into(cx, "account-token", "good-token");
+    press(cx, "account-add");
+    settled(cx, "the second signing in");
+    assert_eq!(accounts.update(cx, |accounts, _| accounts.listed().iter().map(|account| account.id.clone()).collect::<Vec<_>>()), [github.id.clone(), plain.id.clone()]);
+
+    // Signed out, after asking: off the list, and its token forgotten.
+    click(cx, ("account-remove", 0));
+    assert_eq!(accounts.update(cx, |accounts, _| accounts.asks_to_remove().map(str::to_string)), Some(github.id.clone()));
+    cx.run_until_parked();
+    assert_eq!(accounts.update(cx, |accounts, _| accounts.listed().len()), 2, "asking removes nothing");
+    click(cx, ("account-remove-confirm", 0));
+    until(cx, &shell, "the account to go", |_, cx| accounts.read(cx).listed().len() == 1);
+    assert_eq!(heard(cx), Some((false, "账号已删除。".to_string())));
+    assert_eq!(stored_token(&github.id), None);
+    assert_eq!(stored_token(&plain.id).as_deref(), Some("a-password"), "the other's is untouched");
 
     runtime.shutdown_timeout(Duration::from_secs(2));
 }
