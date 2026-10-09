@@ -93,7 +93,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 原生能力 | 状态 |
 |---|---|---|---|---|---|
 | 0.1 | 工程结构，依赖 `codeg_lib` 并关默认 feature | — | — | — | 完成 |
-| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 进行中。已启动 B1–B10、B14、B17，其余按功能启动，见 `ARCHITECTURE.md` |
+| 0.2 | 应用状态初始化（B1–B23） | — | `AppState` | tokio 运行时与界面线程并存 | 进行中。已启动 B1–B10、B11、B14、B17、B19，其余按功能启动，见 `ARCHITECTURE.md` |
 | 0.3 | 事件通道与节流 | `lib/transport/` | 见「事件怎么到界面」 | 跨线程通道 | 完成。旁路事件和每个连接的 ACP 流式事件都已接通，批量处理，落后时从快照补齐 |
 | 0.4 | 单实例、日志 | — | S2、B2 | — | 完成 |
 | 0.5 | 主窗口与布局骨架 | `layout/sidebar`、`app-title-bar`、`status-bar` | — | 分栏、标题栏 | 完成。侧栏、主区、状态栏、可拖动分栏；标题栏用系统的 |
@@ -241,7 +241,7 @@
 | 7.5 | 任务的启动、重试、取消、退回 | `tasks/task-actions`、`task-restart-dialog`、`task-cancel-dialog` | `work_task_start`、`work_task_retry`、`work_task_cancel`、`work_task_return` | `task://changed` | — | 未开始 |
 | 7.6 | 验收：看 diff、合并、发 PR、完成、清理 | `tasks/task-acceptance`、`task-merge-dialog`、`task-deliver-pr-dialog`、`task-complete-dialog` | `work_task_diff`、`work_task_changed_files`、`work_task_merge`、`work_task_deliver_pr`、`work_task_complete`、`work_task_cleanup` | `task://changed` | diff 视图 | 未开始 |
 | 7.7 | 任务详情与执行记录 | `tasks/task-detail-sheet`、`task-transcript-dialog` | `work_task_get`、`work_task_events` | — | — | 未开始 |
-| 7.8 | 自动化：列表、编辑、cron、模板、立即运行、运行记录 | `automations/` | `automation_*` 11 个 | `automation://changed` | cron 编辑器 | 未开始 |
+| 7.8 | 自动化：列表、编辑、cron、模板、立即运行、运行记录 | `automations/` | `automation_*` 11 个 | `automation://changed` | cron 编辑器 | 进行中。侧栏底部「自动化」一页：列表、新建和编辑（名称、提示词、智能体、文件夹、手动或按计划、cron 和三个预设、下次运行时间的预览、是否每次新建 worktree）、立即运行、取消运行、运行历史、打开某次运行的会话、启用停用、删除（先确认）。模板、计划生成器、每个智能体的模式和配置项、指定分支、「任务入队」动作、按文件夹筛选没做 |
 | 7.9 | 在对话里创建自动化和任务 | `message/codeg-mcp-tool-card` | `*_chat_authoring_settings` | `chat-authoring-settings://changed` | — | 未开始 |
 
 ## 8. Forge 集成

@@ -54,6 +54,9 @@ serde = { version = "1", features = ["derive"] }
 # Field order as the agents sent it: a tool call's input is shown in that order.
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
+# The name of this machine's time zone, which a schedule is kept in (the
+# version the core already has in the lock file).
+iana-time-zone = "0.1"
 # Images go to and come from the agents as base64.
 base64 = "0.22"
 # The terminal's screen: what a program writes, turned into a grid of cells.

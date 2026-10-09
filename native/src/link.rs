@@ -106,6 +106,11 @@ pub enum DevCommand {
     Details,
     /// In the changes panel: show the repository's remotes for managing.
     Remotes,
+    /// The page of automations: shown or hidden; with a name and a prompt,
+    /// one is made first (for the first agent offered, in this folder, by
+    /// this cron line when one is given); with `run`, the one selected is
+    /// started.
+    Automations { make: Option<(String, String)>, folder: Option<i32>, agent: Option<String>, cron: Option<String>, run: bool },
     /// Say this in passing, over the corner of the window: as word of a
     /// failure when `failed`, of a thing done otherwise.
     Say { failed: bool, text: String },
@@ -192,6 +197,13 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "log" => Some(DevCommand::Log),
         "details" => Some(DevCommand::Details),
         "remotes" => Some(DevCommand::Remotes),
+        "automations" => Some(DevCommand::Automations {
+            make: value("name").zip(value("prompt")),
+            folder: value("folder").and_then(|folder| folder.parse().ok()),
+            agent: value("agent"),
+            cron: value("cron"),
+            run: value("run").is_some(),
+        }),
         "say" => Some(DevCommand::Say { failed: value("kind").as_deref() == Some("failed"), text: value("text")? }),
         "command" => Some(DevCommand::FolderCommand {
             name: value("name"),
@@ -326,6 +338,12 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/say?kind=failed&text=no"), Some(DevCommand::Say { failed: true, text: "no".into() }));
         assert_eq!(dev_command("codeg://dev/say"), None);
         assert_eq!(dev_command("codeg://dev/remotes"), Some(DevCommand::Remotes));
+        assert_eq!(dev_command("codeg://dev/automations"), Some(DevCommand::Automations { make: None, folder: None, agent: None, cron: None, run: false }));
+        assert_eq!(
+            dev_command("codeg://dev/automations?name=n&prompt=do%20it&folder=1&agent=custom:x&cron=0%209%20*%20*%20*"),
+            Some(DevCommand::Automations { make: Some(("n".into(), "do it".into())), folder: Some(1), agent: Some("custom:x".into()), cron: Some("0 9 * * *".into()), run: false })
+        );
+        assert_eq!(dev_command("codeg://dev/automations?run=1"), Some(DevCommand::Automations { make: None, folder: None, agent: None, cron: None, run: true }));
         assert_eq!(dev_command("codeg://dev/terminal"), Some(DevCommand::Terminal(None)));
         assert_eq!(dev_command("codeg://dev/terminal?shell=%2Fbin%2Fsh"), Some(DevCommand::Terminal(Some("/bin/sh".into()))));
         // A carriage return is how Enter is typed.

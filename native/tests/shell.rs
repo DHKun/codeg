@@ -143,6 +143,8 @@ fn a_conversation_started_in_the_window_is_back_in_its_tab_after_a_restart(cx: &
 
     let (_window, shell, _booted) = open_shell(cx, &sandbox, &runtime);
     until(cx, &shell, "the second shell to start", |shell, _| shell.is_started());
+    // The agents it offers are read as it starts, not when one next changes.
+    until(cx, &shell, "the agents on offer", |shell, _| shell.agent_choices().contains(&agent));
     assert_eq!(shell.update(cx, |shell, _| shell.open_tabs()), [Some(conversation)]);
     until(cx, &shell, "the tab's view", |shell, _| shell.front_conversation().is_some());
     let view = shell.update(cx, |shell, _| shell.front_conversation()).unwrap();

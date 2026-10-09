@@ -1374,6 +1374,40 @@ def check_usage() -> dict:
     return result
 
 
+def check_automations() -> dict:
+    """The automations page against the scripted agent: two are made, one
+    of them is started by hand and runs with nobody at the window."""
+    data, folder = REPO / ".native-work" / "automations-data", REPO / ".native-work" / "automations-folder"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, folder):
+        shutil.rmtree(scratch, ignore_errors=True)
+    folder.mkdir(parents=True)
+    (folder / "README.md").write_text("# 演示\n")
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(folder)], capture_output=True, text=True, timeout=60, check=False)
+
+    run = Run("automations", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=60, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    result: dict = {"engine": run.wait_for("[native] automation engine up", 5)}
+    make = lambda **fields: run.link("codeg://dev/automations?" + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
+    make(name="工作日晨间检查", prompt="which model? 看一下昨天的改动。", folder=1, agent="custom:codeg-fake-agent", cron="0 9 * * 1-5")
+    time.sleep(0.5)
+    make(name="问模型", prompt="which model?", folder=1, agent="custom:codeg-fake-agent")
+    time.sleep(0.5)
+    run.link("codeg://dev/automations")
+    result["listed"] = run.wait_for("[native] automations=2", 8)
+    time.sleep(0.8)
+    run.screenshot("7-automations.png", shots)
+    # The one made last is the one selected: started by hand.
+    run.link("codeg://dev/automations?run=1")
+    time.sleep(4.0)
+    run.screenshot("7-automation-run.png", shots)
+    result["agents_after_the_run"] = len(sh(["pgrep", "-f", "fake_agent.py"]).split())
+    result["memory_mb"] = run.memory_mb()
+    run.stop()
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
 OPT_IN = {"claude"}
 #: Checks that measure the real displays, so mean nothing off-screen.
@@ -1382,7 +1416,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "claude": check_claude}
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "claude": check_claude}
 
 
 def main() -> int:

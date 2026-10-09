@@ -56,8 +56,9 @@
 | `5-files-markdown.png` | Markdown 预览（离屏窗口里截的，在 `offscreen/phase4/`）：`README.md` 按排版显示，标题行上「预览」是选中的，旁边是「编辑源码」「新建」「刷新」 |
 | `5-files-editing.png` | 文件面板的编辑状态（离屏窗口里截的，在 `offscreen/phase4/`）：标题行右边是「保存」「关闭」「刷新」 |
 | `5-palette.png` | 命令面板（离屏窗口里截的，在 `offscreen/phase4/`）：搜索框里打了 `main`，下面「文件」一组里剩 `src/main.rs` |
+| `7-automations.png`、`7-automation-run.png` | 自动化页面（离屏窗口里截的，在 `offscreen/phase4/`）：第一张是两条自动化（一条手动、一条「工作日 09:00」）和选中那条的详情，运行历史为空；第二张是点了「立即运行」之后，历史里一行「成功」，下面是假 agent 的回答，右边有「查看会话」，侧栏里多了那次运行的会话 |
 | `4-remotes.png` | 远程管理（离屏窗口里截的，在 `offscreen/phase4/`）：「变更」面板分支栏下面列着两个编造的远程，`backup` 的地址里密码显示成圆点；下面是名称、地址两个输入框和「添加」 |
-| `5-said.png`、`5-said-gone.png` | 提示条（离屏窗口里截的，在 `offscreen/phase4/`）：第一张是左下角叠着两条（上面是红叉的失败提示，后面露出前一条的边）；第二张是 7 秒后，都消失了 |
+| `5-said.png`、`5-said-gone.png` | 提示条（离屏窗口里截的，在 `offscreen/phase4/`）：第一张是侧栏底部按钮上方叠着两条（上面是红叉的失败提示，后面露出前一条的边）；第二张是 7 秒后，都消失了 |
 | `5-folder-commands.png`、`5-folder-command-run.png` | 文件夹命令（离屏窗口里截的，在 `offscreen/phase4/`）：第一张是状态栏上方的添加行（名称、命令、保存、取消），状态栏右边多了「命令」；第二张是跑了第一条命令之后，下面新开的终端里是它在该文件夹下的输出 |
 | `1b-terminal-selected.png` | 终端里选中了一行（离屏窗口里截的，在 `offscreen/phase4/`）：`ls` 输出的第二行底色变蓝 |
 | `5k-picture.png` | 工具调用带回来的图片（离屏窗口里截的，在 `offscreen/phase3/`）：「Image generation」卡片下面是一张带格子的渐变图。`6-reopened.png` 是重新打开后从历史里读出来的同一张 |

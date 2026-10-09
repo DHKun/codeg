@@ -235,6 +235,42 @@ pub struct Companion {
     pub can_start: bool,
 }
 
+/// The name of this machine's time zone, as schedules are kept in.
+fn local_timezone() -> String {
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string())
+}
+
+/// What an automation's stored configuration says it is to be told: the
+/// text the composer showed, or failing that the first text in the prompt.
+fn automation_prompt(config: &serde_json::Value) -> String {
+    let shown = config["display_text"].as_str().unwrap_or_default();
+    if !shown.trim().is_empty() {
+        return shown.to_string();
+    }
+    let blocks = config["prompt_blocks"].as_array();
+    blocks.into_iter().flatten().find_map(|block| block["text"].as_str()).unwrap_or_default().to_string()
+}
+
+fn automation_of(info: codeg_lib::models::AutomationInfo) -> crate::automations::Automation {
+    // By the names the core writes them under, so that its types need not be named here.
+    let written = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default();
+    let scheduled = written(serde_json::to_value(&info.trigger_kind)) == "schedule";
+    crate::automations::Automation {
+        id: info.id,
+        prompt: automation_prompt(&info.config),
+        name: info.name,
+        enabled: info.enabled,
+        cron: info.cron.filter(|_| scheduled),
+        next_run: info.next_run_at.map(|at| at.timestamp_millis()),
+        agent: info.agent_type,
+        folder: info.root_folder_id,
+        own_worktree: written(serde_json::to_value(&info.isolation)) == "worktree_per_run",
+        last_run: info.last_run_at.map(|at| at.timestamp_millis()),
+        last_status: info.last_run_status.as_deref().and_then(crate::automations::RunStatus::parse),
+        failures_unseen: info.unseen_failures,
+    }
+}
+
 /// A tag conversations are marked with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tag {
@@ -492,6 +528,27 @@ impl Core {
             ));
         }
         tokio::spawn(codeg_lib::scratch_sweep_task());
+        // What runs the automations: those due by their schedule, and those
+        // started by hand. A process has one (it is found through a global),
+        // and a data directory has one (it holds a lock there): where this
+        // is not the first core of its process, as in some tests, or
+        // another program has the directory's, none is started here.
+        if codeg_lib::automation::engine().is_none() {
+            let engine = codeg_lib::automation::build_engine(
+                codeg_lib::db::AppDatabase { conn: state.db.conn.clone() },
+                state.connection_manager.clone_ref(),
+                state.emitter.clone(),
+                state.acp_event_bus.clone(),
+                state.data_dir.clone(),
+            );
+            match engine {
+                Some(engine) => {
+                    tokio::spawn(codeg_lib::automation::run_automation_engine(engine));
+                    tracing::info!("[native] automation engine up");
+                }
+                None => tracing::warn!("[native] no automation engine: another program runs this data directory's"),
+            }
+        }
         std::thread::spawn(|| {
             let _ = std::panic::catch_unwind(|| {
                 codeg_lib::sweep_acp_binary_trash();
@@ -1736,6 +1793,105 @@ impl Core {
     pub async fn uninstall_agent(&self, agent: AgentType, task: String) -> Result<(), String> {
         native_api::uninstall_agent(agent, task, &self.state.db, &self.state.emitter)
             .await
+            .map_err(|error| error.to_string())
+    }
+
+    // ---- automations --------------------------------------------------------
+
+    /// Every automation, the one changed last first.
+    pub async fn automations(&self) -> Result<Vec<crate::automations::Automation>, String> {
+        let listed = codeg_lib::commands::automation::automation_list_core(&self.state.db).await.map_err(|error| error.to_string())?;
+        Ok(listed.into_iter().map(automation_of).collect())
+    }
+
+    /// The last runs of an automation, the latest first.
+    pub async fn automation_runs(&self, id: i32) -> Result<Vec<crate::automations::Run>, String> {
+        use crate::automations::{Run, RunStatus};
+        let runs = codeg_lib::commands::automation::automation_runs_core(&self.state.db, id, 30).await.map_err(|error| error.to_string())?;
+        Ok(runs
+            .into_iter()
+            .map(|run| Run {
+                id: run.id,
+                // By the name the core writes it under, so that its type need not be named here.
+                status: serde_json::to_value(&run.status).ok().and_then(|status| RunStatus::parse(status.as_str()?)).unwrap_or(RunStatus::Failed),
+                by_hand: run.trigger == "manual",
+                began: run.started_at.or(Some(run.created_at)).map(|at| at.timestamp_millis()),
+                ended: run.ended_at.map(|at| at.timestamp_millis()),
+                conversation: run.conversation_id,
+                said: run.error.or(run.summary),
+            })
+            .collect())
+    }
+
+    /// Store an automation: a new one, or with `id` the one there is with
+    /// what the form holds. What the form has no place for (the mode and
+    /// options the agent runs with, a branch, pictures in the prompt) is
+    /// kept as it was. Returns its id.
+    pub async fn save_automation(&self, id: Option<i32>, wanted: crate::automations::Wanted) -> Result<i32, String> {
+        use codeg_lib::commands::automation::{automation_create_core, automation_get_core, automation_update_core};
+        use serde_json::json;
+        let state = &self.state;
+        let stored = match id {
+            Some(id) => Some(automation_get_core(&state.db, id).await.map_err(|error| error.to_string())?),
+            None => None,
+        };
+        let mut config = stored.as_ref().map_or_else(|| json!({ "action": "launch_session" }), |stored| stored.config.clone());
+        let was = stored.as_ref().map(|stored| automation_prompt(&stored.config));
+        if was.as_deref() != Some(wanted.prompt.as_str()) {
+            config["prompt_blocks"] = json!([{ "type": "text", "text": wanted.prompt }]);
+            config["display_text"] = json!(wanted.prompt);
+        }
+        let draft = json!({
+            "name": wanted.name,
+            "enabled": wanted.enabled,
+            "trigger_kind": if wanted.cron.is_some() { "schedule" } else { "manual" },
+            "cron": wanted.cron,
+            "timezone": stored.as_ref().map_or_else(local_timezone, |stored| stored.timezone.clone()),
+            "agent_type": wanted.agent,
+            "root_folder_id": wanted.folder,
+            "isolation": if wanted.own_worktree { "worktree_per_run" } else { "shared_in_root" },
+            "branch": stored.as_ref().and_then(|stored| stored.branch.clone()),
+            "is_remote_branch": stored.as_ref().is_some_and(|stored| stored.is_remote_branch),
+            "config": config,
+        });
+        let draft = serde_json::from_value(draft).map_err(|error| error.to_string())?;
+        let saved = match id {
+            Some(id) => automation_update_core(&state.emitter, &state.db, id, draft).await,
+            None => automation_create_core(&state.emitter, &state.db, draft).await,
+        };
+        saved.map(|info| info.id).map_err(|error| error.to_string())
+    }
+
+    /// Switch an automation on or off. Off, it keeps its schedule and runs
+    /// only when started by hand.
+    pub async fn set_automation_enabled(&self, id: i32, enabled: bool) -> Result<(), String> {
+        codeg_lib::commands::automation::automation_set_enabled_core(&self.state.emitter, &self.state.db, id, enabled)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Delete an automation. What it has run so far is kept.
+    pub async fn delete_automation(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::automation::automation_delete_core(&self.state.emitter, &self.state.db, id).await.map_err(|error| error.to_string())
+    }
+
+    /// Start an automation now, whatever its schedule. Returns the run's id.
+    pub async fn run_automation(&self, id: i32) -> Result<i32, String> {
+        codeg_lib::commands::automation::automation_run_now_core(id).await.map_err(|error| error.to_string())
+    }
+
+    /// Stop a run that is under way.
+    pub async fn cancel_automation_run(&self, run: i32) -> Result<(), String> {
+        codeg_lib::commands::automation::automation_cancel_run_core(run).await.map_err(|error| error.to_string())
+    }
+
+    /// When a cron line next comes due in this machine's time zone
+    /// (milliseconds since the epoch), by the scheduler's own reckoning;
+    /// `None` when never, and the core's words when it is no cron line.
+    pub fn automation_next_run(&self, cron: &str) -> Result<Option<i64>, String> {
+        codeg_lib::commands::automation::automation_compute_next_run_core(cron, &local_timezone())
+            .map(|next| next.map(|at| at.timestamp_millis()))
             .map_err(|error| error.to_string())
     }
 

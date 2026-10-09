@@ -146,6 +146,8 @@ enum Page {
     Import,
     /// What the sessions have cost.
     Usage,
+    /// What agents are told to do by a schedule or when asked.
+    Automations,
 }
 
 /// The main window the application's keys act on: the one made last.
@@ -193,6 +195,7 @@ pub enum Go {
     Side(Side),
     Import,
     Usage,
+    Automations,
     /// A new conversation that belongs to no folder.
     Chat,
     Conversation(i32),
@@ -354,6 +357,7 @@ pub struct Shell {
     details: Option<Entity<DetailsView>>,
     import_view: Option<Entity<crate::importing::ImportView>>,
     usage_view: Option<Entity<crate::usage::UsageView>>,
+    automations_view: Option<Entity<crate::automations::AutomationsView>>,
     /// The part of the settings page that is shown.
     section: Section,
     /// A repository is being asked for, to clone: the form under the
@@ -514,6 +518,7 @@ impl Shell {
             details: None,
             import_view: None,
             usage_view: None,
+            automations_view: None,
             section: Section::General,
             cloning: None,
             commands: (None, Vec::new()),
@@ -564,7 +569,6 @@ impl Shell {
         tracing::info!("[native] core ready after {:.0} ms", ms_since_process_start());
         self.status = Status::Ready;
         self.start_event_pump(&core, cx);
-        self.reload_choices(cx);
 
         // The stored preferences, then the data.
         let settings = core.clone();
@@ -593,6 +597,8 @@ impl Shell {
             *booted = Some(core.clone());
         }
         self.core = Some(core);
+        // Once the core is held: reading goes through it.
+        self.reload_choices(cx);
         self.reload_sidebar(cx);
         if self.launch.import {
             self.import(cx);
@@ -639,6 +645,12 @@ impl Shell {
     fn on_events(&mut self, events: &[WebEvent], cx: &mut Context<Self>) {
         if events.iter().any(|event| SIDEBAR_CHANNELS.contains(&event.channel.as_str())) {
             self.reload_sidebar(cx);
+        }
+        // An automation was changed, or one of its runs began or ended.
+        if events.iter().any(|event| event.channel == "automation://changed" || event.channel == RESYNC) {
+            if let Some(view) = &self.automations_view {
+                view.update(cx, |view, cx| view.reload(cx));
+            }
         }
         // An agent was switched, installed or removed, here or by an install
         // a conversation offered.
@@ -1196,6 +1208,7 @@ impl Shell {
             line(self.t("Folder.sessionDetails.menuLabel"), None, Go::Side(Side::Details)),
             line(self.t("Folder.conversationCard.importLocalSessions"), None, Go::Import),
             line(self.t("TokenUsage.title"), None, Go::Usage),
+            line(self.t("Automations.title"), None, Go::Automations),
             line(self.t("Folder.sidebar.newChatAction"), None, Go::Chat),
         ]);
         let folders = self
@@ -1249,6 +1262,11 @@ impl Shell {
             Some(Go::Usage) => {
                 if self.page != Page::Usage {
                     self.toggle_usage_page(cx);
+                }
+            }
+            Some(Go::Automations) => {
+                if self.page != Page::Automations {
+                    self.toggle_automations_page(cx);
                 }
             }
             Some(Go::Conversation(id)) => self.open_conversation(id, cx),
@@ -1751,10 +1769,18 @@ impl Shell {
                     Said::Done => Notification::success(text),
                     Said::Failed => Notification::error(text),
                 };
-                // In the window only: what the desktop is told is told on purpose
-                // (`notify.rs`). At the foot of the sidebar, the corner with the
-                // least to press under it: the top right has the conversation's
-                // buttons, the bottom right the one that sends.
+                // Over the sidebar's list, clear of the buttons at its foot and
+                // no wider than it: the corner with the least to press under it
+                // (the top right has the conversation's buttons, the bottom
+                // right the one that sends). Set on the theme, which is where
+                // the toolkit keeps it; only when it is not so already, since
+                // touching the theme draws everything again.
+                let place = &Theme::global(cx).notification;
+                if (place.margins.bottom, place.margins.left, place.width) != (Self::SAID_OVER, Self::SAID_IN, Self::SAID_WIDE) {
+                    let place = &mut Theme::global_mut(cx).notification;
+                    (place.margins.bottom, place.margins.left, place.width) = (Self::SAID_OVER, Self::SAID_IN, Self::SAID_WIDE);
+                }
+                // In the window only: what the desktop is told is told on purpose (`notify.rs`).
                 window.push_notification(note.delivery(NotificationDelivery::InApp).placement(Anchor::BottomLeft), cx);
             });
         });
@@ -1762,6 +1788,12 @@ impl Shell {
     }
 
     const SAID_KEPT: usize = 20;
+    /// How far over the window's lower edge a thing said stands: over the
+    /// status bar and the buttons at the sidebar's foot.
+    const SAID_OVER: Pixels = px(84.);
+    const SAID_IN: Pixels = px(10.);
+    /// As wide as fits in the sidebar at the width it starts with.
+    const SAID_WIDE: Pixels = px(280.);
 
     /// What was said in passing, oldest first (the last few).
     pub fn said(&self) -> Vec<(Said, String)> {
@@ -2810,6 +2842,7 @@ impl Shell {
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
             DevCommand::Remotes => "remotes",
+            DevCommand::Automations { .. } => "automations",
             DevCommand::Files => "files",
             DevCommand::Fork => "fork",
             DevCommand::StopTask(_) => "stop-task",
@@ -2976,6 +3009,31 @@ impl Shell {
                     changes.update(cx, |changes, cx| changes.manage_remotes(true, cx));
                 }
             }
+            DevCommand::Automations { run: true, .. } => {
+                if let Some(view) = self.automations_page() {
+                    view.update(cx, |view, cx| {
+                        if let Some(id) = view.selected() {
+                            view.run_now(id, cx);
+                        }
+                    });
+                }
+            }
+            DevCommand::Automations { make: Some((name, prompt)), folder, agent, cron, .. } => {
+                let agent = agent.or_else(|| self.choices.first().map(|agent| agent.as_wire().into_owned())).unwrap_or_default();
+                if let Some(core) = self.core.clone() {
+                    let wanted = crate::automations::Wanted { name, prompt, agent, folder, cron, own_worktree: false, enabled: true };
+                    // A tokio task goes on by itself: nothing to hold.
+                    drop(core.spawn({
+                        let core = core.clone();
+                        async move {
+                            if let Err(error) = core.save_automation(None, wanted).await {
+                                tracing::warn!("[native] the automation was not made: {error}");
+                            }
+                        }
+                    }));
+                }
+            }
+            DevCommand::Automations { .. } => self.toggle_automations_page(cx),
             DevCommand::Files => self.toggle_files(cx),
             DevCommand::Fork => self.with_conversation(cx, |view, cx| view.fork(None, cx)),
             DevCommand::StopTask(index) => self.with_conversation(cx, |view, cx| {
@@ -3067,6 +3125,11 @@ impl Shell {
             if let Some(id) = self.pending_open {
                 self.open_conversation(id, cx);
             }
+            // The folders an automation can be made for are these.
+            if let Some(view) = &self.automations_view {
+                let folders = self.folder_names();
+                view.update(cx, |view, cx| view.set_folders(folders, cx));
+            }
             // A conversation deleted elsewhere loses its tab.
             if self.drop_tabs_of_gone_conversations() {
                 self.tabs_changed(cx);
@@ -3139,8 +3202,12 @@ impl Shell {
         let view = cx.new(|cx| crate::usage::UsageView::new(core, catalog, cx));
         cx.subscribe(&view, |this, _, event: &crate::usage::UsageEvent, cx| match event {
             crate::usage::UsageEvent::Open(id) => {
-                this.usage_view = None;
                 this.open_conversation(*id, cx);
+                // A conversation the list does not have yet is opened when
+                // it does: until then this page stays.
+                if this.page != Page::Usage {
+                    this.usage_view = None;
+                }
             }
             crate::usage::UsageEvent::Closed => {
                 if this.page == Page::Usage {
@@ -3156,6 +3223,73 @@ impl Shell {
 
     pub fn usage_page(&self) -> Option<Entity<crate::usage::UsageView>> {
         self.usage_view.clone().filter(|_| self.page == Page::Usage)
+    }
+
+    /// The folders in the list, each by the name it is shown under.
+    fn folder_names(&self) -> Vec<(i32, SharedString)> {
+        let open = self.sidebar.folders.iter().filter(|detail| !self.sidebar.closed.contains(&detail.id));
+        open.map(|detail| (detail.id, detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into())).collect()
+    }
+
+    /// Show the page of automations, or go back to the conversations.
+    pub fn toggle_automations_page(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Automations {
+            self.page = Page::Conversations;
+            self.automations_view = None;
+            self.focus_front = true;
+            cx.notify();
+            return;
+        }
+        let Some(core) = self.core.clone() else { return };
+        self.page = Page::Automations;
+        // Making it takes the window (it has boxes to type in).
+        let (window, catalog, folders) = (self.window, self.catalog.clone(), self.folder_names());
+        let agents: Vec<(String, SharedString)> = self.choices.iter().map(|agent| (agent.as_wire().into_owned(), agent.to_string().into())).collect();
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let view = cx.new(|cx| crate::automations::AutomationsView::new(core, catalog, agents, folders, window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    cx.subscribe(&view, |this, _, event: &crate::automations::AutomationsEvent, cx| match event {
+                        crate::automations::AutomationsEvent::Open(id) => {
+                            this.open_conversation(*id, cx);
+                            // A conversation the list does not have yet is
+                            // opened when it does: until then this page stays.
+                            if this.page != Page::Automations {
+                                this.automations_view = None;
+                            }
+                        }
+                        crate::automations::AutomationsEvent::Closed => {
+                            if this.page == Page::Automations {
+                                this.toggle_automations_page(cx);
+                            }
+                        }
+                    })
+                    .detach();
+                    // Gone back from meanwhile: not shown after all.
+                    if this.page == Page::Automations {
+                        this.automations_view = Some(view);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Which page the main area shows, by name.
+    pub fn page_name(&self) -> &'static str {
+        match self.page {
+            Page::Conversations => "conversations",
+            Page::Settings => "settings",
+            Page::Import => "import",
+            Page::Usage => "usage",
+            Page::Automations => "automations",
+        }
+    }
+
+    pub fn automations_page(&self) -> Option<Entity<crate::automations::AutomationsView>> {
+        self.automations_view.clone().filter(|_| self.page == Page::Automations)
     }
 
     pub fn import_page(&self) -> Option<Entity<crate::importing::ImportView>> {
@@ -3251,6 +3385,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.usage_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.automations_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -3754,6 +3892,16 @@ impl Shell {
                         .label(self.t("TokenUsage.title"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_usage_page(cx))),
                 ),
+            )
+            .child(
+                div().id("automations-toggle").test_support().child(
+                    Button::new("automations-toggle-button")
+                        .ghost()
+                        .small()
+                        .selected(self.page == Page::Automations)
+                        .label(self.t("Automations.title"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_automations_page(cx))),
+                ),
             );
         v_flex()
             .size_full()
@@ -4225,6 +4373,10 @@ impl Render for Shell {
                 None => div().into_any_element(),
             },
             Page::Usage => match &self.usage_view {
+                Some(view) => div().size_full().child(view.clone()).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Page::Automations => match &self.automations_view {
                 Some(view) => div().size_full().child(view.clone()).into_any_element(),
                 None => div().into_any_element(),
             },
