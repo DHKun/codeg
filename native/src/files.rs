@@ -255,6 +255,17 @@ pub struct FilesView {
     rendered: bool,
 }
 
+/// What the panel asks of the window around it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilesEvent {
+    /// A terminal in this directory.
+    Terminal(String),
+    /// This file or directory, in Visual Studio Code.
+    Code(String),
+}
+
+impl EventEmitter<FilesEvent> for FilesView {}
+
 /// What a name being typed is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameFor {
@@ -405,6 +416,23 @@ impl FilesView {
             _ => path.to_string(),
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// A line's place on disk; for a file with `dir`, the directory it is in.
+    fn place(&self, path: &str, dir: bool) -> Option<String> {
+        let full = Path::new(self.root.as_ref()?).join(path);
+        let full = match dir && !full.is_dir() {
+            true => full.parent()?.to_path_buf(),
+            false => full,
+        };
+        Some(full.to_string_lossy().into_owned())
+    }
+
+    /// Open a line's file with whatever the desktop opens such files with.
+    pub fn open_with_default(&self, path: &str, cx: &mut App) {
+        if let Some(full) = self.place(path, false) {
+            cx.open_with_system(Path::new(&full));
+        }
     }
 
     /// Show a line's file in the desktop's file manager.
@@ -806,8 +834,10 @@ impl FilesView {
             (false, format!("{copy} · {}", self.catalog.t("Folder.fileTreeTab.copyRelativePath"))),
             (true, format!("{copy} · {}", self.catalog.t("Folder.fileTreeTab.copyAbsolutePath"))),
         ];
-        let reveal_label =
-            format!("{} · {}", self.catalog.t("Folder.fileTreeTab.openIn"), self.catalog.t("Folder.fileTreeTab.openInFileManager"));
+        let open_in = |where_: &str| format!("{} · {}", self.catalog.t("Folder.fileTreeTab.openIn"), self.catalog.t(where_));
+        let reveal_label = open_in("Folder.fileTreeTab.openInFileManager");
+        let open_labels =
+            [open_in("Folder.fileTreeTab.openInTerminal"), open_in("Folder.fileTreeTab.openInCode"), open_in("GeneralSettings.terminalSystemDefault")];
         let new = self.catalog.t("Folder.fileTreeTab.new");
         let change_labels = [
             format!("{new} · {}", self.catalog.t("Folder.fileTreeTab.newFile")),
@@ -823,6 +853,7 @@ impl FilesView {
                 let (view, labels, menu_path) = (view.clone(), labels.clone(), row.path.clone());
                 let reveal_label = reveal_label.clone();
                 let (change_labels, dir) = (change_labels.clone(), row.dir);
+                let open_labels = open_labels.clone();
                 // Asked whether to delete it: the line says so and waits.
                 if self.deleting.as_deref() == Some(row.path.as_str()) {
                     let doomed = row.path.clone();
@@ -895,6 +926,30 @@ impl FilesView {
                             menu = menu.separator().item(PopupMenuItem::new(reveal_label.clone()).on_click(move |_, _, cx| {
                                 let _ = revealed.update(cx, |view, cx| view.reveal(&path, cx));
                             }));
+                            // A terminal there, the editor, or what the desktop opens it with.
+                            let [in_terminal, in_code, with_default] = open_labels.clone();
+                            let (terminal, code, default) = (view.clone(), view.clone(), view.clone());
+                            let (for_terminal, for_code, for_default) = (menu_path.clone(), menu_path.clone(), menu_path.clone());
+                            menu = menu
+                                .item(PopupMenuItem::new(in_terminal).on_click(move |_, _, cx| {
+                                    let _ = terminal.update(cx, |view, cx| {
+                                        if let Some(place) = view.place(&for_terminal, true) {
+                                            cx.emit(FilesEvent::Terminal(place));
+                                        }
+                                    });
+                                }))
+                                .item(PopupMenuItem::new(in_code).on_click(move |_, _, cx| {
+                                    let _ = code.update(cx, |view, cx| {
+                                        if let Some(place) = view.place(&for_code, false) {
+                                            cx.emit(FilesEvent::Code(place));
+                                        }
+                                    });
+                                }));
+                            if !dir {
+                                menu = menu.item(PopupMenuItem::new(with_default).on_click(move |_, _, cx| {
+                                    let _ = default.update(cx, |view, cx| view.open_with_default(&for_default, cx));
+                                }));
+                            }
                             // New things go into a directory; next to a file, into the one it is in.
                             let parent = match dir {
                                 true => menu_path.clone(),

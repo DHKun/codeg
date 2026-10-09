@@ -1526,6 +1526,24 @@ impl Shell {
         cx.notify();
     }
 
+    /// Open a file or directory in Visual Studio Code; why not is said.
+    pub fn open_in_code(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        let opened = core.spawn({
+            let core = core.clone();
+            async move { core.open_in_code(path).await }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(error)) = opened.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(format!("{}: {error}", this.t("Folder.fileTreeTab.toasts.openInCodeFailed")).into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Say that a conversation is done with, or that it is not after all.
     pub fn set_conversation_done(&mut self, id: i32, done: bool, cx: &mut Context<Self>) {
         let status = if done { "completed" } else { "pending_review" };
@@ -1627,6 +1645,12 @@ impl Shell {
                 let _ = window.update(cx, |_, window, cx| {
                     let panel = cx.new(|cx| FilesView::new(core, catalog, window, cx));
                     let _ = this.update(cx, |this, cx| {
+                        // What its lines' menus ask for that the panel cannot do itself.
+                        cx.subscribe(&panel, |this, _, event: &crate::files::FilesEvent, cx| match event {
+                            crate::files::FilesEvent::Terminal(place) => this.new_terminal_in(place.clone(), None, cx),
+                            crate::files::FilesEvent::Code(place) => this.open_in_code(place.clone(), cx),
+                        })
+                        .detach();
                         this.files = Some(panel);
                         this.sync_side(true, cx);
                         cx.notify();
@@ -1722,7 +1746,6 @@ impl Shell {
     /// in the first folder, then in the home directory). `shell` overrides
     /// the one the core would choose.
     pub fn new_terminal(&mut self, shell: Option<String>, cx: &mut Context<Self>) {
-        let Some(core) = self.core.clone() else { return };
         let folder = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
         let working_dir = self
             .sidebar
@@ -1733,6 +1756,12 @@ impl Shell {
             .map(|detail| detail.path.clone())
             .or_else(|| std::env::var("HOME").ok())
             .unwrap_or_else(|| "/".to_string());
+        self.new_terminal_in(working_dir, shell, cx);
+    }
+
+    /// A terminal whose shell starts in `working_dir`.
+    pub fn new_terminal_in(&mut self, working_dir: String, shell: Option<String>, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
         let mut failure = None;
         let view = cx.new(|cx| match TerminalView::open(core.clone(), working_dir.clone(), shell.clone(), cx) {
             Ok(view) => view,
@@ -2407,14 +2436,17 @@ impl Shell {
                 .into_any_element();
         }
         let (path, default_agent) = (detail.path.clone(), detail.default_agent_type);
+        let open_in = |where_: &str| -> SharedString { format!("{} · {}", self.t("Folder.fileTreeTab.openIn"), self.t(where_)).into() };
         let labels = [
             self.t("Folder.conversationCard.newConversation"),
             self.t("Folder.sidebar.folderHeaderMenu.setAlias"),
             self.t("Folder.sidebar.folderHeaderMenu.setDefaultAgent"),
             self.t("Folder.sidebar.folderHeaderMenu.defaultAgentNone"),
             self.t("Folder.fileTreeTab.copyPath"),
-            format!("{} · {}", self.t("Folder.fileTreeTab.openIn"), self.t("Folder.fileTreeTab.openInFileManager")).into(),
+            open_in("Folder.fileTreeTab.openInFileManager"),
             self.t("Folder.sidebar.folderHeaderMenu.removeFromWorkspace"),
+            open_in("Folder.fileTreeTab.openInTerminal"),
+            open_in("Folder.fileTreeTab.openInCode"),
         ];
         let (shell, agents) = (cx.entity().downgrade(), self.choices.clone());
         let toggle = h_flex()
@@ -2444,7 +2476,7 @@ impl Shell {
             .items_center()
             .hover(|style| style.bg(cx.theme().accent))
             .context_menu(move |menu, window, cx| {
-                let [new, alias, default, none, copy, reveal, remove] = labels.clone();
+                let [new, alias, default, none, copy, reveal, remove, terminal, code] = labels.clone();
                 let on = |act: fn(&mut Shell, i32, &mut Context<Shell>)| {
                     let shell = shell.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -2452,6 +2484,7 @@ impl Shell {
                     }
                 };
                 let (to_alias, to_agents, agents, path, shown) = (shell.clone(), shell.clone(), agents.clone(), path.clone(), path.clone());
+                let (to_terminal, to_code, for_terminal, for_code) = (shell.clone(), shell.clone(), path.clone(), path.clone());
                 menu.item(PopupMenuItem::new(new).on_click(on(|this, id, cx| this.new_conversation(id, None, cx))))
                     .item(PopupMenuItem::new(alias).on_click(move |_, window, cx| {
                         // Once the menu has closed: it takes the focus back as it goes.
@@ -2477,6 +2510,12 @@ impl Shell {
                     .separator()
                     .item(PopupMenuItem::new(copy).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))))
                     .item(PopupMenuItem::new(reveal).on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&shown))))
+                    .item(PopupMenuItem::new(terminal).on_click(move |_, _, cx| {
+                        let _ = to_terminal.update(cx, |this, cx| this.new_terminal_in(for_terminal.clone(), None, cx));
+                    }))
+                    .item(PopupMenuItem::new(code).on_click(move |_, _, cx| {
+                        let _ = to_code.update(cx, |this, cx| this.open_in_code(for_code.clone(), cx));
+                    }))
                     .separator()
                     .item(PopupMenuItem::new(remove).on_click(on(|this, id, cx| this.remove_folder(id, cx))))
             })
@@ -3646,6 +3685,28 @@ mod tests {
             assert!(Instant::now() < deadline, "the terminal's program outlived its tab");
             std::thread::sleep(Duration::from_millis(20));
         }
+        drop(terminal);
+
+        // One asked for in a directory of its own (a folder's menu, a line
+        // of the files panel): its shell starts there, and it is named for it.
+        let inner = work.join("子目录");
+        std::fs::create_dir_all(&inner).unwrap();
+        shell.update(cx, |shell, cx| shell.new_terminal_in(inner.to_string_lossy().into_owned(), Some("/bin/sh".into()), cx));
+        let terminal = shell.update(cx, |shell, _| shell.terminals[0].clone());
+        assert_eq!(terminal.update(cx, |terminal, _| terminal.title()).as_ref(), "子目录");
+        terminal.update(cx, |terminal, _| terminal.type_text("test \"$(basename \"$PWD\")\" = 子目录 && echo here-$((1+1))\r"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = terminal.update(cx, |terminal, _| terminal.snapshot());
+            if (0..snapshot.rows).any(|row| snapshot.row_text(row) == "here-2") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the shell did not start in the directory");
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.update(cx, |shell, cx| shell.close_terminal(0, cx));
         drop(terminal);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }

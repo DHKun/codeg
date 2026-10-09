@@ -1066,6 +1066,11 @@ impl Core {
         codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(words!())
     }
 
+    /// Open a file or directory in Visual Studio Code, where the core finds one.
+    pub async fn open_in_code(&self, path: String) -> Result<(), String> {
+        codeg_lib::commands::open_in::open_in_code_core(path).await.map_err(words!())
+    }
+
     /// A file's text for editing, with what the core needs back to tell
     /// whether the file changed meanwhile, and how its lines end.
     pub async fn file_for_edit(&self, root: String, path: String) -> Result<FileForEdit, String> {
