@@ -17,10 +17,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -246,6 +247,27 @@ pub struct FilesView {
     editing: Option<Editing>,
     /// Something to tell about the file shown: saved, or why not.
     said: Option<(SharedString, bool)>,
+    /// A name is being typed: for something new, or for something there.
+    naming: Option<Naming>,
+    /// The line that asks whether it is really to be deleted.
+    deleting: Option<String>,
+    /// A Markdown file is shown as what it says, not as its source.
+    rendered: bool,
+}
+
+/// What a name being typed is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameFor {
+    /// A new file or directory in this directory (the root is empty).
+    New { parent: String, dir: bool },
+    /// Another name for what is at this path.
+    Rename { path: String, dir: bool },
+}
+
+struct Naming {
+    what: NameFor,
+    input: Entity<InputState>,
+    since: std::time::Instant,
 }
 
 /// A file being edited.
@@ -281,6 +303,9 @@ impl FilesView {
             preview_scroll: UniformListScrollHandle::new(),
             editing: None,
             said: None,
+            naming: None,
+            deleting: None,
+            rendered: false,
         }
     }
 
@@ -397,6 +422,190 @@ impl FilesView {
 
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    /// Whether the file shown is Markdown shown as what it says.
+    pub fn is_rendered(&self) -> bool {
+        self.rendered && matches!(self.preview, Preview::Code("markdown")) && self.editing.is_none()
+    }
+
+    /// Show a Markdown file as what it says, or as its source again.
+    pub fn toggle_rendered(&mut self, cx: &mut Context<Self>) {
+        self.rendered = !self.rendered;
+        cx.notify();
+    }
+
+    /// What a name is being typed for, if one is.
+    pub fn naming(&self) -> Option<NameFor> {
+        self.naming.as_ref().map(|naming| naming.what.clone())
+    }
+
+    /// Ask for the name of a new file or directory in `parent`, or for
+    /// another name for what is there. Enter does it; leaving the box
+    /// gives it up.
+    pub fn begin_naming(&mut self, what: NameFor, window: &mut Window, cx: &mut Context<Self>) {
+        let (now, placeholder) = match &what {
+            NameFor::New { dir, .. } => {
+                (String::new(), if *dir { "Folder.fileTreeTab.createDialog.placeholderDirectory" } else { "Folder.fileTreeTab.createDialog.placeholderFile" })
+            }
+            NameFor::Rename { path, dir } => (
+                path.rsplit('/').next().unwrap_or(path).to_string(),
+                if *dir { "Folder.fileTreeTab.renameDialog.placeholderDirectory" } else { "Folder.fileTreeTab.renameDialog.placeholderFile" },
+            ),
+        };
+        let placeholder = self.catalog.t(placeholder);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(now).placeholder(placeholder));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let name = input.read(cx).value().to_string();
+                this.finish_naming(name, cx);
+            }
+            // Not in the first moments: the menu it was chosen from hands
+            // the focus about as it closes.
+            InputEvent::Blur if this.naming.as_ref().is_some_and(|naming| naming.since.elapsed() > std::time::Duration::from_millis(300)) => {
+                this.naming = None;
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+        self.deleting = None;
+        self.said = None;
+        self.naming = Some(Naming { what, input, since: std::time::Instant::now() });
+        cx.notify();
+    }
+
+    /// Do what the name was asked for, with `name`. An empty one does nothing.
+    pub fn finish_naming(&mut self, name: String, cx: &mut Context<Self>) {
+        let (Some(naming), Some(root)) = (self.naming.take(), self.root.clone()) else { return };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            cx.notify();
+            return;
+        }
+        // A file that is being changed keeps its name until that is settled.
+        if let NameFor::Rename { path, .. } = &naming.what {
+            if self.touches_unsaved(path, cx) {
+                return;
+            }
+        }
+        let core = self.core.clone();
+        let what = naming.what.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let (core, what) = (core.clone(), what.clone());
+                async move {
+                    match what {
+                        NameFor::New { parent, dir } => core.create_entry(root, parent, name, dir).await,
+                        NameFor::Rename { path, .. } => core.rename_entry(root, path, name).await,
+                    }
+                }
+            });
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match (result, what) {
+                    (Ok(made), NameFor::New { parent, dir }) => {
+                        tracing::info!("[native] file tree: made a {}", if dir { "directory" } else { "file" });
+                        // The directory it went into is open to show it.
+                        if !parent.is_empty() && !this.tree.shown_dirs().contains(&parent) {
+                            this.tree.toggle(&parent);
+                        }
+                        this.refresh(cx);
+                        if !dir {
+                            this.show(made, cx);
+                        }
+                    }
+                    (Ok(now), NameFor::Rename { path, .. }) => {
+                        tracing::info!("[native] file tree: renamed an entry");
+                        // What is shown goes by its new name.
+                        if let Some(selected) = this.selected.clone() {
+                            if selected == path {
+                                this.selected = Some(now.clone());
+                            } else if let Some(rest) = selected.strip_prefix(&format!("{path}/")) {
+                                this.selected = Some(format!("{now}/{rest}"));
+                            }
+                            if let Some(editing) = this.editing.as_mut() {
+                                editing.path = this.selected.clone().unwrap_or_default();
+                            }
+                        }
+                        this.refresh(cx);
+                    }
+                    (Err(error), NameFor::New { .. }) => {
+                        this.said = Some((format!("{}: {error}", this.catalog.t("Folder.fileTreeTab.toasts.createFailed")).into(), true));
+                    }
+                    (Err(error), NameFor::Rename { .. }) => {
+                        this.said = Some((format!("{}: {error}", this.catalog.t("Folder.fileTreeTab.toasts.renameFailed")).into(), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Whether `path`, or something under it, is in the editor with
+    /// changes not saved; said when so.
+    fn touches_unsaved(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        let under = self.selected.as_deref().is_some_and(|selected| selected == path || selected.starts_with(&format!("{path}/")));
+        if under && self.is_dirty(cx) {
+            let unsaved = self.catalog.t("AcpAgentSettings.kimiCode.statusDirty");
+            self.said = Some((unsaved.into(), true));
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// Have a line ask whether it is really to be deleted.
+    pub fn ask_delete(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.naming = None;
+        self.deleting = Some(path.to_string());
+        cx.notify();
+    }
+
+    /// The path of the line that is asking, if one is.
+    pub fn asking_to_delete(&self) -> Option<&str> {
+        self.deleting.as_deref()
+    }
+
+    /// Delete a file, or a directory with all that is in it. It does not
+    /// go to the wastebasket.
+    pub fn delete(&mut self, path: String, cx: &mut Context<Self>) {
+        self.deleting = None;
+        let Some(root) = self.root.clone() else { return };
+        if self.touches_unsaved(&path, cx) {
+            return;
+        }
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let (core, path) = (core.clone(), path.clone());
+                async move { core.delete_entry(root, path).await }
+            });
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        tracing::info!("[native] file tree: deleted an entry");
+                        let gone = this.selected.as_deref().is_some_and(|selected| selected == path || selected.starts_with(&format!("{path}/")));
+                        if gone {
+                            this.selected = None;
+                            this.editing = None;
+                            this.preview = Preview::Nothing;
+                        }
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        this.said = Some((format!("{}: {error}", this.catalog.t("Folder.fileTreeTab.toasts.deleteFailed")).into(), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Whether the editor holds changes that are not on disk.
@@ -599,12 +808,53 @@ impl FilesView {
         ];
         let reveal_label =
             format!("{} · {}", self.catalog.t("Folder.fileTreeTab.openIn"), self.catalog.t("Folder.fileTreeTab.openInFileManager"));
+        let new = self.catalog.t("Folder.fileTreeTab.new");
+        let change_labels = [
+            format!("{new} · {}", self.catalog.t("Folder.fileTreeTab.newFile")),
+            format!("{new} · {}", self.catalog.t("Folder.fileTreeTab.newDirectory")),
+            self.catalog.t("Folder.conversationCard.rename"),
+            self.catalog.t("Folder.conversationCard.delete"),
+        ];
+        let (confirm, cancel) = (self.catalog.t("Folder.fileTreeTab.deleteConfirm.title"), self.catalog.t("Folder.conversationCard.cancel"));
         range
             .filter_map(|index| {
                 let row = self.rows.get(index)?;
                 let path = row.path.clone();
                 let (view, labels, menu_path) = (view.clone(), labels.clone(), row.path.clone());
                 let reveal_label = reveal_label.clone();
+                let (change_labels, dir) = (change_labels.clone(), row.dir);
+                // Asked whether to delete it: the line says so and waits.
+                if self.deleting.as_deref() == Some(row.path.as_str()) {
+                    let doomed = row.path.clone();
+                    return Some(
+                        h_flex()
+                            .h(rems(ROW_HEIGHT / 16.))
+                            .w_full()
+                            .pl(px(8. + 14. * row.depth as f32))
+                            .pr_2()
+                            .gap_2()
+                            .items_center()
+                            .text_sm()
+                            .bg(theme.accent)
+                            .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+                            .child(
+                                div().id("file-delete-confirm").test_support().flex_none().child(
+                                    Button::new(("file-delete-confirm-button", index))
+                                        .danger()
+                                        .xsmall()
+                                        .label(confirm.clone())
+                                        .on_click(cx.listener(move |this, _, _, cx| this.delete(doomed.clone(), cx))),
+                                ),
+                            )
+                            .child(Button::new(("file-delete-cancel", index)).ghost().xsmall().label(cancel.clone()).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.deleting = None;
+                                    cx.notify();
+                                },
+                            )))
+                            .into_any_element(),
+                    );
+                }
                 let mark = match (row.dir, row.opened) {
                     (true, true) => "▾",
                     (true, false) => "▸",
@@ -641,10 +891,35 @@ impl FilesView {
                                     let _ = view.update(cx, |view, cx| view.copy_path(&path, absolute, cx));
                                 }));
                             }
-                            let (view, path) = (view.clone(), menu_path.clone());
-                            menu.separator().item(PopupMenuItem::new(reveal_label.clone()).on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |view, cx| view.reveal(&path, cx));
-                            }))
+                            let (revealed, path) = (view.clone(), menu_path.clone());
+                            menu = menu.separator().item(PopupMenuItem::new(reveal_label.clone()).on_click(move |_, _, cx| {
+                                let _ = revealed.update(cx, |view, cx| view.reveal(&path, cx));
+                            }));
+                            // New things go into a directory; next to a file, into the one it is in.
+                            let parent = match dir {
+                                true => menu_path.clone(),
+                                false => menu_path.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default(),
+                            };
+                            let [new_file, new_dir, rename, delete] = change_labels.clone();
+                            let name = |what: NameFor| {
+                                let view = view.clone();
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                    // Once the menu has closed: it takes the focus back as it goes.
+                                    let (view, what) = (view.clone(), what.clone());
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = view.update(cx, |view, cx| view.begin_naming(what, window, cx));
+                                    });
+                                }
+                            };
+                            let (asked, doomed) = (view.clone(), menu_path.clone());
+                            menu.separator()
+                                .item(PopupMenuItem::new(new_file).on_click(name(NameFor::New { parent: parent.clone(), dir: false })))
+                                .item(PopupMenuItem::new(new_dir).on_click(name(NameFor::New { parent, dir: true })))
+                                .item(PopupMenuItem::new(rename).on_click(name(NameFor::Rename { path: menu_path.clone(), dir })))
+                                .separator()
+                                .item(PopupMenuItem::new(delete).on_click(move |_, _, cx| {
+                                    let _ = asked.update(cx, |view, cx| view.ask_delete(&doomed, cx));
+                                }))
                         })
                         .into_any_element(),
                 )
@@ -702,6 +977,19 @@ impl Render for FilesView {
                     None => t("Folder.auxPanel.tabs.files"),
                 },
             ))
+            // Markdown can be read as what it says.
+            .when(matches!(self.preview, Preview::Code("markdown")) && self.editing.is_none(), |header| {
+                header.child(
+                    div().id("files-render").test_support().flex_none().child(
+                        Button::new("files-render-button")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.rendered)
+                            .label(t("Folder.fileWorkspace.preview"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_rendered(cx))),
+                    ),
+                )
+            })
             // A file in the editor can be changed; while it is, the ways
             // to keep the changes and to give them up.
             .when(matches!(self.preview, Preview::Code(_)) && self.editing.is_none(), |header| {
@@ -742,6 +1030,25 @@ impl Render for FilesView {
                         ),
                     )
             })
+            .when(self.root.is_some(), |header| {
+                // Something new at the top of the folder; in a directory, from its line's menu.
+                let view = cx.entity().downgrade();
+                let (file, directory) = (t("Folder.fileTreeTab.newFile"), t("Folder.fileTreeTab.newDirectory"));
+                header.child(div().id("files-new").test_support().flex_none().child(
+                    Button::new("files-new-button").ghost().xsmall().label(t("Folder.fileTreeTab.new")).dropdown_menu(move |menu, _, _| {
+                        let name = |dir: bool| {
+                            let view = view.clone();
+                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                let view = view.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = view.update(cx, |view, cx| view.begin_naming(NameFor::New { parent: String::new(), dir }, window, cx));
+                                });
+                            }
+                        };
+                        menu.item(PopupMenuItem::new(file.clone()).on_click(name(false))).item(PopupMenuItem::new(directory.clone()).on_click(name(true)))
+                    }),
+                ))
+            })
             .child(
                 div().id("files-refresh").test_support().child(
                     Button::new("files-refresh-button")
@@ -751,6 +1058,29 @@ impl Render for FilesView {
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 ),
             );
+        // A name being typed: what it is for, and the box.
+        let naming = self.naming.as_ref().map(|naming| {
+            let (title, place) = match &naming.what {
+                NameFor::New { parent, dir: false } => ("Folder.fileTreeTab.createDialog.newFile", parent.clone()),
+                NameFor::New { parent, dir: true } => ("Folder.fileTreeTab.createDialog.newDirectory", parent.clone()),
+                NameFor::Rename { path, dir: false } => ("Folder.fileTreeTab.renameDialog.renameFile", path.clone()),
+                NameFor::Rename { path, dir: true } => ("Folder.fileTreeTab.renameDialog.renameDirectory", path.clone()),
+            };
+            h_flex()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(div().flex_none().max_w_1_2().truncate().text_color(cx.theme().muted_foreground).child(match place.is_empty() {
+                    true => t(title),
+                    false => format!("{} · {place}", t(title)).into(),
+                }))
+                .child(div().id("files-name").test_support().flex_1().min_w_0().child(Input::new(&naming.input).small()))
+        });
         // Under the header: what was said about the file, or, when it was
         // found changed on disk, the question of what to do about it.
         let word = if self.is_in_conflict() {
@@ -817,6 +1147,16 @@ impl Render for FilesView {
                     .child(img(image.clone()).max_w_full().max_h_full())
                     .into_any_element(),
             ),
+            Preview::Code(_) if self.is_rendered() => Some(
+                div()
+                    .id("file-rendered")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .child(TextView::markdown("file-markdown", self.editor.read(cx).value()).selectable(true))
+                    .into_any_element(),
+            ),
             Preview::Code(_) => Some(
                 div()
                     .id("file-editor")
@@ -853,6 +1193,7 @@ impl Render for FilesView {
             .border_l_1()
             .border_color(cx.theme().border)
             .child(header)
+            .children(naming)
             .children(word)
             .child(div().flex_1().min_h_0().child(body))
     }

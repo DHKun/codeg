@@ -978,6 +978,25 @@ impl Core {
             .map_err(|error| error.to_string())
     }
 
+    /// Make an empty file or a directory called `name` in `parent` (a
+    /// directory of the folder, or a file, whose directory is then meant).
+    /// Returns its path from the folder's root.
+    pub async fn create_entry(&self, root: String, parent: String, name: String, dir: bool) -> Result<String, String> {
+        let kind = if dir { "dir" } else { "file" };
+        codeg_lib::commands::folders::create_file_tree_entry(root, parent, name, kind.to_string()).await.map_err(|error| error.to_string())
+    }
+
+    /// Give a file or directory another name, where it is. Returns its new path.
+    pub async fn rename_entry(&self, root: String, path: String, name: String) -> Result<String, String> {
+        codeg_lib::commands::folders::rename_file_tree_entry(root, path, name).await.map_err(|error| error.to_string())
+    }
+
+    /// Delete a file, or a directory with everything in it. Not to the
+    /// wastebasket: it is gone.
+    pub async fn delete_entry(&self, root: String, path: String) -> Result<(), String> {
+        codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(|error| error.to_string())
+    }
+
     /// A file's text for editing, with what the core needs back to tell
     /// whether the file changed meanwhile, and how its lines end.
     pub async fn file_for_edit(&self, root: String, path: String) -> Result<FileForEdit, String> {

@@ -1043,6 +1043,13 @@ def check_files() -> dict:
     time.sleep(0.5)
     run.screenshot("5-files-refused.png", shots)
 
+    # A Markdown file read as what it says.
+    pick("README.md", "[native] file shown kind=code")
+    run.link("codeg://dev/file-render")
+    time.sleep(0.8)
+    run.screenshot("5-files-markdown.png", shots)
+    run.link("codeg://dev/file-render")
+
     # A file made editable: the header offers to save and to give up.
     pick("src/main.rs", "[native] file shown kind=code")
     run.link("codeg://dev/file-edit")

@@ -1961,6 +1961,7 @@ impl Shell {
             DevCommand::TerminalSelect { .. } => "terminal-select",
             DevCommand::Palette(_) => "palette",
             DevCommand::FileEdit => "file-edit",
+            DevCommand::FileRender => "file-render",
             DevCommand::Log => "log",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
@@ -2049,6 +2050,11 @@ impl Shell {
             DevCommand::FileEdit => {
                 if let Some(panel) = self.files_panel() {
                     panel.update(cx, |panel, cx| panel.begin_edit(cx));
+                }
+            }
+            DevCommand::FileRender => {
+                if let Some(panel) = self.files_panel() {
+                    panel.update(cx, |panel, cx| panel.toggle_rendered(cx));
                 }
             }
             DevCommand::Palette(query) => {
@@ -4299,6 +4305,81 @@ mod tests {
         assert_eq!(std::fs::read_to_string(project.join("src/new.rs")).unwrap(), "// 别人改的\n// 以我为准\n");
         panel.update(cx, |panel, cx| panel.discard(cx));
         settle(cx, "looking only again", &|panel| !panel.is_editing());
+        panel.update(cx, |panel, cx| panel.open("blob.bin", cx));
+        settle(cx, "the file it was on", &|panel| matches!(panel.preview(), Preview::Binary));
+
+        // A Markdown file can be read as what it says, and as its source again.
+        panel.update(cx, |panel, cx| panel.open("README.md", cx));
+        settle(cx, "the Markdown file", &|panel| matches!(panel.preview(), Preview::Code("markdown")));
+        assert!(!panel.update(cx, |panel, _| panel.is_rendered()));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files-render", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(panel.update(cx, |panel, _| panel.is_rendered()));
+        // A file that is not Markdown is shown as it is, whatever was chosen for the last.
+        panel.update(cx, |panel, cx| panel.open("src/main.rs", cx));
+        settle(cx, "a source file", &|panel| matches!(panel.preview(), Preview::Code("rust")));
+        assert!(!panel.update(cx, |panel, _| panel.is_rendered()));
+        panel.update(cx, |panel, cx| panel.toggle_rendered(cx));
+
+        // Made, renamed and deleted from the panel. A new file goes into
+        // the directory its line's menu was opened on, and is shown.
+        use crate::files::NameFor;
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.begin_naming(NameFor::New { parent: "src".into(), dir: false }, window, cx));
+            window.render_frame(cx);
+            window.input("made.rs", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        settle(cx, "the new file", &|panel| panel.rows().iter().any(|row| row.path == "src/made.rs") && panel.selected() == Some("src/made.rs"));
+        assert_eq!(std::fs::read_to_string(project.join("src/made.rs")).unwrap(), "");
+        assert_eq!(panel.update(cx, |panel, _| panel.naming()), None);
+        // A directory at the top of the folder, from the header's button.
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.begin_naming(NameFor::New { parent: String::new(), dir: true }, window, cx));
+            window.render_frame(cx);
+            window.input("文档", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        settle(cx, "the new directory", &|panel| panel.rows().iter().any(|row| row.path == "文档" && row.dir));
+        assert!(project.join("文档").is_dir());
+        // A name that is taken is refused, in the core's words.
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.begin_naming(NameFor::New { parent: "src".into(), dir: false }, window, cx));
+            window.render_frame(cx);
+            window.input("main.rs", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        settle(cx, "the refusal", &|panel| panel.said().is_some_and(|said| said.starts_with("创建失败")));
+        // Renamed: the box holds the name it has; what is shown goes by the new one.
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.begin_naming(NameFor::Rename { path: "src/made.rs".into(), dir: false }, window, cx));
+            window.render_frame(cx);
+            window.press("ctrl-a", cx);
+            window.input("renamed.rs", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        settle(cx, "the new name", &|panel| panel.rows().iter().any(|row| row.path == "src/renamed.rs") && panel.selected() == Some("src/renamed.rs"));
+        assert!(project.join("src/renamed.rs").is_file() && !project.join("src/made.rs").exists());
+        // Deleted, after its line has asked.
+        panel.update(cx, |panel, cx| panel.ask_delete("src/renamed.rs", cx));
+        assert!(project.join("src/renamed.rs").is_file(), "asking deletes nothing");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-delete-confirm", cx);
+        })
+        .unwrap();
+        settle(cx, "the deletion", &|panel| panel.rows().iter().all(|row| row.path != "src/renamed.rs") && panel.selected().is_none());
+        assert!(!project.join("src/renamed.rs").exists());
+        panel.update(cx, |panel, cx| panel.delete("文档".into(), cx));
+        settle(cx, "the directory to go", &|panel| panel.rows().iter().all(|row| row.path != "文档"));
         panel.update(cx, |panel, cx| panel.open("blob.bin", cx));
         settle(cx, "the file it was on", &|panel| matches!(panel.preview(), Preview::Binary));
 

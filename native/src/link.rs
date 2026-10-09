@@ -92,6 +92,8 @@ pub enum DevCommand {
     Quote,
     /// Make the file shown in the files panel one that can be changed.
     FileEdit,
+    /// Show the Markdown file in the files panel as what it says, or as its source again.
+    FileRender,
     /// Bring the palette up (or put it away), with this typed into it.
     Palette(Option<String>),
     /// Drag the mouse along a row of the terminal in front, from one
@@ -164,6 +166,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "quote" => Some(DevCommand::Quote),
         "palette" => Some(DevCommand::Palette(value("query"))),
         "file-edit" => Some(DevCommand::FileEdit),
+        "file-render" => Some(DevCommand::FileRender),
         "terminal-select" => Some(DevCommand::TerminalSelect {
             row: value("row")?.parse().ok()?,
             from: value("from").and_then(|from| from.parse().ok()).unwrap_or(0),

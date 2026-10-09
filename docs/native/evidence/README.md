@@ -52,6 +52,7 @@
 | `5f-image.png` | 图片随「看图」发出去，显示在用户消息里；假 agent 回答它收到了一张 PNG |
 | `6-reopened.png` | 关掉窗口重新启动，从历史里打开同一个会话。没有启动 agent 进程 |
 | `5g-background.png`、`5h-background-stopped.png` | 后台任务条（离屏窗口里截的，在 `offscreen/phase3/`）：标题栏下面两行，一个 shell（`sleep 400`）和一个 workflow（带进度和 token 数），各有「停止」；第二张是停掉 shell 之后只剩 workflow |
+| `5-files-markdown.png` | Markdown 预览（离屏窗口里截的，在 `offscreen/phase4/`）：`README.md` 按排版显示，标题行上「预览」是选中的，旁边是「编辑源码」「新建」「刷新」 |
 | `5-files-editing.png` | 文件面板的编辑状态（离屏窗口里截的，在 `offscreen/phase4/`）：标题行右边是「保存」「关闭」「刷新」 |
 | `5-palette.png` | 命令面板（离屏窗口里截的，在 `offscreen/phase4/`）：搜索框里打了 `main`，下面「文件」一组里剩 `src/main.rs` |
 | `1b-terminal-selected.png` | 终端里选中了一行（离屏窗口里截的，在 `offscreen/phase4/`）：`ls` 输出的第二行底色变蓝 |
