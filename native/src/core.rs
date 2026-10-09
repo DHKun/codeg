@@ -29,6 +29,22 @@ use codeg_lib::native_api::{self, ConversationFilter};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEvent, WebEventBroadcaster};
 use tokio::sync::broadcast;
 
+/// What went wrong, in the words of whoever said it: where the core ran
+/// a program (git) for it, what that program printed is the reason, and the
+/// core's own "git … failed" only says that there is one.
+///
+/// A macro and not a function: the error's type is in a private module of
+/// the core, so it can be looked at where it turns up but not named.
+macro_rules! words {
+    () => {
+        |error| match error.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
+            Some(detail) => detail.to_string(),
+            None => error.to_string(),
+        }
+    };
+}
+
+
 /// The `app_metadata` key the Tauri build keeps the theme mode under
 /// (`commands/windows.rs`, which only exists in the Tauri build).
 const APPEARANCE_MODE_KEY: &str = "appearance_mode";
@@ -832,7 +848,7 @@ impl Core {
 
     /// The change to one file since the last commit, as a unified diff.
     pub async fn git_diff(&self, root: String, file: String) -> Result<String, String> {
-        codeg_lib::commands::folders::git_diff(root, Some(file)).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::git_diff(root, Some(file)).await.map_err(words!())
     }
 
     /// Commit `files` of the repository at `root` with `message`. Returns
@@ -847,19 +863,72 @@ impl Core {
     /// The branch checked out in the repository at `root` (`None` on a
     /// detached head), and its local branches.
     pub async fn git_branches(&self, root: String) -> Result<(Option<String>, Vec<String>), String> {
-        let current = codeg_lib::commands::folders::get_git_branch(root.clone()).await.map_err(|error| error.to_string())?;
-        let all = codeg_lib::commands::folders::git_list_branches(root).await.map_err(|error| error.to_string())?;
+        let current = codeg_lib::commands::folders::get_git_branch(root.clone()).await.map_err(words!())?;
+        let all = codeg_lib::commands::folders::git_list_branches(root).await.map_err(words!())?;
         Ok((current, all))
     }
 
     /// Check out another branch.
     pub async fn git_checkout(&self, root: String, branch: String) -> Result<(), String> {
-        codeg_lib::commands::folders::git_checkout(root, branch).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::git_checkout(root, branch).await.map_err(words!())
     }
 
     /// Make a branch from what is checked out, and check it out.
     pub async fn git_new_branch(&self, root: String, name: String) -> Result<(), String> {
-        codeg_lib::commands::folders::git_new_branch(root, name, None).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::git_new_branch(root, name, None).await.map_err(words!())
+    }
+
+    /// What is put by in the repository: `(its name to git, what it says)`,
+    /// the last put by first; and the files left in conflict, if any are.
+    pub async fn git_put_by(&self, root: String) -> (Vec<(String, String)>, Vec<String>) {
+        let stashes = codeg_lib::commands::folders::git_stash_list(root.clone())
+            .await
+            .map(|entries| entries.into_iter().map(|entry| (entry.ref_name, entry.message)).collect())
+            .unwrap_or_default();
+        let conflicts = codeg_lib::commands::folders::git_list_conflicts(root).await.unwrap_or_default();
+        (stashes, conflicts)
+    }
+
+    /// Put the changes by, leaving the files as the last commit has them.
+    pub async fn git_stash(&self, root: String) -> Result<(), String> {
+        codeg_lib::commands::folders::git_stash_push(root, None, false).await.map(drop).map_err(words!())
+    }
+
+    /// Bring back what was put by under `name`: taken off the pile
+    /// (`keep` false), or left on it; or with `drop`, thrown away unused.
+    pub async fn git_unstash(&self, root: String, name: String, keep: bool, drop_it: bool) -> Result<(), String> {
+        use codeg_lib::commands::folders::{git_stash_apply, git_stash_drop, git_stash_pop};
+        let done = match (drop_it, keep) {
+            (true, _) => git_stash_drop(root, name).await,
+            (false, true) => git_stash_apply(root, name).await,
+            (false, false) => git_stash_pop(root, Some(name)).await,
+        };
+        done.map(drop).map_err(words!())
+    }
+
+    /// Merge a branch into the one checked out. Returns how many commits
+    /// that brought, and the files left in conflict.
+    pub async fn git_merge(&self, root: String, branch: String) -> Result<(usize, Vec<String>), String> {
+        codeg_lib::commands::folders::git_merge(root, branch)
+            .await
+            .map(|merged| (merged.merged_commits, merged.conflict.map(|conflict| conflict.conflicted_files).unwrap_or_default()))
+            .map_err(words!())
+    }
+
+    /// Give up the merge that is under way, or with `finish` conclude it
+    /// (every conflict has to be settled and added first).
+    pub async fn git_end_merge(&self, root: String, finish: bool) -> Result<(), String> {
+        let done = match finish {
+            true => codeg_lib::commands::folders::git_continue_operation(root, "merge".into()).await,
+            false => codeg_lib::commands::folders::git_abort_operation(root, "merge".into()).await,
+        };
+        done.map_err(words!())
+    }
+
+    /// Delete a local branch; with `force`, even one whose commits are
+    /// nowhere else.
+    pub async fn git_delete_branch(&self, root: String, branch: String, force: bool) -> Result<(), String> {
+        codeg_lib::commands::folders::git_delete_branch(root, branch, force).await.map(drop).map_err(words!())
     }
 
     /// Fetch every remote.
@@ -921,13 +990,13 @@ impl Core {
 
     /// What a commit changed in one file, as a unified diff.
     pub async fn git_show(&self, root: String, commit: String, file: String) -> Result<String, String> {
-        codeg_lib::commands::folders::git_show_diff(root, commit, Some(file)).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::git_show_diff(root, commit, Some(file)).await.map_err(words!())
     }
 
     /// Put one file back to what the last commit has. What was changed in
     /// it is lost.
     pub async fn git_rollback(&self, root: String, file: String) -> Result<(), String> {
-        codeg_lib::commands::folders::git_rollback_file(root, file).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::git_rollback_file(root, file).await.map_err(words!())
     }
 
     /// Every file and directory under `root` that a search of the folder
@@ -983,18 +1052,18 @@ impl Core {
     /// Returns its path from the folder's root.
     pub async fn create_entry(&self, root: String, parent: String, name: String, dir: bool) -> Result<String, String> {
         let kind = if dir { "dir" } else { "file" };
-        codeg_lib::commands::folders::create_file_tree_entry(root, parent, name, kind.to_string()).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::create_file_tree_entry(root, parent, name, kind.to_string()).await.map_err(words!())
     }
 
     /// Give a file or directory another name, where it is. Returns its new path.
     pub async fn rename_entry(&self, root: String, path: String, name: String) -> Result<String, String> {
-        codeg_lib::commands::folders::rename_file_tree_entry(root, path, name).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::rename_file_tree_entry(root, path, name).await.map_err(words!())
     }
 
     /// Delete a file, or a directory with everything in it. Not to the
     /// wastebasket: it is gone.
     pub async fn delete_entry(&self, root: String, path: String) -> Result<(), String> {
-        codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(|error| error.to_string())
+        codeg_lib::commands::folders::delete_file_tree_entry(root, path).await.map_err(words!())
     }
 
     /// A file's text for editing, with what the core needs back to tell

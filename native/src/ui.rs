@@ -3952,6 +3952,129 @@ mod tests {
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
+    /// Changes put by and brought back, a branch merged, deleted, and one
+    /// that conflicts: all from the changes panel, against a real repository.
+    #[gpui_kit::test]
+    fn changes_are_put_by_and_branches_merged_and_deleted_from_the_changes_panel(cx: &mut TestAppContext) {
+        use crate::changes::ChangesView;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        };
+        git(&["init", "-q"]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
+            git(&["config", key, value]);
+        }
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        // A branch that adds a file, one whose work is nowhere else, and one that changes the same line as main will.
+        git(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("feature.rs"), "// 新功能\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "feature"]);
+        git(&["checkout", "-q", "-b", "wip", "main"]);
+        std::fs::write(repo.join("wip.rs"), "// 半成品\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "wip"]);
+        git(&["checkout", "-q", "-b", "clash", "main"]);
+        std::fs::write(repo.join("main.rs"), "fn main() { clash(); }\n").unwrap();
+        git(&["commit", "-q", "-am", "clash"]);
+        git(&["checkout", "-q", "main"]);
+
+        let id = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, repo.to_str().unwrap()).await.unwrap().id;
+            conversation_service::create(conn, folder, AgentType::ClaudeCode, Some("在仓库里".into()), None).await.unwrap().id
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 1);
+        shell.update(cx, |shell, cx| shell.open_conversation(id, cx));
+        until(cx, &shell, "the tab", |shell| shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+        shell.update(cx, |shell, cx| shell.toggle_changes(cx));
+        until(cx, &shell, "the panel", |shell| shell.changes.is_some());
+        let panel = shell.update(cx, |shell, _| shell.changes.clone()).expect("the panel");
+        let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&ChangesView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !panel.update(cx, |panel, _| done(panel)) {
+                let said = panel.update(cx, |panel, _| panel.said());
+                assert!(Instant::now() < deadline, "waiting for {what}; the panel says {said:?}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(cx, "the branches", &|panel| panel.branches().len() == 4 && panel.branch() == Some("main"));
+
+        // A change put by: the file is as the commit has it; brought back, it is changed again.
+        std::fs::write(repo.join("main.rs"), "fn main() { mine(); }\n").unwrap();
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        settle(cx, "the change", &|panel| panel.changes().len() == 1);
+        panel.update(cx, |panel, cx| panel.stash(cx));
+        settle(cx, "the change to be put by", &|panel| panel.changes().is_empty() && panel.stashes().len() == 1);
+        assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "fn main() {}\n");
+        assert_eq!(panel.update(cx, |panel, _| panel.said()), Some((true, "更改已贮藏".to_string())));
+        // Left on the pile when asked to be, taken off it otherwise.
+        panel.update(cx, |panel, cx| panel.unstash(0, true, cx));
+        settle(cx, "the change back", &|panel| panel.changes().len() == 1 && panel.stashes().len() == 1);
+        git(&["checkout", "-q", "--", "main.rs"]);
+        panel.update(cx, |panel, cx| panel.unstash(0, false, cx));
+        settle(cx, "the change back for good", &|panel| panel.changes().len() == 1 && panel.stashes().is_empty());
+        assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "fn main() { mine(); }\n");
+        // Put by again and thrown away.
+        panel.update(cx, |panel, cx| panel.stash(cx));
+        settle(cx, "it to be put by again", &|panel| panel.stashes().len() == 1);
+        panel.update(cx, |panel, cx| panel.drop_stash(0, cx));
+        settle(cx, "it to be thrown away", &|panel| panel.stashes().is_empty() && panel.changes().is_empty());
+
+        // A branch merged: its file is here, and it says how many commits came.
+        panel.update(cx, |panel, cx| panel.merge("feature".into(), cx));
+        settle(cx, "the merge", &|panel| panel.said().is_some_and(|(fine, text)| fine && text == "已合并 1 个提交"));
+        assert!(repo.join("feature.rs").is_file());
+        // Merged, it is deleted for the asking.
+        panel.update(cx, |panel, cx| panel.delete_branch("feature".into(), false, cx));
+        settle(cx, "the branch to go", &|panel| !panel.branches().contains(&"feature".to_string()));
+        // One whose commits are nowhere else is asked about first.
+        panel.update(cx, |panel, cx| panel.delete_branch("wip".into(), false, cx));
+        settle(cx, "the question", &|panel| panel.asks_to_force_delete() == Some("wip"));
+        assert!(panel.update(cx, |panel, _| panel.branches().contains(&"wip".to_string())));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("branch-force-delete", cx);
+        })
+        .unwrap();
+        settle(cx, "the branch to go all the same", &|panel| !panel.branches().contains(&"wip".to_string()) && panel.asks_to_force_delete().is_none());
+
+        // A merge that conflicts lists the file, and is given up from the panel.
+        std::fs::write(repo.join("main.rs"), "fn main() { main_side(); }\n").unwrap();
+        git(&["commit", "-q", "-am", "main side"]);
+        panel.update(cx, |panel, cx| panel.merge("clash".into(), cx));
+        settle(cx, "the conflict", &|panel| panel.conflicts() == ["main.rs"]);
+        assert!(std::fs::read_to_string(repo.join("main.rs")).unwrap().contains("<<<<<<<"));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("merge-abort", cx);
+        })
+        .unwrap();
+        settle(cx, "the merge to be given up", &|panel| panel.conflicts().is_empty() && panel.said() == Some((true, "合并已中止".to_string())));
+        assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "fn main() { main_side(); }\n");
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
     /// Branches and the remote from the changes panel, against real
     /// repositories on disk: a bare one standing in for the remote, the
     /// folder's clone of it, and a second clone that pushes behind its back.

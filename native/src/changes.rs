@@ -151,6 +151,14 @@ pub struct ChangesView {
     /// The box a new branch is named in, and whether it is shown.
     branch_name: Entity<InputState>,
     naming_branch: bool,
+    /// What is put by: `(its name to git, what it says)`, the last first.
+    stashes: Vec<(String, String)>,
+    /// The files a merge left in conflict: while there are any, the merge
+    /// is under way and has to be given up or concluded.
+    conflicts: Vec<String>,
+    /// A branch git would not delete because its commits are nowhere
+    /// else: asked whether to delete it all the same.
+    force_delete: Option<String>,
 }
 
 /// Something done with the repository's remote.
@@ -194,6 +202,9 @@ impl ChangesView {
             said: None,
             branch_name,
             naming_branch: false,
+            stashes: Vec::new(),
+            conflicts: Vec::new(),
+            force_delete: None,
             rolling_back: None,
             clear_message: false,
             files_scroll: UniformListScrollHandle::new(),
@@ -266,15 +277,20 @@ impl ChangesView {
                     let changes = core.git_changes(root.clone()).await;
                     // Its branches too, where it is a repository at all.
                     let branches = match &changes {
-                        Ok(_) => core.git_branches(root).await.ok(),
+                        Ok(_) => core.git_branches(root.clone()).await.ok(),
                         Err(_) => None,
                     };
-                    (changes, branches)
+                    // And what is put by, and what a merge left unsettled.
+                    let put_by = match &changes {
+                        Ok(_) => core.git_put_by(root).await,
+                        Err(_) => Default::default(),
+                    };
+                    (changes, branches, put_by)
                 }
             });
-            let (result, branches) = match listed.await {
+            let (result, branches, (stashes, conflicts)) = match listed.await {
                 Ok(listed) => listed,
-                Err(error) => (Err(GitError::Other(error.to_string())), None),
+                Err(error) => (Err(GitError::Other(error.to_string())), None, Default::default()),
             };
             let _ = this.update(cx, |this, cx| {
                 if this.asked != asked {
@@ -284,6 +300,8 @@ impl ChangesView {
                     this.branch = branch;
                     this.branches = all;
                 }
+                this.stashes = stashes;
+                this.conflicts = conflicts;
                 match result {
                     Ok(changes) => {
                         this.changes = changes.into_iter().map(|(status, file)| Change { status, file }).collect();
@@ -411,6 +429,107 @@ impl ChangesView {
         }
     }
 
+    /// What is put by, the last first: what each says.
+    pub fn stashes(&self) -> Vec<String> {
+        self.stashes.iter().map(|(_, says)| says.clone()).collect()
+    }
+
+    /// The files a merge left in conflict.
+    pub fn conflicts(&self) -> &[String] {
+        &self.conflicts
+    }
+
+    /// The branch that is asked about being deleted all the same.
+    pub fn asks_to_force_delete(&self) -> Option<&str> {
+        self.force_delete.as_deref()
+    }
+
+    /// Put the changes by: the files go back to what the last commit has.
+    pub fn stash(&mut self, cx: &mut Context<Self>) {
+        let done = self.catalog.t("Folder.branchDropdown.stashDialog.success");
+        self.act(cx, None, move |core, root| async move { core.git_stash(root).await.map(|_| Some(done)) });
+    }
+
+    /// Bring back what was put by at `index` (the last is the first):
+    /// taken off the pile, or with `keep` left on it.
+    pub fn unstash(&mut self, index: usize, keep: bool, cx: &mut Context<Self>) {
+        let Some((name, _)) = self.stashes.get(index).cloned() else { return };
+        let done = self.catalog.t("Folder.branchDropdown.unstashDialog.applySuccess");
+        self.act(cx, None, move |core, root| async move { core.git_unstash(root, name, keep, false).await.map(|_| Some(done)) });
+    }
+
+    /// Throw away what was put by at `index`, unused.
+    pub fn drop_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((name, _)) = self.stashes.get(index).cloned() else { return };
+        let done = self.catalog.t("Folder.branchDropdown.unstashDialog.dropSuccess");
+        self.act(cx, None, move |core, root| async move { core.git_unstash(root, name, false, true).await.map(|_| Some(done)) });
+    }
+
+    /// Merge a branch into the one checked out. Files left in conflict are
+    /// listed, for the merge to be given up or, once they are settled,
+    /// concluded.
+    pub fn merge(&mut self, branch: String, cx: &mut Context<Self>) {
+        let (catalog, name) = (self.catalog.clone(), branch.clone());
+        // The catalog is not for another thread: the words are made back here.
+        let Some(root) = self.root.clone() else { return };
+        if self.remote.is_some() {
+            return;
+        }
+        self.said = None;
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let core = core.clone();
+                async move { core.git_merge(root, branch).await }
+            });
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.said = match result {
+                    Ok((_, conflicts)) if !conflicts.is_empty() => None,
+                    Ok((0, _)) => Some((true, catalog.tf("Folder.branchDropdown.toasts.mergeNoNewCommits", &[("branchName", name.as_str().into())]).into())),
+                    Ok((commits, _)) => Some((true, catalog.tf("Folder.branchDropdown.toasts.mergedCommits", &[("count", commits.into())]).into())),
+                    Err(error) => Some((false, error.into())),
+                };
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Give up the merge that is under way; or with `finish`, conclude it.
+    pub fn end_merge(&mut self, finish: bool, cx: &mut Context<Self>) {
+        let done = self.catalog.t(if finish { "Folder.branchDropdown.conflict.completeSuccess" } else { "Folder.branchDropdown.conflict.abortSuccess" });
+        self.act(cx, None, move |core, root| async move { core.git_end_merge(root, finish).await.map(|_| Some(done)) });
+    }
+
+    /// Delete a local branch. One whose commits are nowhere else is not
+    /// deleted without `force`: that is asked about first.
+    pub fn delete_branch(&mut self, branch: String, force: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        self.force_delete = None;
+        self.said = None;
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let done = core.spawn({
+                let (core, branch) = (core.clone(), branch.clone());
+                async move { core.git_delete_branch(root, branch, force).await }
+            });
+            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {}
+                    // git's own way of saying it, whatever language it speaks in.
+                    Err(error) if !force && (error.contains("not fully merged") || error.contains("branch -D")) => this.force_delete = Some(branch),
+                    Err(error) => this.said = Some((false, error.into())),
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Show the box a new branch is named in, or put it away.
     pub fn name_branch(&mut self, naming: bool, cx: &mut Context<Self>) {
         self.naming_branch = naming;
@@ -509,7 +628,15 @@ impl ChangesView {
             Some(branch) => format!("⎇ {branch}").into(),
             None => t("Folder.branchDropdown.noBranch"),
         };
-        let branch = Button::new("branch-button").ghost().xsmall().label(label).dropdown_menu(move |mut menu, _, _| {
+        let (merge_into, delete) = (
+            match &self.branch {
+                Some(branch) => self.catalog.tf("Folder.branchDropdown.confirm.mergeTitle", &[]) + " → " + branch,
+                None => self.catalog.t("Folder.branchDropdown.confirm.mergeTitle"),
+            },
+            self.catalog.t("Folder.branchDropdown.deleteBranch"),
+        );
+        let stash_view = view.clone();
+        let branch = Button::new("branch-button").ghost().xsmall().label(label).dropdown_menu(move |mut menu, window, cx| {
             for name in &branches {
                 let (view, branch) = (view.clone(), name.clone());
                 menu = menu.item(PopupMenuItem::new(name.clone()).checked(current.as_deref() == Some(name.as_str())).on_click(
@@ -518,13 +645,76 @@ impl ChangesView {
                     },
                 ));
             }
-            let view = view.clone();
-            menu.separator()
-                .item(PopupMenuItem::new(new_branch.clone()).on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |this, cx| this.name_branch(true, cx));
-                }))
-                .max_h(px(420.))
-                .scrollable(true)
+            let named = view.clone();
+            menu = menu.separator().item(PopupMenuItem::new(new_branch.clone()).on_click(move |_, _, cx| {
+                let _ = named.update(cx, |this, cx| this.name_branch(true, cx));
+            }));
+            // The other branches: merged into this one, or deleted.
+            let others: Vec<String> = branches.iter().filter(|name| current.as_deref() != Some(name.as_str())).cloned().collect();
+            if !others.is_empty() {
+                let (merged, deleted, to_merge, to_delete) = (view.clone(), view.clone(), others.clone(), others);
+                menu = menu
+                    .submenu(merge_into.clone(), window, cx, move |mut menu, _, _| {
+                        for name in &to_merge {
+                            let (view, branch) = (merged.clone(), name.clone());
+                            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| this.merge(branch.clone(), cx));
+                            }));
+                        }
+                        menu
+                    })
+                    .submenu(delete.clone(), window, cx, move |mut menu, _, _| {
+                        for name in &to_delete {
+                            let (view, branch) = (deleted.clone(), name.clone());
+                            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| this.delete_branch(branch.clone(), false, cx));
+                            }));
+                        }
+                        menu
+                    });
+            }
+            menu.max_h(px(420.)).scrollable(true)
+        });
+        // What is put by: put the changes by, or bring some back.
+        let (put_by, take, keep, throw) = (
+            t("Folder.branchDropdown.tasks.stashChanges"),
+            t("Folder.branchDropdown.tasks.stashPop"),
+            t("Folder.branchDropdown.unstashDialog.apply"),
+            t("Folder.branchDropdown.unstashDialog.drop"),
+        );
+        let (stashes, nothing_changed) = (self.stashes.clone(), self.changes.is_empty());
+        let stash_label: SharedString = match self.stashes.len() {
+            0 => t("Folder.branchDropdown.stashDialog.stash"),
+            count => format!("{} · {count}", t("Folder.branchDropdown.stashDialog.stash")).into(),
+        };
+        let stash = Button::new("git-stash-button").ghost().xsmall().label(stash_label).dropdown_menu(move |mut menu, window, cx| {
+            let view = stash_view.clone();
+            menu = menu.item(PopupMenuItem::new(put_by.clone()).disabled(nothing_changed).on_click({
+                let view = view.clone();
+                move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.stash(cx));
+                }
+            }));
+            if !stashes.is_empty() {
+                menu = menu.separator();
+            }
+            for (index, (_, says)) in stashes.iter().enumerate() {
+                let (view, take, keep, throw) = (view.clone(), take.clone(), keep.clone(), throw.clone());
+                menu = menu.submenu(crate::conversation::clip(says, 1), window, cx, move |menu, _, _| {
+                    let (taken, kept, thrown) = (view.clone(), view.clone(), view.clone());
+                    menu.item(PopupMenuItem::new(take.clone()).on_click(move |_, _, cx| {
+                        let _ = taken.update(cx, |this, cx| this.unstash(index, false, cx));
+                    }))
+                    .item(PopupMenuItem::new(keep.clone()).on_click(move |_, _, cx| {
+                        let _ = kept.update(cx, |this, cx| this.unstash(index, true, cx));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new(throw.clone()).on_click(move |_, _, cx| {
+                        let _ = thrown.update(cx, |this, cx| this.drop_stash(index, cx));
+                    }))
+                });
+            }
+            menu.max_h(px(420.)).scrollable(true)
         });
         let busy = self.remote;
         let remote = |id: &'static str, op: Remote, label: SharedString| {
@@ -560,12 +750,73 @@ impl ChangesView {
                     .gap_2()
                     .items_center()
                     .child(div().id("branch").test_support().child(branch))
+                    .child(div().id("git-stash").test_support().child(stash))
                     .child(div().flex_1())
                     .child(remote("git-fetch", Remote::Fetch, t("Folder.branchDropdown.fetchRemoteBranches")).on_click(cx.listener(|this, _, _, cx| this.fetch(cx))))
                     .child(remote("git-pull", Remote::Pull, t("Folder.branchDropdown.pullCode")).on_click(cx.listener(|this, _, _, cx| this.pull(cx))))
                     .child(remote("git-push", Remote::Push, t("Folder.branchDropdown.pushBranch")).on_click(cx.listener(|this, _, _, cx| this.push(cx)))),
             )
             .children(naming)
+            // A merge left files in conflict: which, and the two ways out.
+            .when(!self.conflicts.is_empty(), |bar| {
+                bar.child(
+                    v_flex()
+                        .gap_1()
+                        .text_xs()
+                        .child(div().text_color(theme.warning).child(format!(
+                            "{} · {}",
+                            t("Folder.branchDropdown.conflict.title"),
+                            t("Folder.branchDropdown.conflict.description")
+                        )))
+                        .children(self.conflicts.iter().map(|file| div().pl_2().font_family(theme.mono_font_family.clone()).child(file.clone())))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div().id("merge-abort").test_support().child(
+                                        Button::new("merge-abort-button")
+                                            .outline()
+                                            .xsmall()
+                                            .label(t("Folder.branchDropdown.conflict.abort"))
+                                            .on_click(cx.listener(|this, _, _, cx| this.end_merge(false, cx))),
+                                    ),
+                                )
+                                .child(
+                                    div().id("merge-finish").test_support().child(
+                                        Button::new("merge-finish-button")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(t("Folder.branchDropdown.conflict.completeMerge"))
+                                            .on_click(cx.listener(|this, _, _, cx| this.end_merge(true, cx))),
+                                    ),
+                                ),
+                        ),
+                )
+            })
+            // A branch git would not delete: asked whether to all the same.
+            .children(self.force_delete.clone().map(|branch| {
+                let asks = self.catalog.tf("Folder.branchDropdown.confirm.forceDeleteDescription", &[("branchName", branch.as_str().into())]);
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .child(div().flex_1().min_w_0().text_color(theme.warning).child(asks))
+                    .child(
+                        div().id("branch-force-delete").test_support().flex_none().child(
+                            Button::new("branch-force-delete-button")
+                                .danger()
+                                .xsmall()
+                                .label(t("Folder.branchDropdown.confirm.forceDeleteTitle"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.delete_branch(branch.clone(), true, cx))),
+                        ),
+                    )
+                    .child(Button::new("branch-force-delete-cancel").ghost().xsmall().label(t("AcpAgentSettings.actions.cancel")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.force_delete = None;
+                            cx.notify();
+                        }),
+                    ))
+            }))
             .children(self.said.clone().map(|(fine, text)| {
                 div().text_xs().text_color(if fine { theme.muted_foreground } else { theme.danger }).child(crate::conversation::clip(&text, 4))
             }))
