@@ -1004,6 +1004,12 @@ impl Core {
         codeg_lib::commands::folders::git_delete_branch(root, branch, force).await.map(drop).map_err(words!())
     }
 
+    /// Clone the repository at `url` into the directory `target`, which
+    /// must not exist or be empty.
+    pub async fn git_clone(&self, url: String, target: String) -> Result<(), String> {
+        native_api::git_clone(&url, &target, &self.state.db, &self.state.data_dir).await.map_err(words!())
+    }
+
     /// Fetch every remote.
     pub async fn git_fetch(&self, root: String) -> Result<(), String> {
         native_api::git_fetch(&root, &self.state.db, &self.state.data_dir).await.map(|_| ()).map_err(|error| error.to_string())

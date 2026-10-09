@@ -21,9 +21,9 @@ use codeg_lib::web::event_bridge::WebEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -151,6 +151,24 @@ enum Page {
 struct Front(WeakEntity<Shell>, AnyWindowHandle);
 
 impl Global for Front {}
+
+/// The form a repository is cloned from.
+struct Cloning {
+    url: Entity<InputState>,
+    /// The directory the clone is made in, as a directory of its own.
+    parent: PathBuf,
+    busy: bool,
+    failure: Option<SharedString>,
+}
+
+/// The name a clone of `url` gets: the last part of the address, without
+/// the `.git` it may end in. `None` when the address has no such part.
+pub fn repository_name(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let last = url.rsplit(['/', ':']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last).trim();
+    (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
+}
 
 /// How many of a folder's files the palette offers.
 const PALETTE_FILES: usize = 5000;
@@ -307,6 +325,9 @@ pub struct Shell {
     usage_view: Option<Entity<crate::usage::UsageView>>,
     /// The part of the settings page that is shown.
     section: Section,
+    /// A repository is being asked for, to clone: the form under the
+    /// sidebar's header.
+    cloning: Option<Cloning>,
     quick_view: Option<Entity<crate::quick::QuickView>>,
     logs_view: Option<Entity<crate::logs::LogsView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
@@ -451,6 +472,7 @@ impl Shell {
             import_view: None,
             usage_view: None,
             section: Section::General,
+            cloning: None,
             quick_view: None,
             logs_view: None,
             mcp_view: None,
@@ -1652,6 +1674,141 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// Show the form a repository is cloned from, or put it away.
+    pub fn toggle_clone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloning.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let url = cx.new(|cx| InputState::new(window, cx).placeholder(self.t("Folder.cloneDialog.repositoryUrlPlaceholder")));
+        url.update(cx, |state, cx| state.focus(window, cx));
+        // Beside the folder worked in last; failing that, at home.
+        let beside = self.sidebar.folders.iter().filter(|folder| folder.kind != FolderKind::Chat).max_by_key(|folder| folder.last_opened_at);
+        let parent = beside
+            .and_then(|folder| std::path::Path::new(&folder.path).parent().map(std::path::Path::to_path_buf))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        self.cloning = Some(Cloning { url, parent, busy: false, failure: None });
+        cx.notify();
+    }
+
+    pub fn is_cloning(&self) -> bool {
+        self.cloning.is_some()
+    }
+
+    /// The directory the clone will be made in, and the one it will be:
+    /// the second only once the address names a repository.
+    pub fn clone_target(&self, cx: &App) -> Option<(PathBuf, Option<PathBuf>)> {
+        let cloning = self.cloning.as_ref()?;
+        let name = repository_name(&cloning.url.read(cx).value());
+        Some((cloning.parent.clone(), name.map(|name| cloning.parent.join(name))))
+    }
+
+    /// Make the clone somewhere else.
+    pub fn set_clone_parent(&mut self, parent: PathBuf, cx: &mut Context<Self>) {
+        if let Some(cloning) = self.cloning.as_mut() {
+            cloning.parent = parent;
+            cx.notify();
+        }
+    }
+
+    fn choose_clone_parent(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.set_clone_parent(path, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Clone what the form names, and add the clone to the folders.
+    pub fn clone_repository(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        let Some((_, Some(target))) = self.clone_target(cx) else { return };
+        let Some(cloning) = self.cloning.as_mut().filter(|cloning| !cloning.busy) else { return };
+        let url = cloning.url.read(cx).value().trim().to_string();
+        cloning.busy = true;
+        cloning.failure = None;
+        let into = target.to_string_lossy().into_owned();
+        cx.spawn(async move |this, cx| {
+            let cloned = core.spawn({
+                let core = core.clone();
+                async move { core.git_clone(url, into).await }
+            });
+            let result = cloned.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    tracing::info!("[native] repository cloned");
+                    this.cloning = None;
+                    this.open_folder(target, cx);
+                }
+                Err(error) => {
+                    if let Some(cloning) = this.cloning.as_mut() {
+                        cloning.busy = false;
+                        cloning.failure = Some(error.into());
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_clone(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cloning = self.cloning.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let target = repository_name(&cloning.url.read(cx).value()).map(|name| cloning.parent.join(name));
+        let path = self.catalog.tf(
+            "Folder.cloneDialog.clonePath",
+            &[("path", target.as_ref().unwrap_or(&cloning.parent).to_string_lossy().as_ref().into())],
+        );
+        Some(
+            v_flex()
+                .flex_none()
+                .p_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(div().id("clone-url").test_support().child(Input::new(&cloning.url).small()))
+                .child(div().text_xs().text_color(muted).child(path))
+                .children(cloning.failure.clone().map(|why| div().text_xs().text_color(cx.theme().danger).child(crate::conversation::clip(&why, 6))))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("clone-browse")
+                                .ghost()
+                                .xsmall()
+                                .label(self.t("Folder.cloneDialog.browseDirectory"))
+                                .on_click(cx.listener(|this, _, _, cx| this.choose_clone_parent(cx))),
+                        )
+                        .child(div().flex_1())
+                        .child(Button::new("clone-cancel").ghost().xsmall().label(self.t("Folder.cloneDialog.cancel")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.cloning = None;
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            div().id("clone-go").test_support().child(
+                                Button::new("clone-go-button")
+                                    .primary()
+                                    .xsmall()
+                                    .label(self.t("Folder.cloneDialog.clone"))
+                                    .loading(cloning.busy)
+                                    .disabled(cloning.busy || target.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| this.clone_repository(cx))),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Add the directory at `path` to the folders. Its row appears at the
@@ -2904,13 +3061,31 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
                 ),
             )
-            .child(
-                Button::new("import")
-                    .ghost()
-                    .small()
-                    .label(self.t(if self.importing { "Folder.sidebar.importing" } else { "Folder.sidebar.importLocalSessions" }))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_import_page(cx))),
-            );
+            // The rarer ways of getting something into the list.
+            .child({
+                let shell = cx.entity().downgrade();
+                let (import, clone) = (
+                    self.t(if self.importing { "Folder.sidebar.importing" } else { "Folder.sidebar.importLocalSessions" }),
+                    self.t("Folder.cloneDialog.title"),
+                );
+                div().id("sidebar-more").test_support().child(Button::new("sidebar-more-button").ghost().small().label("⋯").dropdown_menu(move |menu, _, _| {
+                    let (to_import, to_clone) = (shell.clone(), shell.clone());
+                    menu.item(PopupMenuItem::new(import.clone()).on_click(move |_, _, cx| {
+                        let _ = to_import.update(cx, |this, cx| this.toggle_import_page(cx));
+                    }))
+                    .item(PopupMenuItem::new(clone.clone()).on_click(move |_, window, cx| {
+                        // Once the menu has closed: it takes the focus back as it goes.
+                        let shell = to_clone.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |this, cx| {
+                                if !this.is_cloning() {
+                                    this.toggle_clone(window, cx);
+                                }
+                            });
+                        });
+                    }))
+                }))
+            });
         let search = div().flex_none().px_2().py_1().child(
             div().id("sidebar-search").test_support().child(Input::new(&self.search).small().cleanable(true)),
         );
@@ -2956,7 +3131,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_usage_page(cx))),
                 ),
             );
-        v_flex().size_full().bg(cx.theme().sidebar).child(header).child(search).child(body).child(footer)
+        v_flex().size_full().bg(cx.theme().sidebar).child(header).children(self.render_clone(cx)).child(search).child(body).child(footer)
     }
 
     /// The tabs' titles and states, read out of the views that exist.
@@ -5321,6 +5496,83 @@ mod tests {
         settle(cx, "the deletion", &|view| view.items().is_empty());
         assert!(runtime.block_on(core.quick_messages()).unwrap().is_empty());
         assert!(cx.update(|cx| crate::quick::Kept::current(cx).is_empty()));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_clone_is_named_after_the_last_part_of_the_address() {
+        use super::repository_name;
+        let named = |url: &str| repository_name(url);
+        assert_eq!(named("https://github.com/user/repo.git").as_deref(), Some("repo"));
+        assert_eq!(named("git@github.com:user/工具箱.git").as_deref(), Some("工具箱"));
+        assert_eq!(named(" /srv/git/plain/ ").as_deref(), Some("plain"));
+        assert_eq!(named("host:repo").as_deref(), Some("repo"));
+        assert_eq!(named("https://example.com/"), Some("example.com".to_string()), "what is there is taken; git will say if it is no repository");
+        assert_eq!(named(""), None);
+        assert_eq!(named("/"), None);
+        assert_eq!(named("../.."), None);
+    }
+
+    /// A repository cloned from the sidebar's form: the clone is made in the
+    /// directory chosen, under the repository's name, and is one of the
+    /// folders; an address that is no repository is refused in git's words.
+    #[gpui_kit::test]
+    fn a_repository_is_cloned_and_becomes_a_folder(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        // A repository to clone from, on this disk: nothing goes over a network.
+        let (origin, into) = (dir.path().join("origin/样例.git"), dir.path().join("clones"));
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let git = |at: &Path, args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(at)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        };
+        git(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("README.md"), "# 样例\n").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "first"]);
+
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_clone(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        shell.update(cx, |shell, cx| shell.set_clone_parent(into.clone(), cx));
+        assert_eq!(shell.update(cx, |shell, cx| shell.clone_target(cx)), Some((into.clone(), None)), "no address yet: nowhere to clone to");
+        // An address that is no repository: said, and the form stays.
+        cx.update_window(window, |_, window, cx| {
+            window.click("clone-url", cx);
+            window.input(dir.path().join("没有这个").to_str().unwrap(), cx);
+            window.render_frame(cx);
+            window.click("clone-go", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the refusal", |shell| shell.cloning.as_ref().is_some_and(|cloning| !cloning.busy && cloning.failure.is_some()));
+        assert!(shell.update(cx, |shell, _| shell.sidebar.folders.is_empty()));
+        // The real one.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("clone-url", cx);
+            window.press("ctrl-a", cx);
+            window.input(origin.to_str().unwrap(), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, cx| shell.clone_target(cx)), Some((into.clone(), Some(into.join("样例")))));
+        cx.update_window(window, |_, window, cx| window.click("clone-go", cx)).unwrap();
+        until(cx, &shell, "the clone", |shell| !shell.is_cloning() && shell.sidebar.folders.len() == 1);
+        assert!(into.join("样例/.git").is_dir() && into.join("样例/README.md").is_file());
+        assert_eq!(shell.update(cx, |shell, _| shell.sidebar.folders[0].path.clone()), into.join("样例").to_string_lossy());
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
