@@ -30,6 +30,7 @@ use gpui_kit::*;
 use crate::agents::{AgentsView, Progress};
 use crate::changes::ChangesView;
 use crate::files::FilesView;
+use crate::details::DetailsView;
 use crate::gitlog::LogView;
 use crate::fonts::{self, FontsView};
 use crate::keys;
@@ -151,6 +152,7 @@ pub enum Side {
     Changes,
     Files,
     Log,
+    Details,
 }
 
 /// One line of the sidebar.
@@ -248,6 +250,7 @@ pub struct Shell {
     changes: Option<Entity<ChangesView>>,
     files: Option<Entity<FilesView>>,
     log: Option<Entity<LogView>>,
+    details: Option<Entity<DetailsView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
     /// front, and whether the panel is shown.
@@ -385,6 +388,7 @@ impl Shell {
             changes: None,
             files: None,
             log: None,
+            details: None,
             side: None,
             terminals: Vec::new(),
             front_terminal: 0,
@@ -700,6 +704,7 @@ impl Shell {
             Side::Changes => self.toggle_changes(cx),
             Side::Files => self.toggle_files(cx),
             Side::Log => self.toggle_log(cx),
+            Side::Details => self.toggle_details(cx),
         }
     }
 
@@ -1029,6 +1034,7 @@ impl Shell {
             line(self.t("Folder.auxPanel.tabs.changes"), None, Go::Side(Side::Changes)),
             line(self.t("Folder.auxPanel.tabs.files"), None, Go::Side(Side::Files)),
             line(self.t("Folder.auxPanel.tabs.commits"), None, Go::Side(Side::Log)),
+            line(self.t("Folder.sessionDetails.menuLabel"), None, Go::Side(Side::Details)),
             line(self.t("Folder.conversationCard.importLocalSessions"), None, Go::Import),
         ]);
         let folders = self
@@ -1073,6 +1079,7 @@ impl Shell {
                         Side::Changes => self.toggle_changes(cx),
                         Side::Files => self.toggle_files(cx),
                         Side::Log => self.toggle_log(cx),
+                        Side::Details => self.toggle_details(cx),
                     }
                 }
             }
@@ -1686,6 +1693,46 @@ impl Shell {
         self.log.clone().filter(|_| self.side == Some(Side::Log))
     }
 
+    /// Show or hide what is known about the conversation in front.
+    pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        self.side = (self.side != Some(Side::Details)).then_some(Side::Details);
+        self.last_side = Side::Details;
+        if self.side.is_some() && self.details.is_none() {
+            let Some(core) = self.core.clone() else { return };
+            let catalog = self.catalog.clone();
+            self.details = Some(cx.new(|_| DetailsView::new(core, catalog)));
+        }
+        self.sync_side(true, cx);
+        cx.notify();
+    }
+
+    pub fn details_panel(&self) -> Option<Entity<DetailsView>> {
+        self.details.clone().filter(|_| self.side == Some(Side::Details))
+    }
+
+    /// The conversation in front as the details panel shows it: its row,
+    /// and its folder's.
+    fn front_shown(&self) -> Option<crate::details::Shown> {
+        let tab = self.tabs.active_tab()?;
+        let row = self.sidebar.conversations.iter().find(|row| Some(row.id) == tab.spec.conversation_id)?;
+        let folder = self.sidebar.folders.iter().find(|folder| folder.id == row.folder_id);
+        Some(crate::details::Shown {
+            id: row.id,
+            title: row.title.clone(),
+            external_id: row.external_id.clone(),
+            agent: row.agent_type.to_string(),
+            model: row.model.clone(),
+            status: row.status.to_string(),
+            branch: row.git_branch.clone(),
+            folder: folder.map(|folder| folder.alias.clone().unwrap_or_else(|| folder.name.clone())).unwrap_or_default(),
+            path: folder.map(|folder| folder.path.clone()).unwrap_or_default(),
+            parent: row.parent_id,
+            messages: row.message_count,
+            created: Some(row.created_at),
+            updated: Some(row.updated_at),
+        })
+    }
+
     /// Point the panel that is shown at the folder in front, and have it
     /// look again when `refresh` says something may have changed there. The
     /// one that is not shown is left as it is until it is shown.
@@ -1722,6 +1769,11 @@ impl Shell {
                         panel.refresh(cx);
                     }
                 });
+            }
+            Some(Side::Details) => {
+                let Some(panel) = self.details.clone() else { return };
+                let shown = self.front_shown();
+                panel.update(cx, |panel, cx| panel.set(shown, refresh, cx));
             }
             None => {}
         }
@@ -1992,6 +2044,7 @@ impl Shell {
             DevCommand::FileEdit => "file-edit",
             DevCommand::FileRender => "file-render",
             DevCommand::Log => "log",
+            DevCommand::Details => "details",
             DevCommand::Commit { .. } => "commit",
             DevCommand::File(_) => "file",
             DevCommand::OpenFolder(_) => "open-folder",
@@ -2143,6 +2196,7 @@ impl Shell {
                 }
             }),
             DevCommand::Log => self.toggle_log(cx),
+            DevCommand::Details => self.toggle_details(cx),
             DevCommand::Commit { index, file } => {
                 if let Some(panel) = self.log_panel() {
                     panel.update(cx, |panel, cx| match file.and_then(|file| panel.files().get(file).map(|file| file.path.clone())) {
@@ -2206,6 +2260,10 @@ impl Shell {
                 let title = row.title.clone();
                 view.update(cx, |view, cx| view.set_title(title, cx));
             }
+        }
+        // What the details panel shows of the row in front may have changed.
+        if self.side == Some(Side::Details) {
+            self.sync_side(false, cx);
         }
         tracing::info!(
             "[native] sidebar folders={} conversations={} rows={}",
@@ -2294,6 +2352,10 @@ impl Shell {
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
             }
             if let Some(panel) = &self.log {
+                let catalog = self.catalog.clone();
+                panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
+            }
+            if let Some(panel) = &self.details {
                 let catalog = self.catalog.clone();
                 panel.update(cx, |panel, cx| panel.set_catalog(catalog, cx));
             }
@@ -2962,6 +3024,16 @@ impl Shell {
                 ),
             )
             .child(
+                div().id("details-toggle").test_support().child(
+                    Button::new("details-toggle-button")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.side == Some(Side::Details))
+                        .label(self.t("Folder.sessionDetails.menuLabel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
+                ),
+            )
+            .child(
                 div().id("terminal-toggle").test_support().child(
                     Button::new("terminal-toggle-button")
                         .ghost()
@@ -2988,6 +3060,7 @@ impl Render for Shell {
             Some(Side::Changes) => self.changes.clone().map(Into::into),
             Some(Side::Files) => self.files.clone().map(Into::into),
             Some(Side::Log) => self.log.clone().map(Into::into),
+            Some(Side::Details) => self.details.clone().map(Into::into),
             None => None,
         };
         let page = match side {
@@ -4037,6 +4110,78 @@ mod tests {
         assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), None);
         shell.update(cx, |shell, cx| shell.toggle_side_panel(cx));
         assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), Some(Side::Log));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// The details panel: what the row of the conversation in front says,
+    /// following the tab in front and the row as it changes, and a field's
+    /// value copied by clicking it.
+    #[gpui_kit::test]
+    fn the_details_panel_shows_the_conversation_in_front(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let work = dir.path().join("工作");
+        std::fs::create_dir_all(&work).unwrap();
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, work.to_str().unwrap()).await.unwrap().id;
+            let mut ids = Vec::new();
+            for title in ["甲", "乙"] {
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 2);
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[0], cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("details-toggle", cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| shell.side_panel()), Some(Side::Details));
+        let panel = shell.update(cx, |shell, _| shell.details_panel()).expect("the panel");
+        let field = |cx: &mut TestAppContext, name: &str| panel.update(cx, |panel, _| panel.fields().into_iter().find(|(field, _)| *field == name).map(|(_, value)| value));
+        let settle = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&crate::details::DetailsView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !panel.update(cx, |panel, _| done(panel)) {
+                assert!(Instant::now() < deadline, "waiting for {what}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(cx, "the conversation", &|panel| panel.shown().is_some_and(|shown| shown.id == ids[0]) && !panel.is_loading());
+        assert_eq!(field(cx, "fieldTitle").as_deref(), Some("甲"));
+        assert_eq!(field(cx, "sessionId"), Some(ids[0].to_string()));
+        assert_eq!(field(cx, "agent").as_deref(), Some("Claude Code"));
+        assert_eq!(field(cx, "folder").as_deref(), Some("工作"));
+        assert_eq!(field(cx, "folderPath"), work.to_str().map(str::to_string));
+        assert_eq!(field(cx, "externalId"), None, "it has no session yet: the field is left out");
+        // No session file: nothing is known of what it cost, and that is not a failure.
+        assert_eq!(panel.update(cx, |panel, _| (panel.totals(), panel.cost_fields().len())), (None, 0));
+
+        // A field's value is copied by clicking its line: the path is the ninth of those shown here.
+        let at = panel.update(cx, |panel, _| panel.fields().iter().position(|(field, _)| *field == "folderPath")).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("detail", at), cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())), work.to_str().map(str::to_string));
+
+        // The row changes, and what is shown of it; another tab comes to the front, and its row is shown.
+        shell.update(cx, |shell, cx| shell.set_conversation_done(ids[0], true, cx));
+        settle(cx, "the status", &|panel| panel.shown().is_some_and(|shown| shown.status == "completed"));
+        assert_eq!(field(cx, "status").as_deref(), Some("已完成"));
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        settle(cx, "the other conversation", &|panel| panel.shown().is_some_and(|shown| shown.id == ids[1]));
+        assert_eq!(field(cx, "fieldTitle").as_deref(), Some("乙"));
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

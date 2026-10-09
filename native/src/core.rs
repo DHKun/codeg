@@ -535,6 +535,22 @@ impl Core {
         Ok(detail.turns)
     }
 
+    /// What a stored conversation has cost, as the core adds it up from the
+    /// agent's own record of the session. `None` where the agent keeps no count.
+    pub async fn conversation_totals(&self, id: i32) -> Result<Option<crate::details::Totals>, String> {
+        let (detail, _) = codeg_lib::commands::conversations::get_folder_conversation_core(&self.state.db.conn, id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(detail.session_stats.map(|stats| crate::details::Totals {
+            tokens: stats.total_usage.map(|usage| {
+                [usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens]
+            }),
+            total: stats.total_tokens,
+            took_ms: stats.total_duration_ms,
+            context: stats.context_window_used_tokens.zip(stats.context_window_max_tokens),
+        }))
+    }
+
     /// Bring in every session the installed agents have on disk that is not
     /// in the database yet. Reads the agents' files; writes only our database.
     pub async fn import_local_sessions(&self) -> Result<ImportSummary, String> {

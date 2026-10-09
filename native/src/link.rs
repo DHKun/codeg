@@ -101,6 +101,8 @@ pub enum DevCommand {
     TerminalSelect { row: usize, from: usize, to: usize },
     /// Show or hide the commits of the front conversation's folder.
     Log,
+    /// Show or hide what is known about the conversation in front.
+    Details,
     /// In that panel: click the commit at this place, or, with a file
     /// named by its place, that file of the commit that is open.
     Commit { index: usize, file: Option<usize> },
@@ -173,6 +175,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
             to: value("to")?.parse().ok()?,
         }),
         "log" => Some(DevCommand::Log),
+        "details" => Some(DevCommand::Details),
         "commit" => Some(DevCommand::Commit {
             index: value("index").and_then(|index| index.parse().ok()).unwrap_or(0),
             file: value("file").and_then(|file| file.parse().ok()),

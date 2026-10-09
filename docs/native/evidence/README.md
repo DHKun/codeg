@@ -58,6 +58,7 @@
 | `1b-terminal-selected.png` | 终端里选中了一行（离屏窗口里截的，在 `offscreen/phase4/`）：`ls` 输出的第二行底色变蓝 |
 | `5k-picture.png` | 工具调用带回来的图片（离屏窗口里截的，在 `offscreen/phase3/`）：「Image generation」卡片下面是一张带格子的渐变图。`6-reopened.png` 是重新打开后从历史里读出来的同一张 |
 | `5i-selected.png`、`5j-quoted.png` | 选中与引用（离屏窗口里截的，在 `offscreen/phase3/`）：一条回复被选中（蓝底），输入框上方一行是选中的内容和「引用」「复制文本」；第二张是点了引用之后，输入框里是 `> 四个工具都跑完了。` |
+| `6d-details.png` | 会话详情面板（离屏窗口里截的，在 `offscreen/phase3/`）：右边列出标题、会话 ID、扩展 ID、智能体、状态、文件夹、路径（冒烟用的临时目录）、时间，下面「Token 用量」一节只有时长（假 agent 不报 token） |
 | `6c-branched.png` | 分叉之后（离屏窗口里截的，在 `offscreen/phase3/`）：标签和标题变成「[Fork] 重构登录模块」，侧栏里另有一行原名的会话，标题栏右边是「分叉会话」按钮，输入框上方一行「会话分叉成功」 |
 | `6b-connected.png` | 点「连接」之后：不发话也连上了，模型选择器是上次选的 Smart |
 | `7-not-installed.png` | 在第二个标签里选了一个哪里都没装的 agent：话先留着，给出安装按钮 |

@@ -149,7 +149,7 @@
 | 2.5 | 查看各 agent 的历史会话（15 个解析器） | `message/session-viewer-host` | `get_conversation`、`get_folder_conversation` | — | — | 进行中。Claude Code 和自定义 agent 的历史已在界面里看过；其余解析器走的是同一条路，还没逐个在界面上核对 |
 | 2.6 | 重命名、置顶、改状态、删除 | `conversations/conversation-manage-dialog` | `update_conversation_title`、`update_conversation_pinned`、`update_conversation_status`、`delete_conversation` | `conversation://changed` | — | 进行中。重命名（行内输入框）、置顶、标记为已完成或重新打开、删除（先确认）都在右键菜单里；批量操作没做 |
 | 2.7 | 会话标签：定义、着色、排序、筛选、分支标签 | `conversations/conversation-tag*`、`sidebar-tag-filter` | `list_conversation_tags` 等 7 个 | `conversation-tag://changed` | — | 未开始 |
-| 2.8 | 会话详情面板 | `conversations/conversation-detail-panel`、`session-details-content` | `acp_get_session_snapshot_by_conversation` | — | — | 未开始 |
+| 2.8 | 会话详情面板 | `conversations/conversation-detail-panel`、`session-details-content` | `acp_get_session_snapshot_by_conversation` | — | — | 完成。右侧「会话详情」面板：元信息、Token 用量、时长，点一行复制。旧版的详情是弹出层，这里放在侧面板里 |
 | 2.9 | 子会话（委托产生的） | `message/sub-agent-session-dialog`、`subagent-session-button` | `list_child_conversations` | — | — | 进行中。子会话不进列表，从父会话里子 agent 的卡片打开成普通标签页。侧栏里展开子会话的做法没做 |
 | 2.10 | 无文件夹的纯聊天会话 | `chat/` | `create_chat_conversation`、`create_chat_dir` | — | — | 未开始 |
 
@@ -162,7 +162,7 @@
 | 3.3 | 多文件夹工作区（文件夹链接） | `layout/workspace-folder-dialog` | `list_folder_links` 等 6 个 | `folder://links-changed` | — | 未开始 |
 | 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；拖动排序、右键菜单（关闭、关闭其它、关闭所有）、重新打开关掉的标签；没有固定；快捷键见 3.9 |
 | 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 未开始 |
-| 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 进行中。右侧面板有「变更」「文件」「提交」三项，共用位置；会话详情没做 |
+| 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 完成。右侧面板有「变更」「文件」「提交」「会话详情」四项，共用位置 |
 | 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 进行中。`Ctrl+P` 弹出：快捷操作、会话（按标题）、在某文件夹新建会话、当前文件夹的文件；回车执行。按 agent 筛选、搜会话内容没做 |
 | 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。自定义键位没做 |

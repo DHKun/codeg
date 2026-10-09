@@ -10,6 +10,7 @@ pub mod attach;
 pub mod changes;
 pub mod conversation;
 pub mod core;
+pub mod details;
 pub mod files;
 pub mod fonts;
 pub mod gitlog;
