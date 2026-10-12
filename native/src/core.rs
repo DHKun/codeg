@@ -1507,16 +1507,19 @@ impl Core {
     /// Say which agents have a server: it is written into the files of
     /// those named and taken out of the others'.
     pub async fn mcp_set_apps(&self, id: String, apps: Vec<String>) -> Result<(), String> {
+        self.may_touch_agent_files()?;
         codeg_lib::commands::mcp::mcp_set_server_apps(id, mcp_apps(apps)?).await.map(drop).map_err(words!())
     }
 
     /// Write a server into the files of the agents named, as given.
     pub async fn mcp_upsert(&self, id: String, spec: serde_json::Value, apps: Vec<String>) -> Result<(), String> {
+        self.may_touch_agent_files()?;
         codeg_lib::commands::mcp::mcp_upsert_local_server(id, spec, mcp_apps(apps)?).await.map(drop).map_err(words!())
     }
 
     /// Take a server out of every agent's file.
     pub async fn mcp_remove(&self, id: String) -> Result<(), String> {
+        self.may_touch_agent_files()?;
         codeg_lib::commands::mcp::mcp_remove_server(id, None).await.map(drop).map_err(words!())
     }
 
@@ -2072,7 +2075,8 @@ impl Core {
     // ---- the agents' skills ------------------------------------------------------
 
     /// Let this core read and write the built-in agents' own files (their
-    /// skills, under the home directory) although it may not start them.
+    /// skills, and the MCP servers in their configuration, under the home
+    /// directory) although it may not start them.
     ///
     /// For a test that has made the home directory its own: there the
     /// agents' directories are the test's, and there is something to be
@@ -2622,5 +2626,26 @@ mod tests {
         assert_eq!(later.try_recv().expect("to the later taker too").channel, native_api::LANGUAGE_SETTINGS_UPDATED_EVENT);
         // One who comes after the change does not hear of it.
         assert!(core.take_events().expect("a third").try_recv().is_err());
+    }
+
+    /// A core that has been told nothing keeps out of what is the
+    /// machine's: it reads and writes none of the agents' own files, and
+    /// finds no `bsk`. (This test runs in the developer's real home, which
+    /// is the point: every call here is refused before it looks anywhere.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_core_told_nothing_keeps_out_of_the_agents_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::boot(dir.path().to_path_buf()).await.expect("the core boots");
+        let refused = "this run does not look into the agents' own directories";
+        let (agent, scope) = (AgentType::ClaudeCode, SkillScope::Global);
+        assert_eq!(core.agent_skills(agent, None).await.err().as_deref(), Some(refused));
+        assert_eq!(core.read_agent_skill(agent, scope, "anything".into(), None).await.err().as_deref(), Some(refused));
+        assert_eq!(core.save_agent_skill(agent, scope, "codeg-native-test".into(), "# no".into(), None).await.err().as_deref(), Some(refused));
+        assert_eq!(core.delete_agent_skill(agent, scope, "anything".into(), None).await.err().as_deref(), Some(refused));
+        assert_eq!(core.mcp_upsert("codeg-native-test".into(), serde_json::json!({ "command": "true" }), vec!["claude".into()]).await.err().as_deref(), Some(refused));
+        assert_eq!(core.mcp_set_apps("codeg-native-test".into(), Vec::new()).await.err().as_deref(), Some(refused));
+        assert_eq!(core.mcp_remove("codeg-native-test".into()).await.err().as_deref(), Some(refused));
+        assert_eq!(core.browser_tool(), None);
+        assert!(core.run_browser_tool(&["--version"], std::time::Duration::from_secs(1)).await.is_err());
     }
 }
