@@ -64,7 +64,13 @@ serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
 # The icon in the desktop's tray (the StatusNotifierItem protocol KDE and
 # others speak), over the session bus, without GTK.
-ksni = "0.3"
+#
+# Not with its default features: those put the bus library (`zbus`) on
+# tokio, and cargo builds one `zbus` for everything in the program. The
+# toolkit talks to the desktop's portals through that same library from
+# threads of its own, where there is no tokio, and panics on its first
+# call. `check-core.sh` holds this (its `native-deps` step).
+ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 # Reads the application's icon for that tray (the version the toolkit
 # already has in the lock file, with only the one format).
 image = { version = "0.25", default-features = false, features = ["png"] }

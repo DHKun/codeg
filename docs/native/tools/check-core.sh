@@ -39,6 +39,7 @@ DESKTOP_STEPS=(
 )
 # Run in native/ (the other steps run in src-tauri/).
 NATIVE_STEPS=(
+  "native-deps|../docs/native/tools/check-deps.sh"
   "native-test|cargo test"
   "native-clippy|cargo clippy --all-targets -- -D warnings"
 )

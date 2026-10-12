@@ -105,31 +105,25 @@ fn pixmap() -> Vec<ksni::Icon> {
 /// The item in the tray, for as long as this is held.
 pub struct Tray {
     handle: ksni::Handle<Item>,
-    runtime: tokio::runtime::Handle,
 }
 
 impl Tray {
     /// Put the item in the tray. `open` and `quit` are the words of its
     /// menu. Fails where the desktop has no tray to put it in.
-    pub async fn start(open: String, quit: String, asked: smol::channel::Sender<Asked>, runtime: tokio::runtime::Handle) -> Result<Tray, String> {
+    ///
+    /// The item is served from a thread of the tray library's own, so this
+    /// can be awaited from wherever it is called.
+    pub async fn start(open: String, quit: String, asked: smol::channel::Sender<Asked>) -> Result<Tray, String> {
         use ksni::TrayMethods as _;
         let item = Item { asked, open, quit, pixmap: pixmap() };
-        let spawned = runtime.spawn(async move { item.spawn().await });
-        match spawned.await {
-            Ok(Ok(handle)) => Ok(Tray { handle, runtime }),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(error) => Err(error.to_string()),
-        }
+        item.spawn().await.map(|handle| Tray { handle }).map_err(|error| error.to_string())
     }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // Taken out of the tray; nobody waits for that to be done.
-        let gone = self.handle.shutdown();
-        self.runtime.spawn(async move {
-            gone.await;
-        });
+        // Told to leave the tray; nobody waits for that to be done.
+        drop(self.handle.shutdown());
     }
 }
 

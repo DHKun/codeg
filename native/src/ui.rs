@@ -5156,7 +5156,7 @@ fn set_close_to_tray(stay: bool, open: String, quit: String, cx: &mut App) {
     if !main.launch.keep_window {
         return;
     }
-    let (asked, runtime, up) = (main.asked.clone(), main.runtime.clone(), main.tray.is_some());
+    let (asked, up) = (main.asked.clone(), main.tray.is_some());
     let main = cx.global_mut::<Main>();
     main.stay = stay;
     if !stay {
@@ -5167,7 +5167,7 @@ fn set_close_to_tray(stay: bool, open: String, quit: String, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx| {
-        let started = crate::tray::Tray::start(open, quit, asked, runtime).await;
+        let started = crate::tray::Tray::start(open, quit, asked).await;
         cx.update(|cx| {
             let up = started.is_ok();
             match &started {
