@@ -663,7 +663,7 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(shell.update(cx, |shell, _| shell.autostart()), (false, true));
     press(cx, "autostart-toggle");
     assert_eq!(shell.update(cx, |shell, _| shell.autostart()), (true, true));
-    assert!(std::fs::read_to_string(&entry).unwrap().contains("\nExec=\"/opt/somewhere/codeg\"\n"));
+    assert!(std::fs::read_to_string(&entry).unwrap().contains("\nExec=/opt/somewhere/codeg\n"));
     press(cx, "autostart-toggle");
     assert_eq!(shell.update(cx, |shell, _| shell.autostart()), (false, true));
     assert!(!entry.exists());

@@ -135,6 +135,15 @@ for size in 32 64 128 256 512; do
     esac
     run install -D -m 644 "$repo/src-tauri/icons/$source" "$icons/${size}x${size}/apps/codeg-native.png"
 done
+# The launcher as an `Exec` line takes it: bare when its path is plain,
+# quoted only when it has to be. Quoting is always allowed, but not every
+# tool reads it: `xdg-mime query default` takes the quotes for part of the
+# name, finds no such program, and passes the entry over.
+if [[ "$launcher" =~ ^[A-Za-z0-9_./+@:-]+$ ]]; then
+    exec_launcher="$launcher"
+else
+    exec_launcher="\"$launcher\""
+fi
 if (( dry )); then
     echo "would write: $entry"
 else
@@ -145,7 +154,7 @@ Type=Application
 Name=Codeg
 GenericName=Agent workbench
 Comment=Coding agents in one window
-Exec="$launcher" %u
+Exec=$exec_launcher %u
 Icon=codeg-native
 Terminal=false
 Categories=Development;
