@@ -827,6 +827,7 @@ impl ChangesView {
                             }
                         }));
                         this.asking = Some((what, form));
+                        tracing::info!("[native] credentials asked for");
                         cx.notify();
                     });
                 });

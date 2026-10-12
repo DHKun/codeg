@@ -78,6 +78,7 @@ window with `codeg://dev/…` links (native/src/link.rs).
 from __future__ import annotations
 
 import contextlib
+import http.server
 import json
 import os
 import re
@@ -88,6 +89,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import zlib
@@ -949,6 +951,20 @@ def check_terminal() -> dict:
     return result
 
 
+class Refusing(http.server.BaseHTTPRequestHandler):
+    """A git server that hands nothing to anyone: whatever is asked of it,
+    it wants to know who is asking."""
+
+    def do_GET(self):
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="smoke"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
 def check_changes() -> dict:
     """The changes panel beside a conversation, against a scratch
     repository with one file changed and one added."""
@@ -1000,6 +1016,22 @@ def check_changes() -> dict:
     run.screenshot("4-log.png", shots)
     result = {"commits": run.number(r"\[native\] log commits=(\d+)"),
               "children": len(sh(["pgrep", "-P", str(run.proc.pid)]).split()), "memory_mb": run.memory_mb()}
+    # A server that wants to know who is asking (it refuses everyone): a
+    # fetch from it is not a failure but a form, in the panel.
+    refuser = http.server.HTTPServer(("127.0.0.1", 0), Refusing)
+    threading.Thread(target=refuser.serve_forever, daemon=True).start()
+    git("remote", "set-url", "origin", f"http://127.0.0.1:{refuser.server_address[1]}/demo/demo.git")
+    git("remote", "remove", "backup")
+    # The commits are put away, and the panel of changes is shown again.
+    run.link("codeg://dev/log")
+    time.sleep(0.5)
+    run.link("codeg://dev/changes")
+    time.sleep(0.8)
+    run.link("codeg://dev/fetch")
+    result["asked_for_credentials"] = run.wait_for("[native] credentials asked for", 10)
+    time.sleep(0.8)
+    run.screenshot("4-credentials.png", shots)
+    refuser.shutdown()
     run.stop()
     return result
 
@@ -1577,6 +1609,11 @@ CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_sta
 
 
 def main() -> int:
+    # Nothing these runs start may ask its questions on the desktop: a
+    # desktop session names a program for git and ssh to ask passwords
+    # through, which puts a dialog on the real screen and waits on it.
+    for name in ("SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_ASKPASS"):
+        os.environ.pop(name, None)
     offscreen = "--offscreen" in sys.argv[1:]
     named = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
     if not BINARY.exists():

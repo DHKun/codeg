@@ -3391,6 +3391,7 @@ impl Shell {
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
             DevCommand::Remotes => "remotes",
+            DevCommand::Fetch => "fetch",
             DevCommand::Skill { .. } => "skill",
             DevCommand::Group { .. } => "group",
             DevCommand::Automations { .. } => "automations",
@@ -3559,6 +3560,11 @@ impl Shell {
             DevCommand::Remotes => {
                 if let Some(changes) = &self.changes {
                     changes.update(cx, |changes, cx| changes.manage_remotes(true, cx));
+                }
+            }
+            DevCommand::Fetch => {
+                if let Some(changes) = &self.changes {
+                    changes.update(cx, |changes, cx| changes.fetch(cx));
                 }
             }
             DevCommand::Group { name, folder, colour } => {
