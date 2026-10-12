@@ -426,6 +426,10 @@ pub struct Shell {
     deleting: Option<i32>,
     /// The folder whose row is a box to type its alias into.
     aliasing: Option<(i32, Entity<InputState>)>,
+    /// The action a new chord is being pressed for, on the settings page.
+    recording: Option<&'static str>,
+    /// What has the keyboard while one is.
+    record_focus: FocusHandle,
     /// The groups whose folders are folded away.
     collapsed_groups: HashSet<i32>,
     /// For each row, whether it stands inside a group: such a row is set in.
@@ -625,6 +629,8 @@ impl Shell {
             renaming_since: Instant::now(),
             deleting: None,
             aliasing: None,
+            recording: None,
+            record_focus: cx.focus_handle(),
             collapsed_groups: HashSet::new(),
             inside: Vec::new(),
             naming_group: None,
@@ -707,15 +713,16 @@ impl Shell {
             let task = settings.spawn({
                 let core = settings.clone();
                 async move {
-                    let notifications = (core.notifications_enabled().await, core.close_to_tray().await, core.diff_side_by_side().await);
+                    let notifications = (core.notifications_enabled().await, core.close_to_tray().await, (core.diff_side_by_side().await, core.shortcuts().await));
                     (core.language_settings().await, core.appearance().await, core.fonts().await, core.opened_tabs().await, notifications)
                 }
             });
-            if let Ok((language, appearance, chosen, (tabs, version), (notifications, stay, side_by_side))) = task.await {
+            if let Ok((language, appearance, chosen, (tabs, version), (notifications, stay, (side_by_side, chords)))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.notifications_on = notifications;
                     this.close_to_tray = stay;
                     crate::diff::SideBySide::set(side_by_side, cx);
+                    keys::apply(chords, cx);
                     this.apply_language(language, window, cx);
                     // In the words of the language just read.
                     this.apply_close_to_tray(cx);
@@ -2118,6 +2125,78 @@ impl Shell {
         self.aliasing = None;
         let alias = Some(alias.trim().to_string()).filter(|alias| !alias.is_empty());
         self.change(cx, move |core| async move { core.set_folder_alias(folder, alias).await });
+        cx.notify();
+    }
+
+    // ---- the keys ----------------------------------------------------------
+
+    /// The action a new chord is being pressed for, if one is.
+    pub fn recording(&self) -> Option<&'static str> {
+        self.recording
+    }
+
+    /// Wait for a chord for the action `id`: the next one pressed is its.
+    /// Asked again for the same action, the waiting is given up.
+    pub fn record_shortcut(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording == Some(id) {
+            self.recording = None;
+        } else {
+            self.recording = Some(id);
+            window.focus(&self.record_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// A key came down while a chord was waited for: Escape gives up; a
+    /// chord that is free is the action's from now on; one that is not is
+    /// said to be taken, or unfit, and the waiting goes on.
+    fn key_recorded(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let Some(id) = self.recording else { return };
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.recording = None;
+            cx.notify();
+            return;
+        }
+        let chosen = keys::chosen(cx);
+        match keys::free_for(id, &keystroke.unparse(), &chosen) {
+            Ok(chord) => {
+                self.recording = None;
+                self.set_shortcut(id, Some(chord), cx);
+            }
+            Err(keys::Taken::Unfit) => self.say(Said::Failed, self.t("ShortcutSettings.toasts.invalid"), cx),
+            Err(keys::Taken::By(name)) => {
+                let said = self.catalog.tf("ShortcutSettings.toasts.conflict", &[("title", self.t(name).as_ref().into())]);
+                self.say(Said::Failed, said, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Give an action a chord in place of what it has, or with `None` its
+    /// defaults back; bound at once, and stored.
+    pub fn set_shortcut(&mut self, id: &'static str, chord: Option<String>, cx: &mut Context<Self>) {
+        let mut chosen = keys::chosen(cx);
+        let word = if chord.is_some() { "ShortcutSettings.toasts.updated" } else { "ShortcutSettings.toasts.reset" };
+        match chord {
+            Some(chord) => chosen.insert(id.to_string(), vec![chord]),
+            None => chosen.remove(id),
+        };
+        self.store_shortcuts(chosen, word, cx);
+    }
+
+    /// Every action back to the chords it came with.
+    pub fn reset_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.store_shortcuts(keys::Chosen::new(), "ShortcutSettings.toasts.reset", cx);
+    }
+
+    fn store_shortcuts(&mut self, chosen: keys::Chosen, word: &'static str, cx: &mut Context<Self>) {
+        keys::apply(chosen.clone(), cx);
+        if let Some(core) = self.core.clone() {
+            let stored = core.clone();
+            drop(core.in_order(async move { stored.set_shortcuts(&chosen).await }));
+        }
+        self.say(Said::Done, self.t(word), cx);
         cx.notify();
     }
 
@@ -5190,27 +5269,79 @@ impl Shell {
             Section::Logs => page.children(self.logs_view.clone().map(|view| div().max_w(px(980.)).child(view))),
             Section::Mcp => page.children(self.mcp_view.clone().map(|view| div().max_w(px(980.)).child(view))),
             Section::Shortcuts => {
-                let rows = keys::SHOWN.iter().map(|(name, chords)| {
+                let chosen = keys::chosen(cx);
+                let (muted, mono) = (cx.theme().muted, cx.theme().mono_font_family.clone());
+                let chip = move |chord: &str| div().flex_none().px_2().rounded_md().bg(muted).text_xs().font_family(mono.clone()).child(keys::written(chord));
+                let row = || h_flex().max_w(px(640.)).py_1().gap_3().items_center().border_b_1().border_color(cx.theme().border);
+                // The ones that can be changed: a button with the chords, which waits for another when pressed.
+                let rows: Vec<AnyElement> = keys::SHORTCUTS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, shortcut)| {
+                        let (id, waiting) = (shortcut.id, self.recording == Some(shortcut.id));
+                        let chords = keys::chords_of(shortcut, &chosen);
+                        let shown: SharedString = match (waiting, chords.is_empty()) {
+                            (true, _) => self.t("ShortcutSettings.recording"),
+                            (false, true) => self.t("ShortcutSettings.unassigned"),
+                            (false, false) => chords.iter().map(|chord| keys::written(chord)).collect::<Vec<_>>().join("  ").into(),
+                        };
+                        row()
+                            .child(div().flex_1().min_w_0().text_sm().child(self.t(shortcut.name)))
+                            .when(chosen.contains_key(id), |row| {
+                                row.child(div().id(("shortcut-reset", index)).test_support().flex_none().child(
+                                    Button::new(("shortcut-reset-button", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(self.t("ShortcutSettings.resetDefault"))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.set_shortcut(id, None, cx))),
+                                ))
+                            })
+                            .child(div().id(("shortcut-record", index)).test_support().flex_none().child(
+                                Button::new(("shortcut-record-button", index))
+                                    .xsmall()
+                                    .when(waiting, |button| button.primary())
+                                    .when(!waiting, |button| button.outline())
+                                    .label(shown)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.record_shortcut(id, window, cx))),
+                            ))
+                            .into_any_element()
+                    })
+                    .collect();
+                let fixed = keys::FIXED.iter().map(|(name, chords)| {
+                    // Nine tabs, nine chords: the first and the last say it.
+                    let shown: Vec<&str> = if chords.len() > 2 { vec![chords[0], "…", chords[chords.len() - 1]] } else { chords.to_vec() };
+                    row()
+                        .child(div().flex_1().min_w_0().text_sm().text_color(cx.theme().muted_foreground).child(self.t(name)))
+                        .children(shown.into_iter().map(|chord| if chord == "…" { div().flex_none().text_xs().child("…") } else { chip(chord) }))
+                });
+                page.child(
                     h_flex()
                         .max_w(px(640.))
-                        .py_1()
-                        .gap_3()
                         .items_center()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(div().flex_1().min_w_0().text_sm().child(self.t(name)))
-                        .children(chords.iter().map(|chord| {
-                            div()
-                                .flex_none()
-                                .px_2()
-                                .rounded_md()
-                                .bg(cx.theme().muted)
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(keys::written(chord))
-                        }))
-                });
-                page.child(section(self.t("ShortcutSettings.sectionTitle"))).child(v_flex().children(rows))
+                        .child(div().flex_1().child(section(self.t("ShortcutSettings.sectionTitle"))))
+                        .child(div().id("shortcuts-reset").test_support().flex_none().child(
+                            Button::new("shortcuts-reset-button")
+                                .ghost()
+                                .xsmall()
+                                .label(self.t("ShortcutSettings.resetDefault"))
+                                .disabled(chosen.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_shortcuts(cx))),
+                        )),
+                )
+                .child(div().max_w(px(640.)).text_xs().text_color(cx.theme().muted_foreground).child(self.t("ShortcutSettings.recordInstruction")))
+                // What has the keyboard while a chord is waited for. Only
+                // for as long as one is waited for do the chords that do
+                // things arrive here as keys: after that they do them again,
+                // the one just chosen among them.
+                .child(
+                    v_flex()
+                        .id("shortcut-recorder")
+                        .when(self.recording.is_some(), |recorder| recorder.key_context(keys::RECORDING))
+                        .track_focus(&self.record_focus)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key_recorded(&event.keystroke, cx)))
+                        .children(rows),
+                )
+                .child(v_flex().children(fixed))
             }
             Section::General => page
                 .child(section(self.t("SystemSettings.languageTitle")))
@@ -8356,6 +8487,102 @@ mod tests {
         });
         shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
         until(cx, &shell, "the chats to go", |shell| shell.rows == [Row::Folder { folder: shell.rows.iter().find_map(|row| match row { Row::Folder { folder, .. } => Some(*folder), _ => None }).unwrap_or(0), conversations: 0 }]);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// The keys can be changed on the settings page: an action's button
+    /// waits for a chord, the next one pressed is the action's (also when
+    /// that chord did something else a moment ago, which it then stops
+    /// doing here), a chord that does something else is refused by name,
+    /// one that would only be typed is refused, Escape gives up, and an
+    /// action can have its own chord back. What is chosen is stored.
+    #[gpui_kit::test]
+    fn an_action_is_given_another_chord_on_the_settings_page(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let press = |cx: &mut TestAppContext, chord: &str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(chord, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let click = |cx: &mut TestAppContext, id: (&'static str, usize)| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+        };
+        let hidden = |cx: &mut TestAppContext| shell.update(cx, |shell, _| shell.is_sidebar_hidden());
+        let at = |id: &str| super::keys::SHORTCUTS.iter().position(|shortcut| shortcut.id == id).unwrap();
+        let chosen = |cx: &mut TestAppContext| cx.update(|cx| super::keys::chosen(cx));
+        let failures = |cx: &mut TestAppContext| shell.update(cx, |shell, _| shell.said().into_iter().filter(|(kind, _)| *kind == Said::Failed).map(|(_, said)| said).collect::<Vec<_>>());
+
+        // As it comes: Ctrl+B puts the list away and brings it back.
+        press(cx, "ctrl-b");
+        assert!(hidden(cx));
+        press(cx, "ctrl-b");
+        assert!(!hidden(cx));
+
+        shell.update(cx, |shell, cx| shell.show_settings(super::Section::Shortcuts, cx));
+        // The sidebar's button waits; a chord that would only be typed is refused, and it goes on waiting.
+        click(cx, ("shortcut-record", at("toggle_sidebar")));
+        assert_eq!(shell.update(cx, |shell, _| shell.recording()), Some("toggle_sidebar"));
+        press(cx, "g");
+        assert_eq!(failures(cx), ["快捷键无效，请重试"]);
+        assert_eq!(shell.update(cx, |shell, _| shell.recording()), Some("toggle_sidebar"));
+        // One that does something else: refused by the name of what it does.
+        // It arrives as a key here: the settings page is not left for a new conversation.
+        press(cx, "ctrl-t");
+        assert_eq!(failures(cx).last().map(String::as_str), Some("快捷键已被「新建会话」占用"));
+        assert!(shell.update(cx, |shell, _| shell.page == Page::Settings && shell.tabs.is_empty()));
+        // A free one: the action's from now on, and the old one no longer.
+        press(cx, "ctrl-alt-b");
+        assert_eq!(shell.update(cx, |shell, _| shell.recording()), None);
+        assert_eq!(chosen(cx).get("toggle_sidebar").map(Vec::as_slice), Some(["ctrl-alt-b".to_string()].as_slice()));
+        press(cx, "ctrl-b");
+        assert!(!hidden(cx), "the old chord does nothing");
+        press(cx, "ctrl-alt-b");
+        assert!(hidden(cx));
+        press(cx, "ctrl-alt-b");
+        assert!(!hidden(cx));
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert_eq!(runtime.block_on(core.shortcuts()), chosen(cx));
+
+        // The chord the sidebar gave up is free for another; the one it has now is not.
+        click(cx, ("shortcut-record", at("toggle_search")));
+        press(cx, "ctrl-alt-b");
+        assert_eq!(failures(cx).last().map(String::as_str), Some("快捷键已被「切换左侧边栏」占用"));
+        // Escape gives up, and nothing has changed.
+        press(cx, "escape");
+        assert_eq!(shell.update(cx, |shell, _| shell.recording()), None);
+        assert_eq!(chosen(cx).len(), 1);
+        click(cx, ("shortcut-record", at("toggle_search")));
+        press(cx, "ctrl-b");
+        assert_eq!(chosen(cx).get("toggle_search").map(Vec::as_slice), Some(["ctrl-b".to_string()].as_slice()));
+
+        // One action has its own back; then all of them.
+        click(cx, ("shortcut-reset", at("toggle_search")));
+        assert_eq!(chosen(cx).keys().cloned().collect::<Vec<_>>(), ["toggle_sidebar"]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shortcuts-reset", cx);
+        })
+        .unwrap();
+        assert!(chosen(cx).is_empty());
+        press(cx, "ctrl-alt-b");
+        assert!(!hidden(cx), "the chord that was chosen does nothing any more");
+        press(cx, "ctrl-b");
+        assert!(hidden(cx), "and the one it came with is back");
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert!(runtime.block_on(core.shortcuts()).is_empty());
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 

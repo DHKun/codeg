@@ -69,6 +69,9 @@ const APPEARANCE_MODE_KEY: &str = "appearance_mode";
 /// build keeps its own in the webview's local storage, as CSS font stacks;
 /// there is nothing of it to read from here.
 const FONTS_KEY: &str = "native_fonts";
+/// The `app_metadata` key of the chords given to actions in place of their
+/// defaults. The Tauri build keeps its own in the webview's local storage.
+const SHORTCUTS_KEY: &str = "native_shortcuts";
 /// The `app_metadata` key of whether changes are shown side by side. The
 /// Tauri build keeps the like in the webview's local storage.
 const DIFF_SIDE_BY_SIDE_KEY: &str = "native_diff_side_by_side";
@@ -2649,6 +2652,19 @@ impl Core {
     }
 
     /// The fonts the user chose. What cannot be read is no choice.
+    /// The chords the user has given actions in place of their defaults.
+    pub async fn shortcuts(&self) -> crate::keys::Chosen {
+        match app_metadata_service::get_value(&self.state.db.conn, SHORTCUTS_KEY).await {
+            Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+            _ => Default::default(),
+        }
+    }
+
+    pub async fn set_shortcuts(&self, chosen: &crate::keys::Chosen) -> Result<(), String> {
+        let raw = serde_json::to_string(chosen).map_err(|error| error.to_string())?;
+        app_metadata_service::upsert_value(&self.state.db.conn, SHORTCUTS_KEY, &raw).await.map_err(|error| error.to_string())
+    }
+
     /// Whether changes are shown side by side (else as one column).
     pub async fn diff_side_by_side(&self) -> bool {
         matches!(app_metadata_service::get_value(&self.state.db.conn, DIFF_SIDE_BY_SIDE_KEY).await, Ok(Some(stored)) if stored == "true")
