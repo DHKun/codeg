@@ -1483,7 +1483,11 @@ def check_installed() -> dict:
     shape this core wants), lists what is in it and leaves quietly. The
     directories themselves are only read, and are compared afterwards with
     what they were."""
-    if not INSTALLED.exists():
+    # What is installed, where something is: that has its companion beside
+    # it, as the user's own runs do. Before the first install, the build.
+    in_place = Path(os.environ.get("CODEG_PREFIX", Path.home() / ".local")) / "lib" / "codeg-native" / "codeg-native"
+    binary = in_place if in_place.exists() else INSTALLED
+    if not binary.exists():
         return {"error": f"{INSTALLED} is missing; run docs/native/tools/install.sh --build-only"}
     real = {"app.codeg": Path.home() / ".local" / "share" / "app.codeg", "dot-codeg": Path.home() / ".codeg"}
     lock = real["app.codeg"] / "codeg.db.lock"
@@ -1500,15 +1504,16 @@ def check_installed() -> dict:
             (scratch / name).mkdir()
     database = scratch / "app.codeg" / "codeg.db"
     counted = ("seaql_migrations", "folder", "conversation", "agent_setting")
-    result: dict = {"copied_files": {name: len(files) for name, files in before.items()}}
+    result: dict = {"binary": str(binary), "copied_files": {name: len(files) for name, files in before.items()}}
     if database.exists():
         result["rows_before"] = rows(database, counted)
 
     env = dict(os.environ, CODEG_HOME=str(scratch / "dot-codeg"), CODEG_NATIVE_DEV="1")
-    run = Run("installed", env=env, seconds=10, data=scratch / "app.codeg", binary=INSTALLED)
+    run = Run("installed", env=env, seconds=10, data=scratch / "app.codeg", binary=binary)
     result["listed"] = run.wait_for("[native] sidebar folders=", 30)
     result["sidebar"] = next((l.split("[native] ")[-1] for l in run.text().splitlines() if "[native] sidebar folders=" in l), "")
     result["first_frame_ms"] = run.number(r"first frame after (\d+) ms")
+    result["companion"] = "found" if run.wait_for("[native] companion service", 5) and "no codeg-mcp beside" not in run.text() else "missing"
     try:
         result["exit"] = run.proc.wait(25)
     except subprocess.TimeoutExpired:
