@@ -100,6 +100,9 @@ pub enum DevCommand {
     Details,
     /// In the changes panel: show the repository's remotes for managing.
     Remotes,
+    /// On the settings page's list of skills: choose the agent that goes by
+    /// this name, and the skill at this place in its list.
+    Skill { agent: Option<String>, pick: Option<usize> },
     /// The board of tasks: shown or hidden; with a title and a description,
     /// a task is made first (for the first agent offered unless one is
     /// named, in this folder); with `start`, the first still to do is started.
@@ -195,6 +198,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "log" => Some(DevCommand::Log),
         "details" => Some(DevCommand::Details),
         "remotes" => Some(DevCommand::Remotes),
+        "skill" => Some(DevCommand::Skill { agent: value("agent"), pick: value("pick").and_then(|pick| pick.parse().ok()) }),
         "tasks" => Some(DevCommand::Tasks {
             make: value("title").zip(value("prompt")),
             folder: value("folder").and_then(|folder| folder.parse().ok()),
@@ -342,6 +346,7 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/say?kind=failed&text=no"), Some(DevCommand::Say { failed: true, text: "no".into() }));
         assert_eq!(dev_command("codeg://dev/say"), None);
         assert_eq!(dev_command("codeg://dev/remotes"), Some(DevCommand::Remotes));
+        assert_eq!(dev_command("codeg://dev/skill?agent=claude_code&pick=1"), Some(DevCommand::Skill { agent: Some("claude_code".into()), pick: Some(1) }));
         assert_eq!(dev_command("codeg://dev/tasks"), Some(DevCommand::Tasks { make: None, folder: None, agent: None, start: false }));
         assert_eq!(
             dev_command("codeg://dev/tasks?title=t&prompt=do%20it&folder=2"),

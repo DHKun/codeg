@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use codeg_lib::acp::error::AcpError;
-use codeg_lib::acp::types::PromptInputBlock;
+use codeg_lib::acp::types::{AgentSkillScope as SkillScope, PromptInputBlock};
 use codeg_lib::acp::{EventEnvelope, LiveSessionSnapshot};
 use codeg_lib::app_state::AppState;
 use codeg_lib::db::service::app_metadata_service;
@@ -83,6 +83,10 @@ pub struct Core {
     /// in this core's own data directory is always allowed: a test's
     /// scripted agent is one.
     built_in_agents: std::sync::atomic::AtomicBool,
+    /// Whether the built-in agents' own files (their skills) may be read
+    /// and written through this core where the agents themselves may not
+    /// be started: see [`Core::allow_agent_files`].
+    agent_files: std::sync::atomic::AtomicBool,
     /// BrowserSkill's command, when it has been named rather than found
     /// (see [`Core::browser_tool`]).
     browser_tool: Mutex<Option<PathBuf>>,
@@ -259,6 +263,15 @@ pub struct Companion {
 }
 
 /// The name of this machine's time zone, as schedules are kept in.
+/// What the core said was wrong with a skill, without the name of the
+/// kind of error it files such things under.
+fn skill_words(error: AcpError) -> String {
+    match error {
+        AcpError::Protocol(said) => said,
+        other => other.to_string(),
+    }
+}
+
 /// Whether `path` is a file that may be run.
 fn is_program(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -644,6 +657,7 @@ impl Core {
             terminal_shells: Arc::default(),
             default_shell: Mutex::new(default_shell),
             built_in_agents: std::sync::atomic::AtomicBool::new(false),
+            agent_files: std::sync::atomic::AtomicBool::new(false),
             browser_tool: Mutex::new(None),
         }))
     }
@@ -2053,6 +2067,54 @@ impl Core {
     pub async fn git_found(&self) -> Option<(String, String)> {
         let found = native_api::detect_git(&self.state.db.conn).await.ok()?;
         found.installed.then(|| (found.version.unwrap_or_default(), found.path.unwrap_or_default()))
+    }
+
+    // ---- the agents' skills ------------------------------------------------------
+
+    /// Let this core read and write the built-in agents' own files (their
+    /// skills, under the home directory) although it may not start them.
+    ///
+    /// For a test that has made the home directory its own: there the
+    /// agents' directories are the test's, and there is something to be
+    /// tested in them. A window opened in the developer's real home never
+    /// says this, so nothing it does can reach the developer's skills. The
+    /// program itself need not say it: [`Self::allow_built_in_agents`]
+    /// covers it.
+    pub fn allow_agent_files(&self) {
+        self.agent_files.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn may_touch_agent_files(&self) -> Result<(), String> {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        match self.built_in_agents.load(relaxed) || self.agent_files.load(relaxed) {
+            true => Ok(()),
+            false => Err("this run does not look into the agents' own directories".into()),
+        }
+    }
+
+    /// The skills an agent has: its own (under the home directory), and
+    /// with `workspace` those kept in that folder for it.
+    pub async fn agent_skills(&self, agent: AgentType, workspace: Option<String>) -> Result<codeg_lib::acp::types::AgentSkillsListResult, String> {
+        self.may_touch_agent_files()?;
+        codeg_lib::commands::acp::acp_list_agent_skills(agent, workspace).await.map_err(skill_words)
+    }
+
+    /// A skill's text.
+    pub async fn read_agent_skill(&self, agent: AgentType, scope: SkillScope, id: String, workspace: Option<String>) -> Result<codeg_lib::acp::types::AgentSkillContent, String> {
+        self.may_touch_agent_files()?;
+        codeg_lib::commands::acp::acp_read_agent_skill(agent, scope, id, workspace).await.map_err(skill_words)
+    }
+
+    /// Write a skill's text: over the one there is, or as a new one.
+    pub async fn save_agent_skill(&self, agent: AgentType, scope: SkillScope, id: String, content: String, workspace: Option<String>) -> Result<codeg_lib::acp::types::AgentSkillItem, String> {
+        self.may_touch_agent_files()?;
+        codeg_lib::commands::acp::acp_save_agent_skill(agent, scope, id, content, workspace, None).await.map_err(skill_words)
+    }
+
+    /// Remove a skill. One that came with the agent itself is refused by the core.
+    pub async fn delete_agent_skill(&self, agent: AgentType, scope: SkillScope, id: String, workspace: Option<String>) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        codeg_lib::commands::acp::acp_delete_agent_skill(agent, scope, id, workspace).await.map_err(skill_words)
     }
 
     // ---- the browser the agents borrow -----------------------------------------

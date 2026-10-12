@@ -106,6 +106,8 @@ pub enum Section {
     /// The browser the agents borrow (BrowserSkill).
     Browser,
     Mcp,
+    /// What each agent has been taught.
+    Skills,
     QuickMessages,
     Shortcuts,
     /// Git, and the accounts git servers are signed in to.
@@ -115,11 +117,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 12] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
         Section::Mcp,
+        Section::Skills,
         Section::Collaboration,
         Section::Browser,
         Section::QuickMessages,
@@ -136,6 +139,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Agents => "agents",
             Section::Mcp => "mcp",
+            Section::Skills => "skills",
             Section::Collaboration => "collaboration",
             Section::Browser => "browser",
             Section::QuickMessages => "quick_messages",
@@ -445,6 +449,7 @@ pub struct Shell {
     quick_view: Option<Entity<crate::quick::QuickView>>,
     logs_view: Option<Entity<crate::logs::LogsView>>,
     browser_view: Option<Entity<crate::browser::BrowserView>>,
+    skills_view: Option<Entity<crate::skills::SkillsView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
@@ -618,6 +623,7 @@ impl Shell {
             quick_view: None,
             logs_view: None,
             browser_view: None,
+            skills_view: None,
             mcp_view: None,
             side: None,
             terminals: Vec::new(),
@@ -1164,10 +1170,12 @@ impl Shell {
         if self.page == Page::Settings && self.shell_setting.is_none() {
             // Making it takes the window (it has a box to type in).
             let (window, core, catalog) = (self.window, self.core.clone(), self.catalog.clone());
+            let (skilled, folders) = (self.skilled_agents(), self.folder_paths());
             cx.spawn(async move |this, cx| {
                 let Some(core) = core else { return };
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
+                    let skills_view = cx.new(|cx| crate::skills::SkillsView::new(core.clone(), catalog.clone(), skilled, folders, window, cx));
                     let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
                     let custom_view = cx.new(|cx| crate::custom::CustomAgentsView::new(core.clone(), catalog.clone(), window, cx));
                     let accounts_view = cx.new(|cx| crate::accounts::AccountsView::new(core.clone(), catalog.clone(), window, cx));
@@ -1192,6 +1200,10 @@ impl Shell {
                             mcp_view.update(cx, |view, cx| view.show(cx));
                         }
                         this.mcp_view = Some(mcp_view);
+                        if this.section == Section::Skills {
+                            skills_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.skills_view = Some(skills_view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
@@ -3125,6 +3137,7 @@ impl Shell {
             DevCommand::Font { .. } => "font",
             DevCommand::Changes => "changes",
             DevCommand::Remotes => "remotes",
+            DevCommand::Skill { .. } => "skill",
             DevCommand::Automations { .. } => "automations",
             DevCommand::Tasks { .. } => "tasks",
             DevCommand::Files => "files",
@@ -3291,6 +3304,18 @@ impl Shell {
             DevCommand::Remotes => {
                 if let Some(changes) = &self.changes {
                     changes.update(cx, |changes, cx| changes.manage_remotes(true, cx));
+                }
+            }
+            DevCommand::Skill { agent, pick } => {
+                if let Some(view) = &self.skills_view {
+                    view.update(cx, |view, cx| {
+                        if let Some(agent) = agent.and_then(|wire| view.agents().into_iter().find(|agent| agent.as_wire() == wire.as_str())) {
+                            view.choose_agent(agent, cx);
+                        }
+                        if let Some((scope, id)) = pick.and_then(|at| view.listed(cx).get(at).map(|skill| (skill.scope, skill.id.clone()))) {
+                            view.select(scope, id, cx);
+                        }
+                    });
                 }
             }
             DevCommand::Tasks { start: true, .. } => {
@@ -3823,6 +3848,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.browser_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.skills_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -4547,6 +4576,15 @@ impl Shell {
         if let (Section::Browser, Some(view)) = (section, &self.browser_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::Skills, Some(view)) = (section, &self.skills_view) {
+            // The agents that are switched on and the folders that are open
+            // may have changed since the page was made.
+            let (skilled, folders) = (self.skilled_agents(), self.folder_paths());
+            view.update(cx, |view, cx| {
+                view.set_choices(skilled, folders, cx);
+                view.show(cx);
+            });
+        }
         if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -4563,6 +4601,23 @@ impl Shell {
 
     pub fn browser_view(&self) -> Option<Entity<crate::browser::BrowserView>> {
         self.browser_view.clone()
+    }
+
+    pub fn skills_view(&self) -> Option<Entity<crate::skills::SkillsView>> {
+        self.skills_view.clone()
+    }
+
+    /// The agents whose skills the settings page offers: the ones switched
+    /// on that the application comes knowing. (Where an agent registered by
+    /// hand keeps its skills is not something the core knows.)
+    fn skilled_agents(&self) -> Vec<(AgentType, SharedString)> {
+        self.choices.iter().filter(|agent| !matches!(agent, AgentType::Custom(_))).map(|agent| (*agent, agent.to_string().into())).collect()
+    }
+
+    /// The folders that are open, by their paths, with their names.
+    fn folder_paths(&self) -> Vec<(String, SharedString)> {
+        let open = self.sidebar.folders.iter().filter(|detail| !self.sidebar.closed.contains(&detail.id));
+        open.map(|detail| (detail.path.clone(), detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into())).collect()
     }
 
     pub fn logs_view(&self) -> Option<Entity<crate::logs::LogsView>> {
@@ -4646,6 +4701,7 @@ impl Shell {
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::VersionControl => page.children(self.accounts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Browser => page.children(self.browser_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::Skills => page.children(self.skills_view.clone().map(|view| div().max_w(px(1080.)).child(view))),
             Section::System => {
                 let (on, can) = self.autostart();
                 page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))

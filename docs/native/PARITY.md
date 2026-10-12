@@ -216,7 +216,7 @@
 | 6.3 | 自定义 ACP agent 与注册表 | `settings/add-custom-agent-dialog` | `acp_list_custom_agents`、`acp_save_custom_agent`、`acp_fetch_registry_catalog`、`acp_add_registry_agent` | — | 进行中。设置页「智能体」下面的「添加自定义智能体」：手动填写（ID、名称、版本、启动方式 npx / uvx / binary、分发信息 JSON、版本查询命令、MCP 支持），编辑、移除（先确认）。从公开 ACP 注册表里挑选、图标、技能目录的声明没做 |
 | 6.4 | 模型供应商 | `settings/model-provider-settings` | `list_model_providers` 等 4 个 | — | 未开始 |
 | 6.5 | MCP：本地扫描、市场、安装、按 agent 开关 | `settings/mcp-settings` | `mcp_*` 8 个 | — | 进行中。设置页「MCP」一栏：扫描各 agent 配置里的服务器、按 agent 开关、新建、改 JSON、卸载（先确认）、读不了的配置给出警告。市场（搜索、安装）没做 |
-| 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 未开始 |
+| 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 进行中。设置页「Skills」：选智能体（内置的、已启用的），看它自己的技能或某个打开的文件夹里的技能；搜索；点开一个看元信息和 Markdown 预览；编辑保存；新建（按该智能体的模板起头，名字由核心校验）；删除（先确认）；智能体自带的技能标「系统」、只读。Codeg 自己管理的自定义技能、技能与智能体的矩阵、从智能体导入没做 |
 | 6.7 | 技能包 | `settings/skill-packs-settings` | 同 6.6 及第 12 组 | — | 未开始 |
 | 6.8 | 外观：主题、字体、自定义 CSS、背景 | `settings/appearance-settings`、`font-settings-section`、`custom-css-dialog` | `update_appearance_mode`、`background_*` | 自定义 CSS 在原生端没有对应物，需要替代方案 | 进行中。明暗主题已做；字体已做（界面、代码、终端各选字体和字号，只用系统已装的字体）。连字和换行开关、内置字体预设、自定义 CSS、背景没做 |
 | 6.9 | 通用：语言、关闭行为、通知与提示音 | `settings/general-settings`、`close-behavior-settings`、`desktop-notification-settings`、`notification-sound-settings` | `*_system_language_settings`、`*_system_close_behavior_settings`、`send_notification`、`notification_identity` | 播放提示音 | 进行中。语言（十种，立即生效并保存）、关闭按钮行为（退出或最小化到托盘）、桌面通知开关和测试通知已做。「每次询问」的关闭方式、按事件细分的通知、提示音没做 |

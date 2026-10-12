@@ -24,6 +24,12 @@
 //! run's own directory, never the keyring), a plain server's name and
 //! password are taken as given, and signing out forgets the token.
 //!
+//! The agents' skills: a run that has not said its home is its own is
+//! refused the agents' directories; after that a skill is listed, read,
+//! changed and saved, a new one needs a name the core takes, the search
+//! narrows the list, removing asks first, and a folder's own are shown
+//! apart from the agent's.
+//!
 //! The browser the agents borrow: no `bsk` of the machine's is looked for,
 //! a stand-in that is named is asked what it knows, its skill is installed
 //! and updated for an agent in this run's home, a refusal is shown in its
@@ -51,6 +57,7 @@ use codeg_native::core::Core;
 use codeg_native::custom::Kind as Custom;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
 use codeg_native::proxy::Proxy;
+use codeg_native::skills::Mode as SkillMode;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
 use common::{register_fake_agent, register_missing_agent, said, Sandbox};
 use gpui_kit::component::ActiveTheme as _;
@@ -788,6 +795,108 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(stored_token(&github.id), None);
     assert_eq!(stored_token(&plain.id).as_deref(), Some("a-password"), "the other's is untouched");
 
+    // ---- the agents' skills ---------------------------------------------------
+
+    // One that Claude Code has everywhere, and one it has in the folder only.
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+    let review = "---\nname: review\ndescription: Read a change before it lands.\n---\n\n# Review\n\nRead it twice.\n";
+    let own = home.join(".claude/skills");
+    std::fs::create_dir_all(own.join("review")).unwrap();
+    std::fs::write(own.join("review/SKILL.md"), review).unwrap();
+    let local = sandbox.workspace.join(".claude/skills");
+    std::fs::create_dir_all(local.join("house-rules")).unwrap();
+    std::fs::write(local.join("house-rules/SKILL.md"), "# House rules\n").unwrap();
+
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Skills, cx));
+    until(cx, &shell, "the skills part of the page", |shell, _| shell.skills_view().is_some());
+    let skills = shell.update(cx, |shell, _| shell.skills_view()).unwrap();
+    // The agents the application comes knowing are offered; one registered by hand is not.
+    let offered = skills.update(cx, |skills, _| skills.agents());
+    assert!(offered.contains(&AgentType::ClaudeCode) && !offered.contains(&fake), "{offered:?}");
+    let claude = offered.iter().position(|agent| *agent == AgentType::ClaudeCode).unwrap();
+    click(cx, ("skills-agent", claude));
+    // The agents' directories are not looked into by a run that has not
+    // said its home is its own: nothing is listed, and that is said.
+    until(cx, &shell, "the refusal to look", |_, cx| skills.read(cx).is_settled() && skills.read(cx).failure().is_some());
+    assert!(skills.update(cx, |skills, cx| skills.listed(cx).is_empty()));
+    core.allow_agent_files();
+    press(cx, "skills-refresh");
+    let names = |cx: &mut TestAppContext| skills.update(cx, |skills, cx| skills.listed(cx).iter().map(|skill| skill.id.clone()).collect::<Vec<_>>());
+    until(cx, &shell, "the skills", |_, cx| skills.read(cx).is_settled() && skills.read(cx).listed(cx).len() == 1);
+    assert_eq!(names(cx), ["review"]);
+    skills.update(cx, |skills, _| {
+        assert_eq!((skills.agent(), skills.supported(), skills.failure()), (Some(AgentType::ClaudeCode), Some(true), None));
+        assert_eq!(skills.directories(), [own.to_string_lossy().to_string()]);
+    });
+
+    // Chosen, it is read; changed and saved, it is on the disk.
+    click(cx, ("skill-row", 0));
+    until(cx, &shell, "the skill's text", |_, cx| skills.read(cx).content().is_some());
+    assert_eq!(skills.update(cx, |skills, _| (skills.mode(), skills.content().map(str::to_string))), (SkillMode::Reading, Some(review.to_string())));
+    press(cx, "skill-edit");
+    assert_eq!(skills.update(cx, |skills, _| skills.mode()), SkillMode::Editing);
+    let rewritten = "---\nname: review\ndescription: Read a change before it lands.\n---\n\n# Review\n\nRead it three times.\n";
+    type_into(cx, "skill-text", rewritten);
+    press(cx, "skill-save");
+    let told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| skills.read(cx).is_settled() && skills.read(cx).said().is_some());
+        skills.update(cx, |skills, _| skills.said()).unwrap()
+    };
+    assert_eq!(told(cx, "the skill to be stored"), (false, "Skill 已更新".to_string()));
+    assert_eq!(std::fs::read_to_string(own.join("review/SKILL.md")).unwrap(), rewritten);
+    assert_eq!(skills.update(cx, |skills, _| (skills.mode(), skills.content().map(str::to_string))), (SkillMode::Reading, Some(rewritten.to_string())));
+
+    // A new one: it needs a name the core takes, and starts from the catalog's example.
+    press(cx, "skills-new");
+    assert_eq!(skills.update(cx, |skills, _| skills.mode()), SkillMode::Drafting);
+    press(cx, "skill-save");
+    assert_eq!(skills.update(cx, |skills, _| skills.said()), Some((true, "Skill 名称不能为空".to_string())));
+    type_into(cx, "skill-id", "no/such");
+    press(cx, "skill-save");
+    let refused = told(cx, "the refusal of the name");
+    assert!(refused.0 && refused.1.contains("path separators"), "{refused:?}");
+    assert!(!own.join("no").exists());
+    type_into(cx, "skill-id", "release-notes");
+    press(cx, "skill-save");
+    until(cx, &shell, "the new skill", |_, cx| skills.read(cx).is_settled() && skills.read(cx).listed(cx).len() == 2);
+    assert_eq!(skills.update(cx, |skills, _| skills.said()), Some((false, "Skill 已创建".to_string())));
+    assert!(std::fs::read_to_string(own.join("release-notes/SKILL.md")).unwrap().starts_with("---\nname: example-skill\n"));
+    assert_eq!(names(cx), ["release-notes", "review"]);
+
+    // The search narrows the list.
+    type_into(cx, "skills-search", "three times");
+    assert_eq!(names(cx), Vec::<String>::new(), "the search reads names and descriptions, not the text");
+    type_into(cx, "skills-search", "lands");
+    assert_eq!(names(cx), ["review"]);
+    // (Typing nothing over what is selected leaves it there: it is deleted.)
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("skills-search", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    assert_eq!(names(cx).len(), 2);
+
+    // Removing asks first, and then the directory is gone. The new one is still the one shown.
+    press(cx, "skill-remove");
+    assert!(skills.update(cx, |skills, _| skills.asks_to_remove()));
+    cx.run_until_parked();
+    assert!(own.join("release-notes").exists(), "asking removes nothing");
+    press(cx, "skill-remove-confirm");
+    until(cx, &shell, "the skill to go", |_, cx| skills.read(cx).is_settled() && skills.read(cx).listed(cx).len() == 1);
+    assert_eq!(skills.update(cx, |skills, _| (skills.said(), skills.mode())), (Some((false, "Skill 已删除".to_string())), SkillMode::Idle));
+    assert!(!own.join("release-notes").exists() && own.join("review/SKILL.md").exists());
+
+    // Those kept in a folder: the folder that is open is looked in.
+    press(cx, "skills-scope-folder");
+    until(cx, &shell, "the folder's skills", |_, cx| skills.read(cx).is_settled() && skills.read(cx).listed(cx).len() == 1);
+    assert_eq!(names(cx), ["house-rules"]);
+    assert_eq!(skills.update(cx, |skills, _| skills.directories().to_vec()), [local.to_string_lossy().to_string()]);
+    press(cx, "skills-scope-global");
+    until(cx, &shell, "the agent's own again", |_, cx| skills.read(cx).is_settled() && skills.read(cx).listed(cx).len() == 1);
+    assert_eq!(names(cx), ["review"]);
+
     // ---- the browser the agents borrow ----------------------------------------
 
     shell.update(cx, |shell, cx| shell.show_settings(Section::Browser, cx));
@@ -803,7 +912,6 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
 
     // A stand-in is named, and looked at again: its version, and the agents
     // it knows with where each keeps its skills.
-    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     core.set_browser_tool(Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_bsk.sh")));
     press(cx, "browser-look");
