@@ -1533,6 +1533,19 @@ def check_tasks() -> dict:
     result["worktrees"] = len(git("worktree", "list").stdout.strip().splitlines())
     result["folder_untouched"] = not (repo / "task-output.txt").exists()
     result["memory_mb"] = run.memory_mb()
+    # A task that takes its time, watched while it is at work: the second
+    # task is done first, then the slow one is started, and its conversation
+    # opened. The view joins the session the engine has running.
+    make(title="慢慢数", prompt="慢慢数", folder=1, agent="custom:codeg-fake-agent")
+    time.sleep(0.5)
+    run.link("codeg://dev/tasks?start=1")
+    result["second_reviewed"] = run.wait_for("[native] tasks=3 review=2", 20)
+    run.link("codeg://dev/tasks?start=1")
+    time.sleep(2.0)
+    run.link("codeg://session/3")
+    result["joined_the_running_task"] = run.wait_for("joined=true", 8)
+    time.sleep(1.2)
+    run.screenshot("7-task-live.png", shots)
     run.stop()
     return result
 

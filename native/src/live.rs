@@ -194,8 +194,11 @@ impl Live {
                     _ => {}
                 }
             }
-            live.turn_active = true;
         }
+        // A turn is running when its prompt is still held, when something of
+        // its answer has come, or when the session says so: the last, alone,
+        // is how a turn started by something that is no prompt shows.
+        live.turn_active = snapshot.pending_user_message.is_some() || snapshot.live_message.is_some() || snapshot.status == ConnectionStatus::Prompting;
         live.permission = snapshot.pending_permission.as_ref().map(|pending| Permission {
             request_id: pending.request_id.clone(),
             title: permission_title(&pending.tool_call),

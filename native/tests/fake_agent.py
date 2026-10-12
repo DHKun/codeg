@@ -41,6 +41,9 @@ A prompt that is the application's recipe for landing an accepted task
 worktree holds is committed, the base branch taken in, and the command the
 recipe gives for the checkout run.
 
+A prompt containing "慢慢数" is the same slow turn as "slow", looked for
+before anything else for the reason below.
+
 A prompt containing "落盘" really writes a file, `task-output.txt`, into
 the directory its session works in, and says so. It is looked for before
 anything else, since it comes wrapped in whatever the application adds
@@ -185,6 +188,19 @@ def ask(method, params):
     return replies[request_id].get()
 
 
+
+def count_slowly(session, request_id):
+    """A turn that goes on for ten seconds unless it is stopped: a tick
+    every fortieth of a second."""
+    for n in range(400):
+        if cancelled.is_set():
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "cancelled"}})
+            return
+        text(session, f"tick {n} ")
+        time.sleep(0.025)
+    send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+
+
 def run_prompt(request_id, params):
     session = params["sessionId"]
     said = " ".join(block.get("text", "") for block in params.get("prompt", []) if block.get("type") == "text")
@@ -209,6 +225,11 @@ def run_prompt(request_id, params):
         text(session, f"没有合进去：{steps[-1].stderr.strip()}" if failed else f"已合并到 {base}")
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "慢慢数" in said:
+        # Looked for early, like the one below: a task's description comes
+        # wrapped in words of the application's that name other things.
+        count_slowly(session, request_id)
         return
     if "落盘" in said:
         target = os.path.join(working_dirs.get(session) or os.getcwd(), "task-output.txt")
@@ -440,13 +461,7 @@ def run_prompt(request_id, params):
         send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32000, "message": "the fake agent was told to fail"}})
         return
     if "slow" in said:
-        for n in range(400):
-            if cancelled.is_set():
-                send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "cancelled"}})
-                return
-            text(session, f"tick {n} ")
-            time.sleep(0.025)
-        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        count_slowly(session, request_id)
         return
 
     update(session, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "先写个文件。"}})

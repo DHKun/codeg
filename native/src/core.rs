@@ -838,6 +838,32 @@ impl Core {
         Ok(detail.turns)
     }
 
+    /// The turns of a stored conversation as they stand while it may be
+    /// running: with them, the id of the stored turn that holds the prompt
+    /// of the turn running now, if the core can tell which that is. What is
+    /// stored from there on is the running turn's, half-written.
+    pub async fn conversation_now(&self, id: i32) -> Result<(Vec<codeg_lib::models::message::MessageTurn>, Option<String>), String> {
+        let state = &self.state;
+        let detail = codeg_lib::commands::conversations::get_folder_conversation_with_live_core(
+            &state.db.conn,
+            &state.connection_manager,
+            &state.chat_channel_manager,
+            &state.emitter,
+            id,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok((detail.turns, detail.in_flight_user_turn_id))
+    }
+
+    /// The connection a conversation's session is on now, when it has one:
+    /// opened by a window, by a task or an automation that is at work in
+    /// it, or by an agent it was handed to.
+    pub async fn running_connection(&self, conversation: i32) -> Option<String> {
+        self.state.connection_manager.find_connection_by_conversation_id(conversation).await
+    }
+
     /// What a stored conversation has cost, as the core adds it up from the
     /// agent's own record of the session. `None` where the agent keeps no count.
     pub async fn conversation_totals(&self, id: i32) -> Result<Option<crate::details::Totals>, String> {

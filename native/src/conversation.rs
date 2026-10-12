@@ -488,18 +488,58 @@ enum Phase {
     Installing,
 }
 
-/// A session this view opened. Dropping it closes the session, so a view
-/// that goes away never leaves an agent process behind.
+/// The session a view is on. One the view opened is its own: dropping it
+/// closes the session, so a view that goes away never leaves an agent
+/// process behind. One it found running and joined (a task's, an
+/// automation's, one a window that has gone left at work) is not: it was
+/// running before the view came and goes on after it has gone.
 struct Connection {
     id: String,
     core: Arc<Core>,
+    own: bool,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        if !self.own {
+            return;
+        }
         let (core, id) = (self.core.clone(), std::mem::take(&mut self.id));
         self.core.spawn(async move { core.disconnect(&id).await });
     }
+}
+
+/// The stored turns that are not the running turn's.
+///
+/// A conversation that is at work has the turn it is in the middle of
+/// half-written in its record, and the same turn comes whole from the
+/// session itself: shown from both it would be there twice. `prompt` is
+/// what the running turn was asked, as the session holds it; `marked` is
+/// the id of the stored turn the core found that prompt in.
+///
+/// - Marked: everything from that turn on is the running turn's.
+/// - Not marked, but the last thing asked in the record is the same
+///   prompt: the same, from there.
+/// - No prompt held at all (a turn something other than a prompt began):
+///   what was last asked stays, and what follows it is the running turn's.
+/// - Otherwise the record has not got to the running turn yet: all of it stays.
+pub fn before_the_running_turn(mut turns: Vec<MessageTurn>, marked: Option<&str>, prompt: Option<&str>) -> Vec<MessageTurn> {
+    let asked = |turn: &MessageTurn| -> String {
+        let texts: Vec<&str> = turn.blocks.iter().filter_map(|block| match block { ContentBlock::Text { text } => Some(text.as_str()), _ => None }).collect();
+        texts.join("\n").trim().to_string()
+    };
+    // A user turn that only carries tool results asks nothing.
+    let last_asked = turns.iter().rposition(|turn| matches!(turn.role, TurnRole::User) && !asked(turn).is_empty());
+    let from = match (marked.and_then(|id| turns.iter().position(|turn| turn.id == id)), prompt, last_asked) {
+        (Some(at), _, _) => Some(at),
+        (None, Some(prompt), Some(at)) if asked(&turns[at]) == prompt.trim() => Some(at),
+        (None, None, Some(at)) => Some(at + 1),
+        _ => None,
+    };
+    if let Some(from) = from {
+        turns.truncate(from);
+    }
+    turns
 }
 
 enum Incoming {
@@ -795,23 +835,56 @@ impl ConversationView {
         view
     }
 
+    /// Read a stored conversation; and where its session is running now
+    /// (at work for a task, or left so by a window that has gone), join it,
+    /// so that what it does is seen as it does it.
     fn load_history(core: Arc<Core>, id: i32, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let loaded = core.spawn({
                 let core = core.clone();
-                async move { core.conversation_turns(id).await }
+                async move {
+                    // The session first, its record after: what the session
+                    // says of the running turn is what decides how much of
+                    // the record is shown.
+                    let running = match core.running_connection(id).await {
+                        Some(connection) => core.attach(&connection).await.map(|attached| (connection, attached)),
+                        None => None,
+                    };
+                    (core.conversation_now(id).await, running)
+                }
             });
-            let result = match loaded.await {
-                Ok(result) => result,
-                Err(error) => Err(error.to_string()),
+            let (result, running) = match loaded.await {
+                Ok(loaded) => loaded,
+                Err(error) => (Err(error.to_string()), None),
             };
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(turns) => {
+                    Ok((turns, marked)) => {
+                        let stored = turns.len();
+                        // A view that has opened a session of its own in the
+                        // meantime keeps that one.
+                        let running = running.filter(|_| this.connection.is_none());
+                        let turns = match &running {
+                            Some((_, attached)) => {
+                                let now = Live::from_snapshot(&attached.snapshot);
+                                let prompt = match now.items.first() {
+                                    Some(Item::User { text, .. }) => Some(text.to_string()),
+                                    _ => None,
+                                };
+                                match now.turn_active {
+                                    true => before_the_running_turn(turns, marked.as_deref(), prompt.as_deref()),
+                                    false => turns,
+                                }
+                            }
+                            None => turns,
+                        };
                         this.history = items_from_turns(&turns);
                         this.list.reset(this.history.len() + this.live.items.len());
                         this.load = Load::Ready;
-                        tracing::info!("[native] conversation {id} turns={} items={}", turns.len(), this.history.len());
+                        tracing::info!("[native] conversation {id} turns={stored} items={} joined={}", this.history.len(), running.is_some());
+                        if let Some((connection, attached)) = running {
+                            this.attached(connection, attached, false, cx);
+                        }
                     }
                     Err(error) => {
                         tracing::error!("[native] conversation {id} did not load: {error}");
@@ -1160,6 +1233,27 @@ impl ConversationView {
     }
 
     /// A turn is running, or about to: closing the view now would cut it off.
+    /// Whether the session the view is on is one it joined, not one it opened.
+    pub fn has_joined(&self) -> bool {
+        self.connection.as_ref().is_some_and(|connection| !connection.own)
+    }
+
+    /// Whether a turn is running that would end with this view: one in a
+    /// session of the view's own. A session it joined goes on without it.
+    pub fn ends_a_turn_with_it(&self) -> bool {
+        self.is_busy() && !self.has_joined()
+    }
+
+    /// Let go of the session without closing it: the turn it is in the
+    /// middle of goes on with nobody watching, and whoever opens the
+    /// conversation next joins it. For a window that closes while the
+    /// application stays.
+    pub fn leave_running(&mut self) {
+        if let Some(connection) = self.connection.as_mut().filter(|_| self.live.turn_active) {
+            connection.own = false;
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.live.turn_active || self.queued.is_some() || self.handed_over || !self.later.is_empty() || self.phase == Phase::Installing
     }
@@ -1751,7 +1845,7 @@ impl ConversationView {
                     return false;
                 }
                 match result {
-                    Ok((id, attached)) => this.attached(id, attached, cx),
+                    Ok((id, attached)) => this.attached(id, attached, true, cx),
                     Err(error) => {
                         tracing::warn!("[native] {} did not connect: {error}", this.subject.agent);
                         match error {
@@ -1782,15 +1876,17 @@ impl ConversationView {
         cx.notify();
     }
 
-    fn attached(&mut self, id: String, attached: Attached, cx: &mut Context<Self>) {
-        tracing::info!("[native] {} connected as {id}", self.subject.agent);
+    /// The view is on a session: one it opened (`own`), or one it found
+    /// running and joined.
+    fn attached(&mut self, id: String, attached: Attached, own: bool, cx: &mut Context<Self>) {
+        tracing::info!("[native] {} {} as {id}", self.subject.agent, if own { "connected" } else { "joined, running" });
         self.phase = Phase::Idle;
         // What earlier sessions of this view showed stays on screen.
         self.history.append(&mut self.live.items);
         self.stream = None;
         self.live = Live::from_snapshot(&attached.snapshot);
         self.list.reset(self.history.len() + self.live.items.len());
-        self.connection = Some(Connection { id: id.clone(), core: self.core.clone() });
+        self.connection = Some(Connection { id: id.clone(), core: self.core.clone(), own });
         self.pump(attached, cx);
 
         let core = self.core.clone();
@@ -3732,6 +3828,40 @@ mod tests {
 
     fn text(value: &str) -> ContentBlock {
         ContentBlock::Text { text: value.into() }
+    }
+
+    /// Joining a conversation that is at work: what its record holds of
+    /// the running turn is left out, since the session gives that turn
+    /// whole; what came before stays.
+    #[test]
+    fn the_record_of_the_running_turn_is_left_to_the_session() {
+        use super::before_the_running_turn;
+        let named = |id: &str, role: TurnRole, blocks: Vec<ContentBlock>| MessageTurn { id: id.into(), ..turn(role, blocks) };
+        let result = ContentBlock::ToolResult { tool_use_id: Some("c".into()), output_preview: Some("ok".into()), is_error: false, agent_stats: None, images: vec![] };
+        let record = || {
+            vec![
+                named("u1", TurnRole::User, vec![text("第一问")]),
+                named("a1", TurnRole::Assistant, vec![text("第一答")]),
+                named("u2", TurnRole::User, vec![text("  第二问\n")]),
+                named("a2", TurnRole::Assistant, vec![text("答到一半")]),
+                // Only a tool's result: part of the answer, not something asked.
+                named("u3", TurnRole::User, vec![result.clone()]),
+            ]
+        };
+        let ids = |turns: Vec<MessageTurn>| turns.into_iter().map(|turn| turn.id).collect::<Vec<_>>();
+
+        // The core marked where the running turn's prompt is stored: from there on is the session's.
+        assert_eq!(ids(before_the_running_turn(record(), Some("u2"), Some("第二问"))), ["u1", "a1"]);
+        // Not marked, but the last thing asked is the prompt the session holds.
+        assert_eq!(ids(before_the_running_turn(record(), None, Some("第二问"))), ["u1", "a1"]);
+        // The session holds a prompt the record has not got to yet: the record is all of the past.
+        assert_eq!(ids(before_the_running_turn(record(), None, Some("第三问"))).len(), 5);
+        // A turn that no prompt began: what was last asked stays, the half-written answer to it does not.
+        assert_eq!(ids(before_the_running_turn(record(), None, None)), ["u1", "a1", "u2"]);
+        // A mark that is not in the record is no mark.
+        assert_eq!(ids(before_the_running_turn(record(), Some("gone"), Some("第二问"))), ["u1", "a1"]);
+        // Nothing stored: nothing to leave out.
+        assert!(before_the_running_turn(Vec::new(), Some("u1"), Some("x")).is_empty());
     }
 
     /// A conversation as a page: its Markdown read as Markdown, in a

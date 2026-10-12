@@ -849,10 +849,24 @@ impl Shell {
     // ---- closing ------------------------------------------------------------
 
     /// How much is running that closing would end: conversations in the
-    /// middle of a turn, and terminals.
+    /// middle of a turn of their own, and terminals. Where the application
+    /// stays when its window closes, no turn ends with the window: the
+    /// sessions are left at work, to be joined again from the next one.
     pub fn running(&self, cx: &App) -> (usize, usize) {
-        let turns = self.tabs.tabs().iter().filter_map(|tab| tab.content.as_ref()).filter(|view| view.read(cx).is_busy()).count();
+        let turns = match stays_in_tray(cx) {
+            true => 0,
+            false => self.tabs.tabs().iter().filter_map(|tab| tab.content.as_ref()).filter(|view| view.read(cx).ends_a_turn_with_it()).count(),
+        };
         (turns, self.terminals.len())
+    }
+
+    /// The window is about to go while the application stays: the
+    /// conversations that are in the middle of a turn let go of their
+    /// sessions without closing them.
+    fn leave_turns_running(&mut self, cx: &mut Context<Self>) {
+        for view in self.tabs.tabs().iter().filter_map(|tab| tab.content.clone()) {
+            view.update(cx, |view, _| view.leave_running());
+        }
     }
 
     /// Whether the window may close now. With nothing running, yes. With
@@ -860,6 +874,11 @@ impl Shell {
     pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
         let running = self.running(cx);
         if running == (0, 0) {
+            // Nothing to ask about. Where the application stays, the turns
+            // that are running stay with it.
+            if stays_in_tray(cx) {
+                self.leave_turns_running(cx);
+            }
             return true;
         }
         self.closing_with = Some(running);
@@ -877,7 +896,9 @@ impl Shell {
         self.closing_with = None;
         if close {
             if stays_in_tray(cx) {
-                // The window goes, and what was running in it; the application stays.
+                // The window goes and its terminals with it; the application
+                // stays, and so do the turns that are running.
+                self.leave_turns_running(cx);
                 // A terminal's shell is ended by being told to, not by its view going.
                 for terminal in self.terminals.drain(..) {
                     terminal.update(cx, |terminal, _| terminal.end());
@@ -1375,7 +1396,8 @@ impl Shell {
     /// Close a tab, and with it its session. A tab with a turn running
     /// asks first: the first call only arms it, the second closes.
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        let busy = self.tabs.tabs().get(index).and_then(|tab| tab.content.as_ref()).is_some_and(|view| view.read(cx).is_busy());
+        // (A session the tab only joined goes on without it: nothing to ask.)
+        let busy = self.tabs.tabs().get(index).and_then(|tab| tab.content.as_ref()).is_some_and(|view| view.read(cx).ends_a_turn_with_it());
         if busy && self.closing != Some(index) {
             self.closing = Some(index);
             cx.notify();
@@ -1622,7 +1644,7 @@ impl Shell {
     /// and it has its own button to ask with.
     pub fn close_tabs_but(&mut self, keep: Option<usize>, cx: &mut Context<Self>) {
         for index in (0..self.tabs.len()).rev() {
-            let busy = self.tabs.tabs()[index].content.as_ref().is_some_and(|view| view.read(cx).is_busy());
+            let busy = self.tabs.tabs()[index].content.as_ref().is_some_and(|view| view.read(cx).ends_a_turn_with_it());
             if Some(index) != keep && !busy {
                 self.tabs.close(index);
             }
@@ -2367,7 +2389,7 @@ impl Shell {
     pub fn remove_folder(&mut self, folder: i32, cx: &mut Context<Self>) {
         let of_folder: Vec<usize> =
             self.tabs.tabs().iter().enumerate().filter(|(_, tab)| tab.spec.folder_id == folder).map(|(index, _)| index).collect();
-        let busy = of_folder.iter().any(|index| self.tabs.tabs()[*index].content.as_ref().is_some_and(|view| view.read(cx).is_busy()));
+        let busy = of_folder.iter().any(|index| self.tabs.tabs()[*index].content.as_ref().is_some_and(|view| view.read(cx).ends_a_turn_with_it()));
         if busy {
             self.say(Said::Note, self.t("Folder.chat.messageList.forkBusy"), cx);
             return;
