@@ -48,6 +48,8 @@
 | `git_commit` | `commands::folders::git_commit_core`（`pub(crate)`） | 「变更」面板里的提交 |
 | `git_clone` | `commands::folders::clone_repository_core`（`pub(crate)`） | 侧栏的「克隆仓库」 |
 | `set_agent_env` | 和已有的 `set_agent_enabled` 同一个做法：经 `agent_setting_service` 只写 `env_json` 一列，再 `emit_acp_agents_updated`（`pub(crate)`）。不走 `acp_update_agent_env_core`，因为它在 agent 绑了模型供应商时会连带改写 agent 自己的配置文件。两个函数现在共用一个私有的 `patch_agent_setting` | 设置页里每个 agent 的环境变量 |
+| `SYSTEM_CLOSE_BEHAVIOR_SETTINGS_KEY` | `commands::system_settings` 里同名常量的值（`system_close_behavior_settings`）。那个常量只在带 Tauri 的构建里存在，这里没法引用，只能把字面量再写一遍；文件末尾有一条只在桌面构建里编译的测试，两边一旦不一致它就失败 | 读写「关闭按钮行为」 |
+| `database_file_name` | `db::database_file_name`（`pub(crate)`） | 启动前判断数据目录是不是已经有别的 Codeg 在用（它们在 `<数据库文件名>.lock` 上持锁） |
 | `detect_git` | `commands::version_control::detect_git_core`（`pub(crate)`） | 设置页「版本控制」里显示本机的 git |
 | `save_accounts` | 照抄桌面版命令 `update_github_accounts`（它只在带 Tauri 的构建里存在）：把账号列表序列化后写到 `github_accounts` 这个键下。键名在核心里是三个文件各自的私有常量，这里是第四处写这个字面量 | 设置页「版本控制」里添加、删除账号、设默认 |
 | `load_proxy_settings` | `commands::system_settings::load_system_proxy_settings`（`pub(crate)`） | 设置页「系统」里的网络代理 |

@@ -26,6 +26,20 @@ use crate::web::event_bridge::EventEmitter;
 /// The `app_metadata` key the language settings are stored under.
 pub const SYSTEM_LANGUAGE_SETTINGS_KEY: &str = system_settings::SYSTEM_LANGUAGE_SETTINGS_KEY;
 
+/// The `app_metadata` key what closing the window does is stored under, as
+/// `{"behavior": "ask" | "minimize" | "exit"}`. The constant it repeats is in
+/// `commands::system_settings` and exists only in the desktop build, so it
+/// cannot be named here; the test at the end of this file, which the desktop
+/// build runs, fails if the two ever differ.
+pub const SYSTEM_CLOSE_BEHAVIOR_SETTINGS_KEY: &str = "system_close_behavior_settings";
+
+/// `db::database_file_name`: the database's file in the data directory.
+/// Whoever runs on a data directory holds a lock on `<this>.lock` beside it
+/// for as long as it runs (see `automation::engine`).
+pub fn database_file_name() -> &'static str {
+    crate::db::database_file_name()
+}
+
 /// The event announcing that the language settings changed.
 pub const LANGUAGE_SETTINGS_UPDATED_EVENT: &str = system_settings::LANGUAGE_SETTINGS_UPDATED_EVENT;
 
@@ -421,4 +435,15 @@ async fn patch_agent_setting(
     change(&mut patch);
     agent_setting_service::update(&db.conn, agent_type, patch).await.map_err(protocol)?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "tauri-runtime"))]
+mod tests {
+    #[test]
+    fn the_close_behavior_key_is_the_desktop_builds() {
+        assert_eq!(
+            super::SYSTEM_CLOSE_BEHAVIOR_SETTINGS_KEY,
+            crate::commands::system_settings::SYSTEM_CLOSE_BEHAVIOR_SETTINGS_KEY
+        );
+    }
 }
