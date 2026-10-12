@@ -1426,6 +1426,38 @@ def check_automations() -> dict:
     return result
 
 
+def check_groups() -> dict:
+    """The sidebar's arrangement: folders gathered into groups, in colour."""
+    data, root = REPO / ".native-work" / "groups-data", REPO / ".native-work" / "groups-folders"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, root):
+        shutil.rmtree(scratch, ignore_errors=True)
+    names = ("api", "web", "docs", "scratch")
+    for name in names:
+        (root / name).mkdir(parents=True)
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(root / names[0])], capture_output=True, text=True, timeout=60, check=False)
+
+    run = Run("groups", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=40, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    for name in names[1:]:
+        run.link("codeg://dev/open-folder?" + urllib.parse.urlencode({"path": str(root / name)}))
+        time.sleep(0.4)
+    result: dict = {"folders": run.wait_for("[native] sidebar folders=4", 8)}
+    make = lambda **fields: run.link("codeg://dev/group?" + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
+    make(name="工作", folder="api", colour="blue")
+    time.sleep(0.8)
+    make(name="工作", folder="web")
+    time.sleep(0.8)
+    make(name="文档", folder="docs", colour="orange")
+    # Until the toasts for the folders that were opened have gone.
+    time.sleep(6.5)
+    run.screenshot("3-groups.png", shots)
+    result["panics"] = run.count("panicked")
+    run.stop()
+    return result
+
+
 def check_tasks() -> dict:
     """The board of tasks against the scripted agent and a repository of
     its own: two tasks are made, and one is started, done in a worktree
@@ -1540,7 +1572,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "claude": check_claude,
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "groups": check_groups, "claude": check_claude,
           "installed": check_installed}
 
 

@@ -221,6 +221,9 @@ pub struct Sidebar {
     /// Every folder there is a row for: what a conversation's folder is
     /// looked up in, whether or not the list shows it.
     pub folders: Vec<FolderDetail>,
+    /// The groups folders are gathered into, in no particular order: their
+    /// places are in the same sequence as the ungrouped folders'.
+    pub groups: Vec<codeg_lib::models::folder::FolderGroupDetail>,
     pub conversations: Vec<DbConversationSummary>,
     /// The tags conversations can be given, in their own order.
     pub tags: Vec<Tag>,
@@ -756,7 +759,8 @@ impl Core {
             .await
             .map(|tags| tags.into_iter().map(|tag| Tag { id: tag.id, name: tag.name, colour: tag.color, folder: tag.folder_id }).collect())
             .unwrap_or_default();
-        Ok(Sidebar { folders, conversations, tags, closed })
+        let groups = codeg_lib::commands::folders::list_folder_groups_core(&state.db).await.unwrap_or_default();
+        Ok(Sidebar { folders, groups, conversations, tags, closed })
     }
 
     /// The turns of a stored conversation, parsed from the agent's own
@@ -1696,6 +1700,45 @@ impl Core {
         codeg_lib::commands::conversations::update_conversation_status_core(&self.state.db.conn, id, status.to_string())
             .await
             .map_err(|error| error.to_string())
+    }
+
+    // ---- the arrangement of the list ---------------------------------------
+
+    /// Make a group for folders to be gathered into. It goes after everything.
+    pub async fn create_folder_group(&self, name: String) -> Result<i32, String> {
+        codeg_lib::commands::folders::create_folder_group_core(&self.state.emitter, &self.state.db, name, None)
+            .await
+            .map(|group| group.id)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Give a group another name, another colour, or both.
+    pub async fn update_folder_group(&self, id: i32, name: Option<String>, colour: Option<String>) -> Result<(), String> {
+        codeg_lib::commands::folders::update_folder_group_core(&self.state.emitter, &self.state.db, id, name, colour)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Remove a group. Its folders stay on the list, outside any group.
+    pub async fn delete_folder_group(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::folders::delete_folder_group_core(&self.state.emitter, &self.state.db, id).await.map_err(|error| error.to_string())
+    }
+
+    /// Put a folder in a group, at its end, or with `None` outside any.
+    pub async fn set_folder_group(&self, folder: i32, group: Option<i32>) -> Result<(), String> {
+        codeg_lib::commands::folders::set_folder_group_core(&self.state.emitter, &self.state.db, folder, group).await.map_err(|error| error.to_string())
+    }
+
+    /// The colour a folder's name is drawn in: one of the core's names for
+    /// them, or `inherit` for none of its own.
+    pub async fn set_folder_colour(&self, folder: i32, colour: String) -> Result<(), String> {
+        codeg_lib::commands::folders::update_folder_color_core(&self.state.db, folder, colour).await.map(drop).map_err(|error| error.to_string())
+    }
+
+    /// Write down the whole order of the list, as [`crate::groups::entries`] gives it.
+    pub async fn arrange_folders(&self, entries: Vec<codeg_lib::models::folder::SidebarLayoutEntry>) -> Result<(), String> {
+        codeg_lib::commands::folders::apply_sidebar_layout_core(&self.state.emitter, &self.state.db, entries).await.map_err(|error| error.to_string())
     }
 
     /// The name a folder goes by in the list, beside its own; `None` or

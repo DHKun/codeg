@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use codeg_lib::models::system::{AppLocale, LanguageMode, SystemLanguageSettings};
 use codeg_lib::db::entities::folder::FolderKind;
-use codeg_lib::models::folder::OpenedTab;
+use codeg_lib::models::folder::{FolderDetail, OpenedTab};
 use codeg_lib::models::{AgentType, DbConversationSummary};
 use codeg_lib::native_api;
 use codeg_lib::web::event_bridge::WebEvent;
@@ -323,7 +323,19 @@ enum Row {
     /// The heading over the conversations that belong to no folder.
     Chats,
     Folder { folder: usize, conversations: usize },
+    /// A group of folders, by its index among the groups, with how many
+    /// folders it has.
+    Group { group: usize, folders: usize },
     Conversation(usize),
+}
+
+/// A group that is being named in the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupNamed {
+    /// One that is not there yet; with a folder, that folder goes into it.
+    New { folder: Option<i32> },
+    /// One there is, given another name.
+    Renamed(i32),
 }
 
 pub struct Shell {
@@ -410,6 +422,14 @@ pub struct Shell {
     deleting: Option<i32>,
     /// The folder whose row is a box to type its alias into.
     aliasing: Option<(i32, Entity<InputState>)>,
+    /// The groups whose folders are folded away.
+    collapsed_groups: HashSet<i32>,
+    /// For each row, whether it stands inside a group: such a row is set in.
+    inside: Vec<bool>,
+    /// A group being named, and the box its name is typed into.
+    naming_group: Option<(GroupNamed, Entity<InputState>)>,
+    /// The group whose row asks whether it is really to be removed.
+    removing_group: Option<i32>,
     /// Only conversations with this tag are listed.
     tag_filter: Option<i32>,
     /// The conversation whose row is a box to type a new tag's name into.
@@ -601,6 +621,10 @@ impl Shell {
             renaming_since: Instant::now(),
             deleting: None,
             aliasing: None,
+            collapsed_groups: HashSet::new(),
+            inside: Vec::new(),
+            naming_group: None,
+            removing_group: None,
             tag_filter: None,
             tagging: None,
             palette: None,
@@ -2091,6 +2115,161 @@ impl Shell {
         cx.notify();
     }
 
+    // ---- the arrangement of the list: groups, order, colours ----------------
+
+    /// Show a box for a group's name: a new group's (with a folder, that
+    /// folder goes into it once it is made), or one there is, to rename it.
+    /// Enter keeps the name; leaving the box does not.
+    pub fn begin_group_name(&mut self, named: GroupNamed, window: &mut Window, cx: &mut Context<Self>) {
+        let now = match named {
+            GroupNamed::Renamed(id) => self.sidebar.groups.iter().find(|group| group.id == id).map(|group| group.name.clone()).unwrap_or_default(),
+            GroupNamed::New { .. } => String::new(),
+        };
+        let placeholder = self.t("Folder.sidebar.folderGroup.namePlaceholder");
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(now).placeholder(placeholder));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.subscribe(&input, move |this, input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let name = input.read(cx).value().to_string();
+                this.name_group(name, cx);
+            }
+            // As with a folder's alias: not while the menu that led here
+            // hands the focus about as it closes.
+            InputEvent::Blur => {
+                let settled = this.renaming_since.elapsed() > Duration::from_millis(300);
+                if settled && this.naming_group.as_ref().is_some_and(|(of, _)| *of == named) {
+                    this.naming_group = None;
+                    this.rebuild_rows();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        self.naming_group = Some((named, input));
+        self.removing_group = None;
+        self.renaming_since = Instant::now();
+        cx.notify();
+    }
+
+    /// The group that is being named, if one is.
+    pub fn naming_group(&self) -> Option<GroupNamed> {
+        self.naming_group.as_ref().map(|(named, _)| *named)
+    }
+
+    /// Keep the name typed for the group being named: make the group (and
+    /// put the folder it was made for into it), or rename the one there is.
+    /// An empty name is the core's to refuse, and what it says is said.
+    pub fn name_group(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some((named, _)) = self.naming_group.take() else { return };
+        match named {
+            GroupNamed::Renamed(id) => {
+                let failed = "Folder.sidebar.toasts.updateGroupFailed";
+                self.arrange(failed, cx, move |core| async move { core.update_folder_group(id, Some(name), None).await });
+            }
+            GroupNamed::New { folder } => {
+                let failed = "Folder.sidebar.toasts.createGroupFailed";
+                self.arrange(failed, cx, move |core| async move {
+                    let group = core.create_folder_group(name).await?;
+                    match folder {
+                        Some(folder) => core.set_folder_group(folder, Some(group)).await,
+                        None => Ok(()),
+                    }
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Put a folder in a group, or with `None` outside any.
+    pub fn move_to_group(&mut self, folder: i32, group: Option<i32>, cx: &mut Context<Self>) {
+        let failed = "Folder.sidebar.toasts.moveToGroupFailed";
+        self.arrange(failed, cx, move |core| async move { core.set_folder_group(folder, group).await });
+    }
+
+    /// The colour a folder's name is drawn in (`inherit` for none of its own).
+    pub fn set_folder_colour(&mut self, folder: i32, colour: &'static str, cx: &mut Context<Self>) {
+        let failed = "Folder.sidebar.toasts.changeFolderColorFailed";
+        self.arrange(failed, cx, move |core| async move { core.set_folder_colour(folder, colour.to_string()).await });
+    }
+
+    pub fn set_group_colour(&mut self, group: i32, colour: &'static str, cx: &mut Context<Self>) {
+        let failed = "Folder.sidebar.toasts.updateGroupFailed";
+        self.arrange(failed, cx, move |core| async move { core.update_folder_group(group, None, Some(colour.to_string())).await });
+    }
+
+    /// Ask, on the group's row, whether it is really to be removed.
+    pub fn ask_to_remove_group(&mut self, group: i32, cx: &mut Context<Self>) {
+        self.removing_group = Some(group);
+        self.naming_group = None;
+        cx.notify();
+    }
+
+    pub fn keep_group(&mut self, cx: &mut Context<Self>) {
+        self.removing_group = None;
+        cx.notify();
+    }
+
+    /// Remove a group that was asked about. Its folders stay, outside any group.
+    pub fn remove_group(&mut self, group: i32, cx: &mut Context<Self>) {
+        if self.removing_group.take() != Some(group) {
+            return;
+        }
+        self.collapsed_groups.remove(&group);
+        let failed = "Folder.sidebar.toasts.deleteGroupFailed";
+        self.arrange(failed, cx, move |core| async move { core.delete_folder_group(group).await });
+        cx.notify();
+    }
+
+    /// Fold a group's folders away, or show them again.
+    pub fn toggle_group(&mut self, group: i32, cx: &mut Context<Self>) {
+        if !self.collapsed_groups.remove(&group) {
+            self.collapsed_groups.insert(group);
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Move a folder or a group one place up or down among what it stands
+    /// with, and have the core write the whole order down.
+    pub fn move_in_list(&mut self, what: crate::groups::Moved, earlier: bool, cx: &mut Context<Self>) {
+        let on_the_list = self.on_the_list();
+        let top = crate::groups::arrange(&self.sidebar.folders, &self.sidebar.groups, |folder| on_the_list.contains(&folder.id));
+        let Some(moved) = crate::groups::moved(&top, &self.sidebar.folders, &self.sidebar.groups, what, earlier) else { return };
+        let entries = crate::groups::entries(&moved, &self.sidebar.folders, &self.sidebar.groups);
+        let failed = "Folder.sidebar.toasts.moveToGroupFailed";
+        self.arrange(failed, cx, move |core| async move { core.arrange_folders(entries).await });
+    }
+
+    /// The folders that have a row in the list: not the hidden ones behind
+    /// conversations that belong to no folder, nor the ones taken off it.
+    fn on_the_list(&self) -> HashSet<i32> {
+        self.sidebar.folders.iter().filter(|folder| folder.kind != FolderKind::Chat && !self.sidebar.closed.contains(&folder.id)).map(|folder| folder.id).collect()
+    }
+
+    /// Change the list's arrangement through the core and read the list
+    /// again; when the core refuses, say why, in the catalog's words (by
+    /// their key) for what was being done.
+    fn arrange<F>(&mut self, failed: &'static str, cx: &mut Context<Self>, change: impl FnOnce(Arc<Core>) -> F + 'static)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let Some(core) = self.core.clone() else { return };
+        let changed = core.spawn(change(core.clone()));
+        cx.spawn(async move |this, cx| {
+            let changed = changed.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = changed {
+                    // The catalog's words for it end in a place for the reason.
+                    let said = this.catalog.tf(failed, &[("message", error.as_str().into())]);
+                    this.say(Said::Failed, said, cx);
+                }
+                this.reload_sidebar(cx);
+            });
+        })
+        .detach();
+    }
+
     /// The agent new conversations in the folder start with; `None` leaves
     /// it to the default.
     pub fn set_default_agent(&mut self, folder: i32, agent: Option<AgentType>, cx: &mut Context<Self>) {
@@ -3138,6 +3317,7 @@ impl Shell {
             DevCommand::Changes => "changes",
             DevCommand::Remotes => "remotes",
             DevCommand::Skill { .. } => "skill",
+            DevCommand::Group { .. } => "group",
             DevCommand::Automations { .. } => "automations",
             DevCommand::Tasks { .. } => "tasks",
             DevCommand::Files => "files",
@@ -3305,6 +3485,24 @@ impl Shell {
                 if let Some(changes) = &self.changes {
                     changes.update(cx, |changes, cx| changes.manage_remotes(true, cx));
                 }
+            }
+            DevCommand::Group { name, folder, colour } => {
+                let folder = folder.and_then(|named| self.sidebar.folders.iter().find(|detail| detail.name == named).map(|detail| detail.id));
+                // One by that name already: the folder joins it.
+                let there = self.sidebar.groups.iter().find(|group| group.name == name).map(|group| group.id);
+                self.arrange("Folder.sidebar.toasts.createGroupFailed", cx, move |core| async move {
+                    let group = match there {
+                        Some(group) => group,
+                        None => core.create_folder_group(name).await?,
+                    };
+                    if let Some(colour) = colour {
+                        core.update_folder_group(group, None, Some(colour)).await?;
+                    }
+                    match folder {
+                        Some(folder) => core.set_folder_group(folder, Some(group)).await,
+                        None => Ok(()),
+                    }
+                });
             }
             DevCommand::Skill { agent, pick } => {
                 if let Some(view) = &self.skills_view {
@@ -3489,7 +3687,7 @@ impl Shell {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = flatten(&self.sidebar, &self.collapsed, &self.query, self.tag_filter);
+        (self.rows, self.inside) = arranged(&self.sidebar, &self.collapsed, &self.collapsed_groups, &self.query, self.tag_filter).into_iter().unzip();
     }
 
     /// Show the page that lists what the agents keep on this machine, to
@@ -3998,6 +4196,7 @@ impl Shell {
                         )
                         .into_any_element(),
                     Row::Folder { folder, conversations } => self.folder_row(index, folder, conversations, cx),
+                    Row::Group { group, folders } => self.group_row(index, group, folders, cx),
                     Row::Conversation(conversation) => self.conversation_row(index, conversation, cx),
                 })
             })
@@ -4036,6 +4235,22 @@ impl Shell {
             open_in("Folder.fileTreeTab.openInTerminal"),
             open_in("Folder.fileTreeTab.openInCode"),
         ];
+        // How the list is arranged: the group, the colour, the place.
+        let arranging = [
+            self.t("Folder.sidebar.folderGroup.moveToGroup"),
+            self.t("Folder.sidebar.folderGroup.removeFromGroup"),
+            self.t("Folder.sidebar.folderGroup.newGroupAndMove"),
+            self.t("Folder.sidebar.folderHeaderMenu.changeColor"),
+            self.t("Folder.sidebar.folderHeaderMenu.useThemeColor"),
+            self.t("Folder.sidebar.sectionOrderMoveUp"),
+            self.t("Folder.sidebar.sectionOrderMoveDown"),
+        ];
+        let groups: Vec<(i32, SharedString)> = self.sidebar.groups.iter().map(|group| (group.id, group.name.clone().into())).collect();
+        let in_group = detail.group_id.filter(|id| groups.iter().any(|(group, _)| group == id));
+        let colour = detail.color.clone();
+        let tint = crate::groups::colour_of(&detail.color, cx.theme().mode.is_dark()).map(rgb);
+        // A worktree stands under its repository and has no place of its own to move from.
+        let (inside, is_worktree) = (self.inside.get(index).copied().unwrap_or(false), detail.parent_id.is_some());
         let (shell, agents) = (cx.entity().downgrade(), self.choices.clone());
         let toggle = h_flex()
             .id(("folder", index))
@@ -4053,18 +4268,23 @@ impl Shell {
                 cx.notify();
             }))
             .child(div().w_3().text_xs().text_color(cx.theme().muted_foreground).child(if collapsed { "▸" } else { "▾" }))
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name));
+            .when(is_worktree, |row| row.child(div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child("↳")))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).when_some(tint, |name, tint| name.text_color(tint)).child(name));
         h_flex()
             .id(("folder-row", index))
             .h(rems(ROW_HEIGHT / 16.))
             .w_full()
-            .pl_3()
+            .when(inside, |row| row.pl_6())
+            .when(!inside, |row| row.pl_3())
             .pr_1()
             .gap_2()
             .items_center()
             .hover(|style| style.bg(cx.theme().accent))
             .context_menu(move |menu, window, cx| {
                 let [new, alias, default, none, copy, reveal, remove, terminal, code] = labels.clone();
+                let [to_group, no_group, new_group, change_colour, no_colour, up, down] = arranging.clone();
+                let (grouping, colouring, moving_up, moving_down) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
+                let (groups, colour) = (groups.clone(), colour.clone());
                 let on = |act: fn(&mut Shell, i32, &mut Context<Shell>)| {
                     let shell = shell.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4096,6 +4316,52 @@ impl Shell {
                         menu
                     })
                     .separator()
+                    .submenu(to_group, window, cx, move |mut menu, _, _| {
+                        let put = |group: Option<i32>| {
+                            let shell = grouping.clone();
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = shell.update(cx, |this, cx| this.move_to_group(id, group, cx));
+                            }
+                        };
+                        for (group, name) in &groups {
+                            menu = menu.item(PopupMenuItem::new(name.clone()).checked(in_group == Some(*group)).on_click(put(Some(*group))));
+                        }
+                        if !groups.is_empty() {
+                            menu = menu.separator();
+                        }
+                        let naming = grouping.clone();
+                        menu.item(PopupMenuItem::new(no_group.clone()).checked(in_group.is_none()).on_click(put(None))).item(PopupMenuItem::new(new_group.clone()).on_click(
+                            move |_, window, cx| {
+                                // Once the menu has closed: it takes the focus back as it goes.
+                                let shell = naming.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = shell.update(cx, |this, cx| this.begin_group_name(GroupNamed::New { folder: Some(id) }, window, cx));
+                                });
+                            },
+                        ))
+                    })
+                    .submenu(change_colour, window, cx, move |mut menu, _, _| {
+                        let paint = |to: &'static str| {
+                            let shell = colouring.clone();
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = shell.update(cx, |this, cx| this.set_folder_colour(id, to, cx));
+                            }
+                        };
+                        menu = menu.item(PopupMenuItem::new(no_colour.clone()).checked(crate::groups::colour_of(&colour, false).is_none()).on_click(paint(crate::groups::INHERIT)));
+                        for (name, _, _) in crate::groups::COLOURS {
+                            menu = menu.item(PopupMenuItem::new(name).checked(colour == name).on_click(paint(name)));
+                        }
+                        menu
+                    })
+                    .when(!is_worktree, |menu| {
+                        menu.item(PopupMenuItem::new(up).on_click(move |_, _, cx| {
+                            let _ = moving_up.update(cx, |this, cx| this.move_in_list(crate::groups::Moved::Folder(id), true, cx));
+                        }))
+                        .item(PopupMenuItem::new(down).on_click(move |_, _, cx| {
+                            let _ = moving_down.update(cx, |this, cx| this.move_in_list(crate::groups::Moved::Folder(id), false, cx));
+                        }))
+                    })
+                    .separator()
                     .item(PopupMenuItem::new(copy).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))))
                     .item(PopupMenuItem::new(reveal).on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&shown))))
                     .item(PopupMenuItem::new(terminal).on_click(move |_, _, cx| {
@@ -4122,6 +4388,93 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The header of a group of folders: its name in its colour and how
+    /// many folders it has; a click folds them away. While it is being
+    /// renamed the row is a box for the name, and while it is asked about
+    /// it says what removing it would do.
+    fn group_row(&self, index: usize, group: usize, folders: usize, cx: &mut Context<Self>) -> AnyElement {
+        let detail = &self.sidebar.groups[group];
+        let id = detail.id;
+        let row = h_flex().h(rems(ROW_HEIGHT / 16.)).w_full().pl_3().pr_1().gap_2().items_center();
+        if let Some((_, input)) = self.naming_group.as_ref().filter(|(named, _)| *named == GroupNamed::Renamed(id)) {
+            return row.child(div().id("group-name").test_support().flex_1().min_w_0().child(Input::new(input).small())).into_any_element();
+        }
+        if self.removing_group == Some(id) {
+            let asks = self.catalog.tf("Folder.sidebar.folderGroup.deleteConfirmDescription", &[("name", detail.name.as_str().into()), ("count", folders.into())]);
+            return row
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(cx.theme().danger).child(asks))
+                .child(div().id("group-remove-confirm").test_support().flex_none().child(
+                    Button::new(("group-remove-confirm", index)).danger().xsmall().label(self.t("Folder.sidebar.folderGroup.delete")).on_click(cx.listener(move |this, _, _, cx| this.remove_group(id, cx))),
+                ))
+                .child(Button::new(("group-keep", index)).ghost().xsmall().label(self.t("SkillsSettings.actions.cancel")).on_click(cx.listener(|this, _, _, cx| this.keep_group(cx))))
+                .into_any_element();
+        }
+        let folded = self.collapsed_groups.contains(&id);
+        let tint = crate::groups::colour_of(&detail.color, cx.theme().mode.is_dark()).map(rgb);
+        let colour = detail.color.clone();
+        let labels = [
+            self.t("Folder.sidebar.folderGroup.rename"),
+            self.t("Folder.sidebar.folderHeaderMenu.changeColor"),
+            self.t("Folder.sidebar.folderHeaderMenu.useThemeColor"),
+            self.t("Folder.sidebar.sectionOrderMoveUp"),
+            self.t("Folder.sidebar.sectionOrderMoveDown"),
+            self.t("Folder.sidebar.folderGroup.delete"),
+        ];
+        let shell = cx.entity().downgrade();
+        row.id(("group-row", index))
+            .test_support()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().accent))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(id, cx)))
+            .context_menu(move |menu, window, cx| {
+                let [rename, change_colour, no_colour, up, down, remove] = labels.clone();
+                let (renaming, colouring, moving_up, moving_down, removing, colour) = (shell.clone(), shell.clone(), shell.clone(), shell.clone(), shell.clone(), colour.clone());
+                menu.item(PopupMenuItem::new(rename).on_click(move |_, window, cx| {
+                    // Once the menu has closed: it takes the focus back as it goes.
+                    let shell = renaming.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |this, cx| this.begin_group_name(GroupNamed::Renamed(id), window, cx));
+                    });
+                }))
+                .submenu(change_colour, window, cx, move |mut menu, _, _| {
+                    let paint = |to: &'static str| {
+                        let shell = colouring.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            let _ = shell.update(cx, |this, cx| this.set_group_colour(id, to, cx));
+                        }
+                    };
+                    menu = menu.item(PopupMenuItem::new(no_colour.clone()).checked(crate::groups::colour_of(&colour, false).is_none()).on_click(paint(crate::groups::INHERIT)));
+                    for (name, _, _) in crate::groups::COLOURS {
+                        menu = menu.item(PopupMenuItem::new(name).checked(colour == name).on_click(paint(name)));
+                    }
+                    menu
+                })
+                .item(PopupMenuItem::new(up).on_click(move |_, _, cx| {
+                    let _ = moving_up.update(cx, |this, cx| this.move_in_list(crate::groups::Moved::Group(id), true, cx));
+                }))
+                .item(PopupMenuItem::new(down).on_click(move |_, _, cx| {
+                    let _ = moving_down.update(cx, |this, cx| this.move_in_list(crate::groups::Moved::Group(id), false, cx));
+                }))
+                .separator()
+                .item(PopupMenuItem::new(remove).on_click(move |_, _, cx| {
+                    let _ = removing.update(cx, |this, cx| this.ask_to_remove_group(id, cx));
+                }))
+            })
+            .child(div().w_3().text_xs().text_color(cx.theme().muted_foreground).child(if folded { "▸" } else { "▾" }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tint.map(Into::into).unwrap_or(cx.theme().muted_foreground))
+                    .child(SharedString::from(detail.name.clone())),
+            )
+            .child(div().flex_none().pr_2().text_xs().text_color(cx.theme().muted_foreground).child(folders.to_string()))
+            .into_any_element()
+    }
+
     fn conversation_row(&self, index: usize, conversation: usize, cx: &mut Context<Self>) -> AnyElement {
         let summary = &self.sidebar.conversations[conversation];
         let id = summary.id;
@@ -4135,7 +4488,9 @@ impl Shell {
             .id(("conversation", index))
             .h(rems(ROW_HEIGHT / 16.))
             .w_full()
-            .pl_7()
+            // Set in with its folder, where that stands inside a group.
+            .when(self.inside.get(index).copied().unwrap_or(false), |row| row.pl_10())
+            .when(!self.inside.get(index).copied().unwrap_or(false), |row| row.pl_7())
             .pr_3()
             .gap_2()
             .items_center()
@@ -4277,15 +4632,23 @@ impl Shell {
             // The rarer ways of getting something into the list.
             .child({
                 let shell = cx.entity().downgrade();
-                let (import, clone, chat) = (
+                let (import, clone, chat, group) = (
                     self.t(if self.importing { "Folder.sidebar.importing" } else { "Folder.sidebar.importLocalSessions" }),
                     self.t("Folder.cloneDialog.title"),
                     self.t("Folder.sidebar.newChatAction"),
+                    self.t("Folder.sidebar.folderGroup.newGroup"),
                 );
                 div().id("sidebar-more").test_support().child(Button::new("sidebar-more-button").ghost().small().label("⋯").dropdown_menu(move |menu, _, _| {
-                    let (to_import, to_clone, to_chat) = (shell.clone(), shell.clone(), shell.clone());
+                    let (to_import, to_clone, to_chat, to_group) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
                     menu.item(PopupMenuItem::new(chat.clone()).on_click(move |_, _, cx| {
                         let _ = to_chat.update(cx, |this, cx| this.new_chat(None, cx));
+                    }))
+                    .item(PopupMenuItem::new(group.clone()).on_click(move |_, window, cx| {
+                        // Once the menu has closed: it takes the focus back as it goes.
+                        let shell = to_group.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |this, cx| this.begin_group_name(GroupNamed::New { folder: None }, window, cx));
+                        });
                     }))
                     .item(PopupMenuItem::new(import.clone()).on_click(move |_, _, cx| {
                         let _ = to_import.update(cx, |this, cx| this.toggle_import_page(cx));
@@ -4306,6 +4669,10 @@ impl Shell {
         let search = div().flex_none().px_2().py_1().child(
             div().id("sidebar-search").test_support().child(Input::new(&self.search).small().cleanable(true)),
         );
+        // A group that is not there yet has no row to be named in: its box is over the list.
+        let new_group = self.naming_group.as_ref().filter(|(named, _)| matches!(named, GroupNamed::New { .. })).map(|(_, input)| {
+            div().flex_none().px_2().pb_1().child(div().id("group-name").test_support().child(Input::new(input).small()))
+        });
         let body = if self.rows.is_empty() {
             let hint = match self.status {
                 Status::Booting => self.t("SystemSettings.loading"),
@@ -4374,6 +4741,7 @@ impl Shell {
             .child(header)
             .children(self.render_clone(cx))
             .child(search)
+            .children(new_group)
             .children(self.render_tags(cx))
             .child(body)
             .child(footer)
@@ -5047,20 +5415,32 @@ impl Render for Shell {
     }
 }
 
-/// Flatten folders and their conversations into the sidebar's rows.
+/// The sidebar's rows with no group folded away, for the tests of the
+/// rows themselves.
+#[cfg(test)]
+fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str, tag: Option<i32>) -> Vec<Row> {
+    arranged(sidebar, collapsed, &HashSet::new(), query, tag).into_iter().map(|(row, _)| row).collect()
+}
+
+/// Lay folders and their conversations out as the sidebar's rows, each
+/// with whether it stands inside a group of folders.
 ///
 /// Pinned conversations come first under their own heading, most recently
-/// pinned first, and are not repeated under their folder. Then the folders
-/// by most recently opened, each with its conversations by most recently
-/// updated; a collapsed folder is reduced to its header. A folder with
-/// nothing in it still has its header: that is where its first conversation
-/// is started. Chat folders are bookkeeping of the chat channels, not places
-/// to work in.
+/// pinned first, and are not repeated under their folder; then the
+/// conversations that belong to no folder. Then the folders in the user's
+/// order, the groups among them, a group's folders under it and a
+/// repository's worktrees under the repository (see `groups.rs`); each
+/// folder with its conversations by most recently updated. A collapsed
+/// folder is reduced to its header, and so is a group in `folded`. A
+/// folder with nothing in it still has its header: that is where its first
+/// conversation is started. Chat folders are bookkeeping of the chat
+/// channels, not places to work in.
 ///
-/// With a `query`, only conversations whose title contains it (in any
-/// case) are listed, folders without a match are left out, and a collapsed
-/// folder is opened: a match must not hide.
-fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str, tag: Option<i32>) -> Vec<Row> {
+/// With a `query` or a tag, only conversations that match (the title, in
+/// any case) are listed, folders without a match are left out, a group is
+/// listed only if one of its folders is, and what is collapsed is opened:
+/// a match must not hide.
+fn arranged(sidebar: &Sidebar, collapsed: &HashSet<i32>, folded: &HashSet<i32>, query: &str, tag: Option<i32>) -> Vec<(Row, bool)> {
     let query = query.trim().to_lowercase();
     // Looking for something, by what it is called or what it is tagged with.
     let narrowed = !query.is_empty() || tag.is_some();
@@ -5097,31 +5477,56 @@ fn flatten(sidebar: &Sidebar, collapsed: &HashSet<i32>, query: &str, tag: Option
         }
     }
     chats.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
-    let mut folders: Vec<usize> = (0..sidebar.folders.len()).collect();
-    folders.sort_by_key(|index| std::cmp::Reverse(sidebar.folders[*index].last_opened_at));
 
     let mut rows = Vec::new();
     if !pinned.is_empty() {
-        rows.push(Row::Pinned);
-        rows.extend(pinned.into_iter().map(Row::Conversation));
+        rows.push((Row::Pinned, false));
+        rows.extend(pinned.into_iter().map(|index| (Row::Conversation(index), false)));
     }
     if !chats.is_empty() {
-        rows.push(Row::Chats);
-        rows.extend(chats.into_iter().map(Row::Conversation));
+        rows.push((Row::Chats, false));
+        rows.extend(chats.into_iter().map(|index| (Row::Conversation(index), false)));
     }
-    for folder in folders {
-        let id = sidebar.folders[folder].id;
-        if sidebar.closed.contains(&id) || hidden_folders.contains(&id) {
-            continue;
+    let on_the_list = |folder: &FolderDetail| !sidebar.closed.contains(&folder.id) && !hidden_folders.contains(&folder.id);
+    // A folder's header and, unless it is folded, its conversations; then
+    // the worktrees made from it, the same way. Says whether anything was listed.
+    let mut list = |rows: &mut Vec<(Row, bool)>, folder: usize, inside: bool| {
+        let mut any = false;
+        let children = crate::groups::under(&sidebar.folders, sidebar.folders[folder].id, on_the_list);
+        for folder in std::iter::once(folder).chain(children) {
+            let id = sidebar.folders[folder].id;
+            let mut conversations = by_folder.remove(&id).unwrap_or_default();
+            if conversations.is_empty() && narrowed {
+                continue;
+            }
+            conversations.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
+            rows.push((Row::Folder { folder, conversations: conversations.len() }, inside));
+            if narrowed || !collapsed.contains(&id) {
+                rows.extend(conversations.into_iter().map(|index| (Row::Conversation(index), inside)));
+            }
+            any = true;
         }
-        let mut conversations = by_folder.remove(&id).unwrap_or_default();
-        if conversations.is_empty() && narrowed {
-            continue;
-        }
-        conversations.sort_by_key(|index| std::cmp::Reverse(sidebar.conversations[*index].updated_at));
-        rows.push(Row::Folder { folder, conversations: conversations.len() });
-        if narrowed || !collapsed.contains(&id) {
-            rows.extend(conversations.into_iter().map(Row::Conversation));
+        any
+    };
+    for entry in crate::groups::arrange(&sidebar.folders, &sidebar.groups, on_the_list) {
+        match entry {
+            crate::groups::Top::Folder(folder) => {
+                list(&mut rows, folder, false);
+            }
+            crate::groups::Top::Group { group, members } => {
+                let header = rows.len();
+                rows.push((Row::Group { group, folders: members.len() }, false));
+                let mut any = false;
+                if narrowed || !folded.contains(&sidebar.groups[group].id) {
+                    for folder in members {
+                        any |= list(&mut rows, folder, true);
+                    }
+                }
+                // Looked for, and nothing of this group was found: not its header either.
+                if narrowed && !any {
+                    rows.truncate(header);
+                }
+            }
         }
     }
     rows
@@ -5383,7 +5788,7 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{flatten, Booted, Launch, Page, Row, Said, Shell, Side};
+    use super::{flatten, Booted, GroupNamed, Launch, Page, Row, Said, Shell, Side};
     use crate::core::Core;
     use codeg_lib::db::service::{conversation_service, folder_service};
     use codeg_lib::models::AgentType;
@@ -7829,6 +8234,164 @@ mod tests {
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
+    /// The list's arrangement: a group named in the box over the list takes
+    /// the folder it was made for, another folder is put in it, groups and
+    /// folders are moved a place at a time among what they stand with, a
+    /// group folds away, a search lists a group only for what it finds in
+    /// it, names and colours are changed, and removing a group asks first
+    /// and lets its folders go back to the top.
+    #[gpui_kit::test]
+    fn folders_are_gathered_into_groups_and_put_in_order(cx: &mut TestAppContext) {
+        use crate::groups::Moved;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &dir.path().join("data"), &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let folders: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let mut folders = Vec::new();
+            for name in ["one", "two", "three"] {
+                let path = dir.path().join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                folders.push(folder_service::add_folder(conn, path.to_str().unwrap()).await.unwrap().id);
+            }
+            conversation_service::create(conn, folders[1], AgentType::ClaudeCode, Some("留着".into()), None).await.unwrap();
+            folders
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        // The rows by what they show, the ones inside a group set in.
+        let shown = |shell: &Shell| -> Vec<String> {
+            let name = |row: &Row| match row {
+                Row::Folder { folder, .. } => shell.sidebar.folders[*folder].name.clone(),
+                Row::Group { group, folders } => format!("<{}:{folders}>", shell.sidebar.groups[*group].name),
+                Row::Conversation(at) => shell.sidebar.conversations[*at].title.clone().unwrap_or_default(),
+                Row::Pinned | Row::Chats => "?".into(),
+            };
+            shell.rows.iter().zip(&shell.inside).map(|(row, inside)| if *inside { format!("  {}", name(row)) } else { name(row) }).collect()
+        };
+        let rows = |cx: &mut TestAppContext, what: &str, wanted: &[&str]| {
+            let wanted: Vec<String> = wanted.iter().map(|row| row.to_string()).collect();
+            until(cx, &shell, what, |shell| shown(shell) == wanted);
+        };
+        // As they were opened, until they are arranged otherwise.
+        rows(cx, "the folders", &["one", "two", "留着", "three"]);
+
+        // A group made for a folder: named in the box over the list, it takes the folder.
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.begin_group_name(GroupNamed::New { folder: Some(folders[1]) }, window, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("group-name").is_some());
+            window.input("工作", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        rows(cx, "the group, with its folder", &["one", "three", "<工作:1>", "  two", "  留着"]);
+        assert_eq!(shell.update(cx, |shell, _| shell.naming_group()), None);
+        let group = shell.update(cx, |shell, _| shell.sidebar.groups[0].id);
+        // Another folder, put in it the menu's way: at its end.
+        shell.update(cx, |shell, cx| shell.move_to_group(folders[2], Some(group), cx));
+        rows(cx, "the second folder in the group", &["one", "<工作:2>", "  two", "  留着", "  three"]);
+
+        // A place at a time: the group past the folder before it, a folder
+        // past its neighbour inside the group. At an end, nothing moves.
+        shell.update(cx, |shell, cx| shell.move_in_list(Moved::Group(group), true, cx));
+        rows(cx, "the group first", &["<工作:2>", "  two", "  留着", "  three", "one"]);
+        shell.update(cx, |shell, cx| shell.move_in_list(Moved::Folder(folders[2]), true, cx));
+        rows(cx, "the folders changed places", &["<工作:2>", "  three", "  two", "  留着", "one"]);
+        shell.update(cx, |shell, cx| {
+            shell.move_in_list(Moved::Folder(folders[2]), true, cx);
+            shell.move_in_list(Moved::Group(group), true, cx);
+            shell.move_in_list(Moved::Folder(folders[0]), false, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(shell.update(cx, |shell, _| shown(shell)), ["<工作:2>", "  three", "  two", "  留着", "one"]);
+        // The order is the core's: read again from the store, it is the same.
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        cx.run_until_parked();
+        rows(cx, "the order as stored", &["<工作:2>", "  three", "  two", "  留着", "one"]);
+
+        // A click on the group folds its folders away, and another shows them.
+        let click = |cx: &mut TestAppContext, id: (&'static str, usize)| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+        };
+        click(cx, ("group-row", 0));
+        assert_eq!(shell.update(cx, |shell, _| shown(shell)), ["<工作:2>", "one"]);
+        // Looked for: what is found is shown although its group is folded,
+        // and a group nothing was found in is not listed.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-search", cx);
+            window.input("留", cx);
+        })
+        .unwrap();
+        rows(cx, "what the search found", &["<工作:2>", "  two", "  留着"]);
+        cx.update_window(window, |_, window, cx| {
+            window.press("ctrl-a", cx);
+            window.input("没有这样的", cx);
+        })
+        .unwrap();
+        rows(cx, "nothing found", &[]);
+        cx.update_window(window, |_, window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        rows(cx, "the list again, the group still folded", &["<工作:2>", "one"]);
+        click(cx, ("group-row", 0));
+        assert_eq!(shell.update(cx, |shell, _| shown(shell).len()), 5);
+
+        // Colours, by the core's names for them; and another name for the group.
+        shell.update(cx, |shell, cx| {
+            shell.set_folder_colour(folders[0], "red", cx);
+            shell.set_group_colour(group, "blue", cx);
+        });
+        until(cx, &shell, "the colours", |shell| {
+            shell.sidebar.folders.iter().any(|folder| folder.id == folders[0] && folder.color == "red") && shell.sidebar.groups[0].color == "blue"
+        });
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.begin_group_name(GroupNamed::Renamed(group), window, cx));
+            window.render_frame(cx);
+            window.press("ctrl-a", cx);
+            window.input("归档", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the group's new name", |shell| shell.sidebar.groups[0].name == "归档");
+        // A name of nothing but spaces is the core's to refuse, and that is said.
+        cx.update_window(window, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.begin_group_name(GroupNamed::New { folder: None }, window, cx));
+            window.render_frame(cx);
+            window.input("   ", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the refusal", |shell| shell.said().iter().any(|(kind, said)| *kind == Said::Failed && said.starts_with("创建分组失败")));
+        assert_eq!(shell.update(cx, |shell, _| shell.sidebar.groups.len()), 1);
+
+        // Removing asks on the group's row first; then the group goes and
+        // its folders stand at the top again.
+        shell.update(cx, |shell, cx| shell.ask_to_remove_group(group, cx));
+        cx.run_until_parked();
+        assert_eq!(shell.update(cx, |shell, _| shell.sidebar.groups.len()), 1, "asking removes nothing");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("group-remove-confirm", cx);
+        })
+        .unwrap();
+        until(cx, &shell, "the group to go", |shell| shell.sidebar.groups.is_empty());
+        let mut left = shell.update(cx, |shell, _| shown(shell));
+        left.sort();
+        assert_eq!(left, ["one", "three", "two", "留着"], "every folder is still there, none set in");
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
     /// A folder's own actions: an alias typed into its row, the agent new
     /// conversations in it start with, and taking it off the list, which
     /// closes its tabs and keeps its conversations.
@@ -8012,7 +8575,7 @@ mod tests {
     /// Built through the core itself, so the fixture is whatever the real
     /// tables and queries produce.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_sidebar_lists_folders_with_their_conversations_newest_first() {
+    async fn the_sidebar_lists_folders_in_the_users_order_with_their_conversations_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::boot(dir.path().join("data")).await.expect("the core boots");
         let conn = &core.state.db.conn;
@@ -8042,19 +8605,21 @@ mod tests {
             Row::Chats => "[chats]".to_string(),
             Row::Conversation(index) => sidebar.conversations[*index].title.clone().unwrap(),
             Row::Folder { folder, conversations } => format!("[{}:{conversations}]", sidebar.folders[*folder].name),
+            Row::Group { group, folders } => format!("<{}:{folders}>", sidebar.groups[*group].name),
         };
 
-        // The most recently opened folder first, its newest conversation
+        // The folders in the user's order, which until they are moved is
+        // the order they were opened in; each folder's newest conversation
         // first; the folder with nothing in it keeps its header, which is
         // where a first conversation is started from.
         let rows = flatten(&sidebar, &HashSet::new(), "", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
-        assert_eq!(shown, ["[newer:2]", "c", "b", "[empty:0]", "[older:1]", "a"]);
+        assert_eq!(shown, ["[older:1]", "a", "[empty:0]", "[newer:2]", "c", "b"]);
 
         // A collapsed folder keeps its header and its count.
         let rows = flatten(&sidebar, &HashSet::from([newer]), "", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
-        assert_eq!(shown, ["[newer:2]", "[empty:0]", "[older:1]", "a"]);
+        assert_eq!(shown, ["[older:1]", "a", "[empty:0]", "[newer:2]"]);
 
         // A search lists the titles that contain it, in any case, with the
         // folders they are in and nothing else; a collapsed folder opens.
@@ -8072,7 +8637,7 @@ mod tests {
         let sidebar = core.sidebar().await.expect("the sidebar loads");
         let rows = flatten(&sidebar, &HashSet::new(), "", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();
-        assert_eq!(shown, ["[pinned]", "c", "a", "[newer:1]", "b", "[empty:0]", "[older:0]"]);
+        assert_eq!(shown, ["[pinned]", "c", "a", "[older:0]", "[empty:0]", "[newer:1]", "b"]);
         // A search reaches them too.
         let rows = flatten(&sidebar, &HashSet::new(), "a", None);
         let shown: Vec<String> = rows.iter().map(|row| title_at(&sidebar, row)).collect();

@@ -20,6 +20,7 @@ pub mod details;
 pub mod files;
 pub mod fonts;
 pub mod gitlog;
+pub mod groups;
 pub mod guard;
 pub mod i18n;
 pub mod importing;

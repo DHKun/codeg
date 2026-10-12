@@ -158,7 +158,7 @@
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
 | 3.1 | 打开、新建、克隆文件夹 | `layout/new-folder-dropdown`、`clone-dialog`、`workspace-folder-dialog` | `open_folder`、`create_folder_directory`、`clone_repository`、`add_folder_to_history` | `folder://changed` | 目录选择对话框（S5） | 进行中。侧栏顶上的「打开文件夹」弹出系统的目录选择框，选中的目录加进列表；「⋯」菜单里的「克隆仓库」填地址和目标目录，克隆完加进列表。新建空目录没做（目录选择框里可以新建） |
-| 3.2 | 文件夹分组、排序、别名、颜色、默认 agent、从工作区移除 | `conversations/sidebar-folder-group-header`、`layout/sidebar-section-order-control` | `list_folder_groups` 等、`apply_sidebar_layout`、`update_folder_alias`、`update_folder_color`、`update_folder_default_agent` | `folder-group://changed`、`folder://changed` | 拖拽排序 | 进行中。文件夹右键菜单：别名、默认智能体、复制路径、在文件管理器中显示、从工作区移除；列表只列在工作区里的文件夹。分组、拖动排序、颜色没做 |
+| 3.2 | 文件夹分组、排序、别名、颜色、默认 agent、从工作区移除 | `conversations/sidebar-folder-group-header`、`layout/sidebar-section-order-control` | `list_folder_groups` 等、`apply_sidebar_layout`、`update_folder_alias`、`update_folder_color`、`update_folder_default_agent` | `folder-group://changed`、`folder://changed` | 拖拽排序 | 进行中。文件夹右键菜单：别名、默认智能体、移动到分组（含新建分组）、修改颜色、上移下移、复制路径、在文件管理器中显示、从工作区移除。分组：标题行可折叠，右键重命名、改颜色、上移下移、删除（先确认）。顺序由核心保存，和旧版一致；工作树跟在它的仓库下面。列表只列在工作区里的文件夹。拖动排序没做（用上移下移代替）；分组的折叠状态不保存 |
 | 3.3 | 多文件夹工作区（文件夹链接） | `layout/workspace-folder-dialog` | `list_folder_links` 等 6 个 | `folder://links-changed` | — | 未开始 |
 | 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；拖动排序、右键菜单（关闭、关闭其它、关闭所有）、重新打开关掉的标签；没有固定；快捷键见 3.9 |
 | 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 未开始 |
