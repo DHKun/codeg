@@ -40,20 +40,20 @@
 |---|---|---|---|---|
 | S1 | `fix-path-env` | 抓登录 shell 的环境变量 | 自己实现：清理环境、超时、防重入标记、失败回退（故障一） | 完成。`native/src/guard.rs`，结果在登录会话内缓存 |
 | S2 | `tauri-plugin-single-instance` | 单实例，第二次启动把参数转给已运行的实例 | Unix socket 或 D-Bus 名字 | 完成。`native/src/instance.rs`，`flock` 加 Unix socket |
-| S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 进行中。`codeg://session/<数字>` 和 `codeg://workspace?conversationId=` 能打开对应会话（冷启动和已在运行两种情况都行）；按 agent 自己的会话 id 打开、注册 scheme 还没做 |
+| S3 | `tauri-plugin-deep-link` | `codeg://` 深链接，逻辑在 `deep_link.rs` | `.desktop` 的 `x-scheme-handler`，参数走 S2 转交 | 完成。`docs/url-scheme.md` 里的几种形式都认（按编号、按 agent 自己的会话 id、`workspace?…`、`open`），解析和查找用的是核心自己的函数；冷启动和已在运行两种情况都行。`install.sh` 写桌面入口并把 `codeg://` 的默认处理程序指过来 |
 | S4 | `tauri-plugin-window-state` | 记住窗口大小、位置、最大化 | 自己存。Wayland 客户端不能设置自己的位置，位置只能靠 KWin | 进行中。大小和是否最大化存在数据目录的小文件里，下次按它打开。位置由 KWin 管，没存 |
 | S5 | `tauri-plugin-dialog` | 文件和目录选择、确认框 | xdg-desktop-portal FileChooser，弹 KDE 原生对话框 | 进行中。选图片文件和选目录用的是 gpui 的系统对话框（走桌面门户）；保存对话框还没用到 |
 | S6 | `tauri-plugin-opener` | 用系统程序打开文件、目录、链接 | portal OpenURI 或 `xdg-open` | 进行中。回答里的链接由工具包交给系统打开；文件面板右键「打开于 · 文件管理器」。用默认程序打开、用 VS Code 打开没做 |
 | S7 | `tauri-plugin-notification` | 系统通知，含点击回到会话 | `org.freedesktop.Notifications` | 进行中。一轮结束或开始等用户（权限、提问）时，用户没在看那个会话就发系统通知，点击回到会话；设置页有开关和测试通知。按事件细分、提示音、隐藏内容没做。点击后能否把窗口提到最前取决于 KWin（没有传激活令牌） |
-| S8 | Tauri `tray-icon` | 托盘图标和菜单，关闭时隐藏到托盘 | StatusNotifierItem | 未开始 |
-| S9 | `tauri-plugin-autostart` | 开机自启 | XDG autostart 的 `.desktop` | 未开始 |
+| S8 | Tauri `tray-icon` | 托盘图标和菜单，关闭时隐藏到托盘 | StatusNotifierItem | 进行中。设置里选了「最小化到托盘」后在托盘放一个图标（`ksni`，StatusNotifierItem），菜单两项：显示窗口、退出。只有程序自己正常运行时才放；冒烟和测试不放。没在你的桌面上实际看过 |
+| S9 | `tauri-plugin-autostart` | 开机自启 | XDG autostart 的 `.desktop` | 完成。设置页「系统」里的开关写或删 `~/.config/autostart/codeg-native.desktop`，启动的是安装脚本写的那个启动器；从源码目录直接跑的构建不提供这个开关 |
 | S10 | `tauri-plugin-global-shortcut` | computer use 的全局停止键 | portal GlobalShortcuts。首次需要用户在系统对话框里确认 | 未开始 |
 | S11 | `keyring`（挂在 `tauri-runtime` 下） | 令牌存进系统密钥环 | Secret Service。需要把 `keyring` 从 `tauri-runtime` 里拆出来 | 完成。核心里拆出了 `os-keyring` 这个 feature（`CORE_PATCHES.md` 第 4、5 条）；原生端只在安装用的构建里打开它 |
-| S12 | `tauri-plugin-updater`、`tauri-plugin-process` | 自动更新与重启 | 另行处理，做之前先问用户 | 未开始 |
-| S13 | `handle_main_close_request` | 关闭主窗口时按设置隐藏、询问或退出；有运行中的终端要确认 | 照搬逻辑 | 进行中。有会话在跑或有终端开着时，关窗先问一句。最小化到托盘和「记住我的选择」没做（托盘还没有） |
+| S12 | `tauri-plugin-updater`、`tauri-plugin-process` | 自动更新与重启 | 另行处理，做之前先问用户 | 不做（用户 2026-10-09 交给我定）。这是从本仓库源码构建的自用版本，更新就是拉上游后重新跑 `install.sh`。设置页「常规」最下面显示版本和构建时的提交 |
+| S13 | `handle_main_close_request` | 关闭主窗口时按设置隐藏、询问或退出；有运行中的终端要确认 | 照搬逻辑 | 进行中。有会话在跑或有终端开着时，关窗先问一句。设置页「常规」里选「退出 codeg」或「最小化到托盘」（和旧版同一个设置项）。选了后者且托盘可用时，关窗口后进程和核心留着（自动化、待办任务照常跑），从托盘或再次启动重新开窗口；**窗口里开着的会话和终端会随窗口结束**，这点和旧版的隐藏窗口不同。「每次询问」没做，按「退出」处理 |
 | S14 | `workspace_windows` | 多个工作区窗口，退出时记录、下次启动恢复 | 多窗口 | 未开始 |
 | S15 | `commands/windows.rs` | 设置、提交、合并、stash、推送、导入会话、项目启动器各自的独立窗口 | 多窗口或应用内面板，按「轻快」取舍 | 未开始 |
-| S16 | `shut_down` | 退出时收尾：停终端、停预览服务、记桌宠状态 | 照搬 | 进行中。关窗即退出，退出前关闭全部会话并结束 agent 进程（实测无残留）；「关到托盘」和退出确认没做 |
+| S16 | `shut_down` | 退出时收尾：停终端、停预览服务、记桌宠状态 | 照搬 | 进行中。退出前关闭全部会话并结束 agent 进程（实测无残留）。留在托盘时不做这一步，只结束窗口里的会话和终端；从托盘点「退出」时才收尾 |
 | S17 | `apply_webview_rendering_override` | WebKit 渲染模式开关 | 不需要 | 不做 |
 | S18 | `app_menu`（仅 macOS） | 应用菜单 | — | 不做 |
 
