@@ -165,7 +165,7 @@
 | 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 完成。右侧面板有「变更」「文件」「提交」「会话详情」四项，共用位置 |
 | 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 进行中。`Ctrl+P` 弹出：快捷操作、会话（按标题）、在某文件夹新建会话、当前文件夹的文件；回车执行。按 agent 筛选、搜会话内容没做 |
-| 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。自定义键位没做 |
+| 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。键位可以在设置页里改（见 6.10） |
 | 3.10 | 标题栏与窗口控制 | `layout/app-title-bar`、`folder-title-bar`、`window-controls` | — | — | 用系统标题栏还是自绘，阶段 2 定 | 未开始 |
 | 3.11 | 状态栏：统计、MCP、任务、computer use、更新、告警 | `layout/status-bar*` | `get_stats`、`get_codeg_mcp_service_status`、`work_task_attention_count` | 多个 | — | 进行中。左边的会话数点了打开 Token 用量页；`codeg-mcp` 一项带状态圆点（运行中绿、未运行红、伴生程序缺失黄、没开工具组灰），菜单里是地址、伴生程序位置、会话数、进行中的委派、深度上限、上次错误，以及刷新、启动服务、打开设置。有任务等你处理时显示「等你处理 N」，点了打开看板。computer use、更新、告警没做 |
 | 3.12 | 文件夹命令（一键跑脚本） | `layout/command-dropdown`、`command-manage-dialog` | `list_folder_commands` 等 6 个 | — | 配合终端 | 进行中。状态栏「命令」：列出最前面那个会话所在文件夹的命令，点一条就在该文件夹里新开一个终端跑它；添加、删除。改名、改内容、拖动排序、停止正在跑的命令没做 |
