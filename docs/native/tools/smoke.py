@@ -648,6 +648,12 @@ def check_session() -> dict:
     run.link("codeg://dev/tab?index=0")
     time.sleep(0.6)
     run.screenshot("7b-tabs.png", shots)
+    # The two of them side by side, and back to one.
+    run.link("codeg://dev/tile")
+    time.sleep(1.0)
+    run.screenshot("7d-tiled.png", shots)
+    run.link("codeg://dev/tile")
+    time.sleep(0.4)
     # A prompt is still held in the second tab, so its close button asks
     # first; the second press closes it.
     run.link("codeg://dev/close-tab?index=1")

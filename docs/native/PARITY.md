@@ -51,8 +51,8 @@
 | S11 | `keyring`（挂在 `tauri-runtime` 下） | 令牌存进系统密钥环 | Secret Service。需要把 `keyring` 从 `tauri-runtime` 里拆出来 | 完成。核心里拆出了 `os-keyring` 这个 feature（`CORE_PATCHES.md` 第 4、5 条）；原生端只在安装用的构建里打开它 |
 | S12 | `tauri-plugin-updater`、`tauri-plugin-process` | 自动更新与重启 | 另行处理，做之前先问用户 | 不做（用户 2026-10-09 交给我定）。这是从本仓库源码构建的自用版本，更新就是拉上游后重新跑 `install.sh`。设置页「常规」最下面显示版本和构建时的提交 |
 | S13 | `handle_main_close_request` | 关闭主窗口时按设置隐藏、询问或退出；有运行中的终端要确认 | 照搬逻辑 | 进行中。有会话在跑或有终端开着时，关窗先问一句。设置页「常规」里选「退出 codeg」或「最小化到托盘」（和旧版同一个设置项）。选了后者且托盘可用时，关窗口后进程和核心留着（自动化、待办任务照常跑），从托盘或再次启动重新开窗口；正在进行的会话回合不会断（窗口再开时接回去看），**终端会随窗口结束**，这点和旧版的隐藏窗口不同。「每次询问」没做，按「退出」处理 |
-| S14 | `workspace_windows` | 多个工作区窗口，退出时记录、下次启动恢复 | 多窗口 | 未开始 |
-| S15 | `commands/windows.rs` | 设置、提交、合并、stash、推送、导入会话、项目启动器各自的独立窗口 | 多窗口或应用内面板，按「轻快」取舍 | 未开始 |
+| S14 | `workspace_windows` | 多个工作区窗口，退出时记录、下次启动恢复 | 多窗口 | 不适用，同 3.7：记录和恢复的是远程工作区的窗口 |
+| S15 | `commands/windows.rs` | 设置、提交、合并、stash、推送、导入会话、项目启动器各自的独立窗口 | 多窗口或应用内面板，按「轻快」取舍 | 不做成独立窗口。设置、提交、合并与冲突、贮藏、推送、导入会话都是主窗口里的页面或面板；项目启动器没做 |
 | S16 | `shut_down` | 退出时收尾：停终端、停预览服务、记桌宠状态 | 照搬 | 进行中。退出前关闭全部会话并结束 agent 进程（实测无残留）。留在托盘时不做这一步：空闲的会话和终端随窗口结束，正在跑一轮的会话留在核心里接着跑；从托盘点「退出」时才收尾 |
 | S17 | `apply_webview_rendering_override` | WebKit 渲染模式开关 | 不需要 | 不做 |
 | S18 | `app_menu`（仅 macOS） | 应用菜单 | — | 不做 |
@@ -161,9 +161,9 @@
 | 3.2 | 文件夹分组、排序、别名、颜色、默认 agent、从工作区移除 | `conversations/sidebar-folder-group-header`、`layout/sidebar-section-order-control` | `list_folder_groups` 等、`apply_sidebar_layout`、`update_folder_alias`、`update_folder_color`、`update_folder_default_agent` | `folder-group://changed`、`folder://changed` | 拖拽排序 | 进行中。文件夹右键菜单：别名、默认智能体、移动到分组（含新建分组）、修改颜色、上移下移、复制路径、在文件管理器中显示、从工作区移除。分组：标题行可折叠，右键重命名、改颜色、上移下移、删除（先确认）。顺序由核心保存，和旧版一致；工作树跟在它的仓库下面。列表只列在工作区里的文件夹。拖动排序没做（用上移下移代替）；分组的折叠状态不保存 |
 | 3.3 | 多文件夹工作区（文件夹链接） | `layout/workspace-folder-dialog` | `list_folder_links` 等 6 个 | `folder://links-changed` | — | 未开始 |
 | 3.4 | 标签页：打开、关闭、拖动排序、持久化 | `tabs/` | `list_opened_tabs`、`save_opened_tabs` | `tabs://changed` | 标签栏，拖拽 | 进行中。打开、切换、关闭、持久化（与旧版共用同一张表）、重启恢复、状态圆点；拖动排序、右键菜单（关闭、关闭其它、关闭所有）、重新打开关掉的标签；没有固定；快捷键见 3.9 |
-| 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 未开始 |
+| 3.5 | 分栏和并排对话 | `conversations/group-split-handle`、`tile-scroll-container`、`conversation-detail-panel` | 布局怎么持久化待核对 | — | 可拖动分栏 | 进行中。「平铺显示」：标签右键菜单里打开后，所有打开的会话在主区里并排，各占一栏、各有自己的输入框，太多时横向滚动；点哪一栏哪一栏就是「最前面」的（旁边的变更、文件面板跟着它）；再点「取消平铺」回到一次看一个。「向右拆分 / 向下拆分」那种两个分栏各带一组标签的做法没做；平铺的选择不保存 |
 | 3.6 | 右侧辅助面板：文件树、Git 改动、Git 日志、会话详情 | `layout/aux-panel*` | 见第 5 组 | — | 分栏 | 完成。右侧面板有「变更」「文件」「提交」「会话详情」四项，共用位置 |
-| 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 未开始 |
+| 3.7 | 多窗口与恢复 | `layout/workspace-chrome-controller` | `open_folder_window`、`take_workspace_restore_failures` | `workspace://restore-failed` | 多窗口（S14） | 不适用。旧版的「多个工作区窗口」指本地主窗口加各个远程工作区的窗口（每个保存的远程连接一个），远程工作区这次不做。留在托盘后重开窗口见 S13 |
 | 3.8 | 命令面板 | `cmdk` 的调用处 | — | — | 模糊匹配弹窗 | 进行中。`Ctrl+P` 弹出：快捷操作、会话（按标题）、在某文件夹新建会话、当前文件夹的文件；回车执行。按 agent 筛选、搜会话内容没做 |
 | 3.9 | 应用内快捷键 | `settings/shortcut-settings`、`hooks/` | — | `app://close-shortcut` | 键位映射 | 进行中。旧版的默认键位都有了（标签页、新会话、侧栏、辅助面板、终端、设置、打开文件夹、搜索、缩放）。`Ctrl+Shift+T` 重开刚关的标签。键位可以在设置页里改（见 6.10） |
 | 3.10 | 标题栏与窗口控制 | `layout/app-title-bar`、`folder-title-bar`、`window-controls` | — | — | 用系统标题栏还是自绘，阶段 2 定 | 未开始 |

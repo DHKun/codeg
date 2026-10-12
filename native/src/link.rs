@@ -104,6 +104,8 @@ pub enum DevCommand {
     Fetch,
     /// Show changes the other way: side by side, or as one column.
     DiffLayout,
+    /// Lay the open conversations side by side, or go back to one.
+    Tile,
     /// In the sidebar: make a group of folders by this name and put the
     /// folder named by its path's last part into it, in this colour.
     Group { name: String, folder: Option<String>, colour: Option<String> },
@@ -207,6 +209,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "remotes" => Some(DevCommand::Remotes),
         "fetch" => Some(DevCommand::Fetch),
         "diff-layout" => Some(DevCommand::DiffLayout),
+        "tile" => Some(DevCommand::Tile),
         "group" => value("name").map(|name| DevCommand::Group { name, folder: value("folder"), colour: value("colour") }),
         "skill" => Some(DevCommand::Skill { agent: value("agent"), pick: value("pick").and_then(|pick| pick.parse().ok()) }),
         "tasks" => Some(DevCommand::Tasks {
@@ -358,6 +361,7 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/remotes"), Some(DevCommand::Remotes));
         assert_eq!(dev_command("codeg://dev/fetch"), Some(DevCommand::Fetch));
         assert_eq!(dev_command("codeg://dev/diff-layout"), Some(DevCommand::DiffLayout));
+        assert_eq!(dev_command("codeg://dev/tile"), Some(DevCommand::Tile));
         assert_eq!(
             dev_command("codeg://dev/group?name=%E5%B7%A5%E4%BD%9C&folder=api&colour=blue"),
             Some(DevCommand::Group { name: "工作".into(), folder: Some("api".into()), colour: Some("blue".into()) })

@@ -169,6 +169,10 @@ enum Page {
     Tasks,
 }
 
+/// The least a conversation is given of the main area's width when they
+/// are laid side by side: below this a line of code no longer reads.
+const TILE_MIN_WIDTH: f32 = 380.;
+
 /// The main window the application's keys act on: the one made last.
 struct Front(WeakEntity<Shell>, AnyWindowHandle);
 
@@ -426,6 +430,9 @@ pub struct Shell {
     deleting: Option<i32>,
     /// The folder whose row is a box to type its alias into.
     aliasing: Option<(i32, Entity<InputState>)>,
+    /// Whether the open conversations are laid side by side, all on
+    /// screen at once, in place of the one in front.
+    tiled: bool,
     /// The action a new chord is being pressed for, on the settings page.
     recording: Option<&'static str>,
     /// What has the keyboard while one is.
@@ -629,6 +636,7 @@ impl Shell {
             renaming_since: Instant::now(),
             deleting: None,
             aliasing: None,
+            tiled: false,
             recording: None,
             record_focus: cx.focus_handle(),
             collapsed_groups: HashSet::new(),
@@ -1393,6 +1401,24 @@ impl Shell {
         self.tabs_changed(cx);
     }
 
+    /// Whether the open conversations are laid side by side.
+    pub fn is_tiled(&self) -> bool {
+        self.tiled
+    }
+
+    /// Lay the open conversations side by side, each with its own box to
+    /// type in; or go back to showing the one in front.
+    pub fn set_tiled(&mut self, tiled: bool, cx: &mut Context<Self>) {
+        if self.tiled == tiled {
+            return;
+        }
+        self.tiled = tiled;
+        self.page = Page::Conversations;
+        // Those that were never in front have no view yet.
+        self.fill_front_tab_soon(cx);
+        cx.notify();
+    }
+
     /// Close a tab, and with it its session. A tab with a turn running
     /// asks first: the first call only arms it, the second closes.
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1699,14 +1725,22 @@ impl Shell {
 
     fn fill_front_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(front), Some(core)) = (self.tabs.active(), self.core.clone()) else { return };
-        if self.tabs.tabs()[front].content.is_none() {
+        // The one in front; and, laid side by side, every one of them.
+        let wanted: Vec<usize> = match self.tiled {
+            true => (0..self.tabs.len()).collect(),
+            false => vec![front],
+        };
+        let mut gone = Vec::new();
+        for index in wanted {
+            if self.tabs.tabs()[index].content.is_some() {
+                continue;
+            }
             cx.notify();
-            let spec = self.tabs.tabs()[front].spec.clone();
+            let spec = self.tabs.tabs()[index].spec.clone();
             let Some(subject) = self.subject_of(&spec) else {
                 // Its conversation or folder is gone.
-                self.tabs.close(front);
-                self.tabs_changed(cx);
-                return;
+                gone.push(index);
+                continue;
             };
             // Before the settings were read, every agent is offered.
             let choices = match (subject.conversation_id, self.choices.is_empty()) {
@@ -1715,15 +1749,24 @@ impl Shell {
                 (None, false) => self.choices.clone(),
             };
             let catalog = self.catalog.clone();
-            let view = cx.new(|cx| ConversationView::new(core, subject, catalog, choices, window, cx));
+            let view = cx.new(|cx| ConversationView::new(core.clone(), subject, catalog, choices, window, cx));
             cx.subscribe(&view, Self::on_conversation_event).detach();
-            if let Some(tab) = self.tabs.get_mut(front) {
+            if let Some(tab) = self.tabs.get_mut(index) {
                 tab.content = Some(view);
             }
         }
+        if !gone.is_empty() {
+            for index in gone.into_iter().rev() {
+                self.tabs.close(index);
+            }
+            self.tabs_changed(cx);
+            return;
+        }
+        let Some(front) = self.tabs.active() else { return };
         for (index, tab) in self.tabs.tabs().iter().enumerate() {
             if let Some(view) = &tab.content {
-                view.update(cx, |view, _| view.set_visible(index == front));
+                // On screen: the one in front, or all of them side by side.
+                view.update(cx, |view, _| view.set_visible(self.tiled || index == front));
             }
         }
         if std::mem::take(&mut self.focus_front) {
@@ -3495,6 +3538,7 @@ impl Shell {
             DevCommand::Remotes => "remotes",
             DevCommand::Fetch => "fetch",
             DevCommand::DiffLayout => "diff-layout",
+            DevCommand::Tile => "tile",
             DevCommand::Skill { .. } => "skill",
             DevCommand::Group { .. } => "group",
             DevCommand::Automations { .. } => "automations",
@@ -3669,6 +3713,10 @@ impl Shell {
                 if let Some(changes) = &self.changes {
                     changes.update(cx, |changes, cx| changes.fetch(cx));
                 }
+            }
+            DevCommand::Tile => {
+                let tiled = !self.tiled;
+                self.set_tiled(tiled, cx);
             }
             DevCommand::DiffLayout => {
                 let side_by_side = !crate::diff::SideBySide::get(cx);
@@ -4974,7 +5022,13 @@ impl Shell {
                 (false, false) => None,
             };
             let armed = self.closing == Some(index);
-            let labels = [self.t("Folder.tabs.close"), self.t("Folder.tabs.closeOthers"), self.t("Folder.tabs.closeAll")];
+            let labels = [
+                self.t("Folder.tabs.close"),
+                self.t("Folder.tabs.closeOthers"),
+                self.t("Folder.tabs.closeAll"),
+                self.t(if self.tiled { "Folder.tabs.untileDisplay" } else { "Folder.tabs.tileDisplay" }),
+            ];
+            let tiled = self.tiled;
             let (shell, dragged) = (cx.entity().downgrade(), DraggedTab { index, title: title.clone() });
             h_flex()
                 .id(("tab-frame", index))
@@ -4994,16 +5048,22 @@ impl Shell {
                 .drag_over::<DraggedTab>(|tab, _, _, cx| tab.bg(cx.theme().accent))
                 .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| this.move_tab(dragged.index, index, cx)))
                 .context_menu(move |menu, _, _| {
-                    let [close, others, all] = labels.clone();
+                    let [close, others, all, tile] = labels.clone();
                     let on = |act: fn(&mut Shell, usize, &mut Context<Shell>)| {
                         let shell = shell.clone();
                         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             let _ = shell.update(cx, |this, cx| act(this, index, cx));
                         }
                     };
+                    let tiling = shell.clone();
                     menu.item(PopupMenuItem::new(close).on_click(on(|this, index, cx| this.close_tab(index, cx))))
                         .item(PopupMenuItem::new(others).on_click(on(|this, index, cx| this.close_tabs_but(Some(index), cx))))
                         .item(PopupMenuItem::new(all).on_click(on(|this, _, cx| this.close_tabs_but(None, cx))))
+                        .separator()
+                        // All of them on screen at once, or back to one.
+                        .item(PopupMenuItem::new(tile).on_click(move |_, _, cx| {
+                            let _ = tiling.update(cx, |this, cx| this.set_tiled(!tiled, cx));
+                        }))
                 })
                 .child(
                     h_flex()
@@ -5047,6 +5107,42 @@ impl Shell {
         let front = self.tabs.active_tab().and_then(|tab| tab.content.clone());
         if self.tabs.is_empty() {
             return self.render_welcome(cx);
+        }
+        // Side by side: every conversation that is open, each in a column
+        // of its own, the one in front marked. With more than fit, the row
+        // is scrolled sideways rather than squeezing them unreadable.
+        if self.tiled && self.tabs.len() > 1 {
+            let active = self.tabs.active();
+            let views: Vec<(usize, Entity<ConversationView>)> = self.tabs.tabs().iter().enumerate().filter_map(|(index, tab)| Some((index, tab.content.clone()?))).collect();
+            let bar = self.render_tab_bar(cx);
+            let (border, marked) = (cx.theme().border, cx.theme().primary);
+            let tiles: Vec<AnyElement> = views.into_iter().map(|(index, view)| {
+                div()
+                    .id(("tile", index))
+                    .test_support()
+                    .flex_1()
+                    .min_w(px(TILE_MIN_WIDTH))
+                    .h_full()
+                    .border_r_1()
+                    .border_t_2()
+                    .border_color(border)
+                    .when(active == Some(index), |tile| tile.border_color(marked))
+                    // A click anywhere in it brings its tab to the front:
+                    // the panels beside the conversations follow that one.
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        if this.tabs.active() != Some(index) {
+                            this.tabs.activate(index);
+                            this.tabs_changed(cx);
+                        }
+                    }))
+                    .child(view)
+                    .into_any_element()
+            }).collect();
+            return v_flex()
+                .size_full()
+                .child(bar)
+                .child(h_flex().id("tiles").flex_1().min_h_0().w_full().overflow_x_scroll().children(tiles))
+                .into_any_element();
         }
         v_flex()
             .size_full()
@@ -8576,6 +8672,74 @@ mod tests {
         });
         shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
         until(cx, &shell, "the chats to go", |shell| shell.rows == [Row::Folder { folder: shell.rows.iter().find_map(|row| match row { Row::Folder { folder, .. } => Some(*folder), _ => None }).unwrap_or(0), conversations: 0 }]);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// Side by side: every open conversation is on screen at once, also
+    /// the ones that were never in front and so had no view yet; a click in
+    /// one brings its tab to the front; and back to one at a time.
+    #[gpui_kit::test]
+    fn the_open_conversations_are_laid_side_by_side(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (window, shell) = open_shell(cx, &data, &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, work.to_str().unwrap()).await.unwrap().id;
+            let mut ids = Vec::new();
+            for title in ["甲", "乙", "丙"] {
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 3);
+        // Three tabs, opened one after another: only the last was ever in front and has a view.
+        shell.update(cx, |shell, cx| {
+            for id in &ids {
+                shell.open_conversation(*id, cx);
+            }
+        });
+        until(cx, &shell, "the front tab's view", |shell| shell.tabs.len() == 3 && shell.tabs.active_tab().is_some_and(|tab| tab.content.is_some()));
+        let with_views = |shell: &Shell| shell.tabs.tabs().iter().filter(|tab| tab.content.is_some()).count();
+        assert_eq!(shell.update(cx, |shell, _| (with_views(shell), shell.is_tiled())), (1, false));
+        let tiles = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (0..3usize).filter(|index| window.try_find(("tile", *index)).is_some()).count()
+            })
+            .unwrap()
+        };
+        assert_eq!(tiles(cx), 0);
+
+        shell.update(cx, |shell, cx| shell.set_tiled(true, cx));
+        until(cx, &shell, "a view for each", |shell| with_views(shell) == 3);
+        assert_eq!(tiles(cx), 3);
+        // A click in the first brings its tab to the front.
+        assert_eq!(shell.update(cx, |shell, _| shell.front_tab()), Some(2));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("tile", 0usize), cx);
+        })
+        .unwrap();
+        assert_eq!(shell.update(cx, |shell, _| shell.front_tab()), Some(0));
+        // With one tab left there is nothing to lay beside it.
+        shell.update(cx, |shell, cx| shell.close_tabs_but(Some(0), cx));
+        assert_eq!(tiles(cx), 0);
+        assert!(shell.update(cx, |shell, _| shell.is_tiled()), "still chosen, for when there are more again");
+        shell.update(cx, |shell, cx| shell.open_conversation(ids[1], cx));
+        until(cx, &shell, "the second again", |shell| with_views(shell) == 2);
+        assert_eq!(tiles(cx), 2);
+        // Back to one at a time.
+        shell.update(cx, |shell, cx| shell.set_tiled(false, cx));
+        assert_eq!(tiles(cx), 0);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
