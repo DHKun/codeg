@@ -18,6 +18,7 @@ pub mod core;
 pub mod credentials;
 pub mod custom;
 pub mod details;
+pub mod diff;
 pub mod files;
 pub mod fonts;
 pub mod gitlog;

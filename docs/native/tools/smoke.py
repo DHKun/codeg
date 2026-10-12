@@ -1001,6 +1001,12 @@ def check_changes() -> dict:
     run.link("codeg://dev/changes")
     time.sleep(1.5)
     run.screenshot("4-changes.png", shots)
+    # The same change set side by side, and back.
+    run.link("codeg://dev/diff-layout")
+    time.sleep(0.8)
+    run.screenshot("4-changes-side-by-side.png", shots)
+    run.link("codeg://dev/diff-layout")
+    time.sleep(0.4)
     # The repository's remotes, under the branch bar: two made-up ones, one
     # with a password in its address, which is not shown.
     git("remote", "add", "origin", "https://git.example.invalid/demo/demo.git")

@@ -81,6 +81,8 @@ pub struct LogView {
     /// The file of it whose change is shown.
     picked: Option<String>,
     diff: Vec<DiffRow>,
+    /// The same change set side by side, for when it is shown that way.
+    paired: Vec<crate::diff::Paired>,
     /// Counts what was asked for, so that an answer that comes back after
     /// a later question is dropped.
     asked: u64,
@@ -100,6 +102,7 @@ impl LogView {
             files: Vec::new(),
             picked: None,
             diff: Vec::new(),
+            paired: Vec::new(),
             asked: 0,
             commits_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
@@ -150,6 +153,7 @@ impl LogView {
         self.files.clear();
         self.picked = None;
         self.diff.clear();
+        self.paired.clear();
     }
 
     /// Ask git again. The commit that was open stays open if it is still there.
@@ -252,6 +256,7 @@ impl LogView {
             };
             let _ = this.update(cx, |this, cx| {
                 if this.asked == asked {
+                    this.paired = crate::diff::side_by_side(&rows);
                     this.diff = rows;
                     this.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
@@ -321,6 +326,12 @@ impl LogView {
         range.filter_map(|index| Some(diff_row(self.diff.get(index)?, line_height, theme))).collect()
     }
 
+    fn render_paired(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let line_height = crate::fonts::code_line_height(cx);
+        let theme = cx.theme();
+        range.filter_map(|index| Some(crate::diff::paired_row(self.paired.get(index)?, line_height, theme))).collect()
+    }
+
     /// Under the list: the open commit's whole message, its files, and
     /// what it changed in the one picked.
     fn render_opened(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -373,12 +384,16 @@ impl LogView {
                         .children(files),
                 )
                 .child(
-                    uniform_list("commit-diff", self.diff.len(), cx.processor(Self::render_diff))
-                        .track_scroll(&self.diff_scroll)
-                        .flex_1()
-                        .min_h_0()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_size(theme.mono_font_size),
+                    // Side by side or as one column: as the changes panel was last set.
+                    match crate::diff::SideBySide::get(cx) {
+                        true => uniform_list("commit-diff-paired", self.paired.len(), cx.processor(Self::render_paired)),
+                        false => uniform_list("commit-diff", self.diff.len(), cx.processor(Self::render_diff)),
+                    }
+                    .track_scroll(&self.diff_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(theme.mono_font_size),
                 )
                 .into_any_element(),
         )

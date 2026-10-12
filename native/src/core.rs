@@ -69,6 +69,9 @@ const APPEARANCE_MODE_KEY: &str = "appearance_mode";
 /// build keeps its own in the webview's local storage, as CSS font stacks;
 /// there is nothing of it to read from here.
 const FONTS_KEY: &str = "native_fonts";
+/// The `app_metadata` key of whether changes are shown side by side. The
+/// Tauri build keeps the like in the webview's local storage.
+const DIFF_SIDE_BY_SIDE_KEY: &str = "native_diff_side_by_side";
 /// The `app_metadata` key of whether desktop notifications are sent. The
 /// Tauri build keeps its notification settings in the webview's local
 /// storage; this is the native shell's own.
@@ -2646,6 +2649,16 @@ impl Core {
     }
 
     /// The fonts the user chose. What cannot be read is no choice.
+    /// Whether changes are shown side by side (else as one column).
+    pub async fn diff_side_by_side(&self) -> bool {
+        matches!(app_metadata_service::get_value(&self.state.db.conn, DIFF_SIDE_BY_SIDE_KEY).await, Ok(Some(stored)) if stored == "true")
+    }
+
+    pub async fn set_diff_side_by_side(&self, side_by_side: bool) -> Result<(), String> {
+        let stored = if side_by_side { "true" } else { "false" };
+        app_metadata_service::upsert_value(&self.state.db.conn, DIFF_SIDE_BY_SIDE_KEY, stored).await.map_err(|error| error.to_string())
+    }
+
     pub async fn fonts(&self) -> crate::fonts::Fonts {
         match app_metadata_service::get_value(&self.state.db.conn, FONTS_KEY).await {
             Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),

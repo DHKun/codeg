@@ -126,6 +126,8 @@ pub struct ChangesView {
     changes: Vec<Change>,
     selected: Option<usize>,
     diff: Vec<DiffRow>,
+    /// The same change set side by side, for when it is shown that way.
+    paired: Vec<crate::diff::Paired>,
     /// Counts the loads asked for, so that an answer that comes back after
     /// a later one was asked for is dropped.
     asked: u64,
@@ -235,6 +237,7 @@ impl ChangesView {
             changes: Vec::new(),
             selected: None,
             diff: Vec::new(),
+            paired: Vec::new(),
             asked: 0,
             left_out: HashSet::new(),
             message,
@@ -284,6 +287,7 @@ impl ChangesView {
             self.rolling_back = None;
             self.selected = None;
             self.diff.clear();
+            self.paired.clear();
             self.changes.clear();
             self.refresh(cx);
         }
@@ -414,6 +418,7 @@ impl ChangesView {
             };
             let _ = this.update(cx, |this, cx| {
                 if this.asked == asked {
+                    this.paired = crate::diff::side_by_side(&rows);
                     this.diff = rows;
                     this.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
@@ -1290,6 +1295,27 @@ impl ChangesView {
         range.filter_map(|index| Some(diff_row(self.diff.get(index)?, line_height, theme))).collect()
     }
 
+    fn render_paired(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let line_height = crate::fonts::code_line_height(cx);
+        let theme = cx.theme();
+        range.filter_map(|index| Some(crate::diff::paired_row(self.paired.get(index)?, line_height, theme))).collect()
+    }
+
+    /// The change that is shown, set side by side.
+    pub fn paired(&self) -> &[crate::diff::Paired] {
+        &self.paired
+    }
+
+    /// Show changes side by side, or as one column: here and wherever else
+    /// a change is shown, and from now on.
+    pub fn set_side_by_side(&mut self, side_by_side: bool, cx: &mut Context<Self>) {
+        crate::diff::SideBySide::set(side_by_side, cx);
+        let core = self.core.clone();
+        drop(self.core.in_order(async move { core.set_diff_side_by_side(side_by_side).await }));
+        self.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
     fn notice(&self, text: impl Into<SharedString>, cx: &mut Context<Self>) -> AnyElement {
         div().flex_1().p_4().text_sm().text_color(cx.theme().muted_foreground).child(text.into()).into_any_element()
     }
@@ -1314,6 +1340,18 @@ impl Render for ChangesView {
                 t("Folder.auxPanel.tabs.changes"),
                 self.changes.len()
             )))
+            .child({
+                // The other way of showing a change: side by side, or as one column.
+                let side_by_side = crate::diff::SideBySide::get(cx);
+                div().id("changes-layout").test_support().child(
+                    Button::new("changes-layout-button")
+                        .ghost()
+                        .xsmall()
+                        .label(if side_by_side { "≡" } else { "◫" })
+                        .tooltip(t(if side_by_side { "Folder.diffPreview.viewMode.unified" } else { "Folder.diffPreview.viewMode.split" }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_side_by_side(!side_by_side, cx))),
+                )
+            })
             .child(
                 div().id("changes-refresh").test_support().child(
                     Button::new("changes-refresh-button")
@@ -1344,12 +1382,15 @@ impl Render for ChangesView {
                             .border_color(cx.theme().border),
                     )
                     .child(
-                        uniform_list("change", self.diff.len(), cx.processor(Self::render_diff))
-                            .track_scroll(&self.diff_scroll)
-                            .flex_1()
-                            .min_h_0()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(cx.theme().mono_font_size),
+                        match crate::diff::SideBySide::get(cx) {
+                            true => uniform_list("change-paired", self.paired.len(), cx.processor(Self::render_paired)),
+                            false => uniform_list("change", self.diff.len(), cx.processor(Self::render_diff)),
+                        }
+                        .track_scroll(&self.diff_scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size),
                     )
                     // What to call the commit, and the button that makes it.
                     .child(

@@ -707,14 +707,15 @@ impl Shell {
             let task = settings.spawn({
                 let core = settings.clone();
                 async move {
-                    let notifications = (core.notifications_enabled().await, core.close_to_tray().await);
+                    let notifications = (core.notifications_enabled().await, core.close_to_tray().await, core.diff_side_by_side().await);
                     (core.language_settings().await, core.appearance().await, core.fonts().await, core.opened_tabs().await, notifications)
                 }
             });
-            if let Ok((language, appearance, chosen, (tabs, version), (notifications, stay))) = task.await {
+            if let Ok((language, appearance, chosen, (tabs, version), (notifications, stay, side_by_side))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.notifications_on = notifications;
                     this.close_to_tray = stay;
+                    crate::diff::SideBySide::set(side_by_side, cx);
                     this.apply_language(language, window, cx);
                     // In the words of the language just read.
                     this.apply_close_to_tray(cx);
@@ -3392,6 +3393,7 @@ impl Shell {
             DevCommand::Changes => "changes",
             DevCommand::Remotes => "remotes",
             DevCommand::Fetch => "fetch",
+            DevCommand::DiffLayout => "diff-layout",
             DevCommand::Skill { .. } => "skill",
             DevCommand::Group { .. } => "group",
             DevCommand::Automations { .. } => "automations",
@@ -3565,6 +3567,12 @@ impl Shell {
             DevCommand::Fetch => {
                 if let Some(changes) = &self.changes {
                     changes.update(cx, |changes, cx| changes.fetch(cx));
+                }
+            }
+            DevCommand::DiffLayout => {
+                let side_by_side = !crate::diff::SideBySide::get(cx);
+                if let Some(changes) = &self.changes {
+                    changes.update(cx, |changes, cx| changes.set_side_by_side(side_by_side, cx));
                 }
             }
             DevCommand::Group { name, folder, colour } => {
@@ -6951,6 +6959,37 @@ mod tests {
         };
         assert_eq!(texts(LineKind::Removed, &diff), ["-    println!(\"hi\");"]);
         assert_eq!(texts(LineKind::Added, &diff), ["+    println!(\"你好\");"]);
+
+        // The same change side by side: the line taken out against the one
+        // put in, each with its number, and the lines that stayed on both
+        // sides. The switch is for every change shown, and is stored.
+        use crate::diff::{Paired, Side, SideBySide};
+        assert!(!cx.update(|cx| SideBySide::get(cx)));
+        let layout = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("changes-layout", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        layout(cx);
+        assert!(cx.update(|cx| SideBySide::get(cx)));
+        let line = |number: u32, text: &str| Side { number, text: text.to_string().into() };
+        let paired = panel.update(cx, |panel, _| panel.paired().to_vec());
+        assert_eq!(
+            paired.iter().filter(|row| !matches!(row, Paired::Across { .. })).cloned().collect::<Vec<_>>(),
+            [
+                Paired::Same { left: line(1, "fn main() {"), right: line(1, "fn main() {") },
+                Paired::Changed { left: Some(line(2, "    println!(\"hi\");")), right: Some(line(2, "    println!(\"你好\");")) },
+                Paired::Same { left: line(3, "}"), right: line(3, "}") },
+            ]
+        );
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert!(runtime.block_on(core.diff_side_by_side()));
+        layout(cx);
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert!(!cx.update(|cx| SideBySide::get(cx)) && !runtime.block_on(core.diff_side_by_side()));
 
         // Clicking the new file shows its content as the change.
         cx.update_window(window, |_, window, cx| {
