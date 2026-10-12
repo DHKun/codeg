@@ -19,6 +19,7 @@ use codeg_lib::acp::question::QuestionSpec;
 use gpui_kit::SharedString;
 
 use crate::conversation::Item;
+use crate::compaction::Compaction;
 use crate::tool::{self, ToolKind};
 
 /// A tool call waiting for the user's decision.
@@ -150,6 +151,9 @@ pub struct Live {
     /// The kind each tool call was first reported as: its input can arrive
     /// later, and is read for that kind.
     tool_kind: HashMap<String, ToolKind>,
+    /// What has been said so far of each compaction that is under way, by
+    /// the id of its tool call: a later word adds to an earlier.
+    compaction_meta: HashMap<String, serde_json::Value>,
     /// Whether the last item is assistant text or thinking still being
     /// streamed into (so the next delta extends it instead of starting anew).
     streaming_text: bool,
@@ -254,6 +258,7 @@ impl Live {
         self.items.clear();
         self.tool_at.clear();
         self.tool_kind.clear();
+        self.compaction_meta.clear();
         self.delegations.clear();
         self.notes.clear();
         self.streaming_text = false;
@@ -305,6 +310,7 @@ impl Live {
         self.tool_at.retain(|_, at| *at < keep);
         self.tool_at.extend(fresh.tool_at.into_iter().map(|(id, at)| (id, at + keep)));
         self.tool_kind.extend(fresh.tool_kind);
+        self.compaction_meta.extend(fresh.compaction_meta);
         self.items.extend(fresh.items);
         self.streaming_text = fresh.streaming_text;
         self.streaming_thought = fresh.streaming_thought;
@@ -412,9 +418,23 @@ impl Live {
             // Text of a sub-agent belongs inside its tool card; not shown yet.
             AcpEvent::ContentDelta { text, parent_tool_use_id: None } => self.push_text(text),
             AcpEvent::Thinking { text, parent_tool_use_id: None } => self.push_thought(text),
-            AcpEvent::ToolCall { tool_call_id, title, kind, status, content, raw_input, raw_output, images, .. } => {
+            AcpEvent::ToolCall { tool_call_id, title, kind, status, content, raw_input, raw_output, images, meta, .. } => {
                 self.close_streams();
                 let output = raw_output.clone().or_else(|| content.clone());
+                // Not a tool, but the agent making room in the conversation:
+                // a line across it.
+                if let Some(read) = Compaction::read(meta.as_ref()) {
+                    self.tool_at.insert(tool_call_id.clone(), self.items.len());
+                    self.touch(self.items.len());
+                    self.items.push(Item::Compaction {
+                        failed: read.error.is_some() || status == "failed",
+                        done: matches!(status.as_str(), "completed" | "failed"),
+                        summary: output.filter(|kept| read.has_summary && !kept.trim().is_empty()).map(Into::into),
+                        read,
+                    });
+                    self.compaction_meta.insert(tool_call_id.clone(), meta.clone().unwrap_or_default());
+                    return true;
+                }
                 let tool_kind = tool::kind_of_live(kind, title);
                 self.tool_kind.insert(tool_call_id.clone(), tool_kind);
                 self.tool_at.insert(tool_call_id.clone(), self.items.len());
@@ -429,10 +449,34 @@ impl Live {
                 });
             }
             AcpEvent::ToolCallUpdate {
-                tool_call_id, title, status, content, raw_input, raw_output, raw_output_append, images, ..
+                tool_call_id, title, status, content, raw_input, raw_output, raw_output_append, images, meta, ..
             } => {
                 let Some(at) = self.tool_at.get(tool_call_id).copied() else { return false };
                 self.touch(at);
+                if let Some(Item::Compaction { read, summary, failed, done }) = self.items.get_mut(at) {
+                    // What is said of it now is laid over what was said before:
+                    // the counts, and whether its output is the summary, may
+                    // only come with the end.
+                    if meta.is_some() {
+                        let known = crate::compaction::merged(self.compaction_meta.get(tool_call_id), meta.as_ref());
+                        if let Some(again) = Compaction::read(known.as_ref()) {
+                            *read = again;
+                        }
+                        self.compaction_meta.insert(tool_call_id.clone(), known.unwrap_or_default());
+                    }
+                    if let Some(text) = raw_output.as_ref().or(content.as_ref()).filter(|_| read.has_summary) {
+                        *summary = Some(match (raw_output_append.unwrap_or(false), summary.as_ref()) {
+                            (true, Some(so_far)) => format!("{so_far}{text}").into(),
+                            _ => text.clone().into(),
+                        });
+                    }
+                    if let Some(status) = status {
+                        *done = matches!(status.as_str(), "completed" | "failed");
+                        *failed = status == "failed";
+                    }
+                    *failed = *failed || read.error.is_some();
+                    return true;
+                }
                 let Some(Item::Tool { name, input, output, failed, done, images: shown }) = self.items.get_mut(at) else {
                     return false;
                 };
@@ -687,6 +731,61 @@ mod tests {
             meta: None,
             images: None,
         }
+    }
+
+    /// An agent making room: the call starts with only its mark, the counts
+    /// and the claim that its output is the summary come later, the summary
+    /// arrives in pieces, and it is never a tool card.
+    #[test]
+    fn a_compaction_is_a_line_of_its_own_that_later_words_fill_in() {
+        use serde_json::json;
+        let started = AcpEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            title: "Compact conversation".into(),
+            kind: "think".into(),
+            status: "in_progress".into(),
+            content: None,
+            raw_input: None,
+            raw_output: None,
+            locations: None,
+            meta: Some(json!({ "contextCompaction": { "version": 1, "trigger": "automatic" } })),
+            images: None,
+        };
+        let more = |status: Option<&str>, output: Option<&str>, append: bool, meta: Option<serde_json::Value>| AcpEvent::ToolCallUpdate {
+            tool_call_id: "c1".into(),
+            title: None,
+            status: status.map(Into::into),
+            content: None,
+            raw_input: None,
+            raw_output: output.map(Into::into),
+            raw_output_append: Some(append),
+            locations: None,
+            meta,
+            images: None,
+        };
+        let mut live = Live::default();
+        assert!(live.apply(&started));
+        let at = live.items.len() - 1;
+        let Item::Compaction { read, summary, failed, done } = &live.items[at] else { panic!("not a compaction: a tool card") };
+        assert_eq!((read.shrank(), summary.is_none(), *failed, *done), (None, true, false, false));
+
+        // Output before anything says it is the summary is not taken for one.
+        live.apply(&more(None, Some("{\"trigger\":\"auto\"}"), false, None));
+        assert!(matches!(&live.items[at], Item::Compaction { summary: None, .. }));
+        // Then the claim, and the summary in two pieces.
+        live.apply(&more(None, Some("Kept: the plan"), false, Some(json!({ "codeg.compactionSummary": true }))));
+        live.apply(&more(None, Some(" and the open questions."), true, None));
+        // The end, with the counts.
+        live.apply(&more(Some("completed"), None, false, Some(json!({ "contextCompaction": { "version": 1, "preTokens": 90_000, "postTokens": 12_000, "durationMs": 3_240 } }))));
+        let Item::Compaction { read, summary, failed, done } = &live.items[at] else { panic!("no longer a compaction") };
+        assert_eq!((read.shrank(), read.took().as_deref(), read.has_summary), (Some((90_000, 12_000)), Some("3.2s"), true));
+        assert_eq!((summary.as_ref().map(|kept| kept.as_ref()), *failed, *done), (Some("Kept: the plan and the open questions."), false, true));
+
+        // One that fails says so, by its status or by an error in its mark.
+        let mut live = Live::default();
+        live.apply(&started);
+        live.apply(&more(Some("completed"), None, false, Some(json!({ "contextCompaction": { "version": 1, "error": "out of room" } }))));
+        assert!(matches!(live.items.last(), Some(Item::Compaction { failed: true, done: true, .. })));
     }
 
     #[test]

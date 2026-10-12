@@ -28,6 +28,7 @@ use gpui_kit::*;
 
 use crate::asking::Asking;
 use crate::attach::{self, FileRef};
+use crate::compaction::Compaction;
 use crate::core::{Attached, ConnectError, Core, Selector};
 use crate::i18n::Catalog;
 use crate::live::{selected_name, Delegation, DelegationOutcome, Live};
@@ -62,6 +63,10 @@ pub enum Item {
         images: Vec<Arc<Image>>,
     },
     System { text: SharedString },
+    /// Where the agent let go of the early part of the conversation to make
+    /// room, keeping a summary: a line across the conversation, not a tool
+    /// call. `summary` is what it kept, where it says its output is that.
+    Compaction { read: Compaction, summary: Option<SharedString>, failed: bool, done: bool },
     /// Under a reply read from the store: what it cost.
     Stats(Stats),
 }
@@ -78,6 +83,8 @@ pub struct ExportLabels {
     pub system: String,
     pub result: String,
     pub error: String,
+    /// What is written where the agent compacted the conversation.
+    pub compacted: String,
 }
 
 /// How much of what a tool returned goes into an export.
@@ -114,6 +121,16 @@ pub fn markdown_of(title: &str, agent: &str, items: &[Item], labels: &ExportLabe
             Item::User { text, .. } => out.push_str(&format!("\n## {}\n\n{}\n", labels.user, text.trim_end())),
             Item::Assistant { markdown } => out.push_str(&format!("\n## {}\n\n{}\n", labels.assistant, markdown.trim_end())),
             Item::System { text } => out.push_str(&format!("\n> {}: {}\n", labels.system, text.trim().replace('\n', "\n> "))),
+            Item::Compaction { read, summary, .. } => {
+                out.push_str(&format!("\n---\n\n> {}", labels.compacted));
+                if let Some((before, after)) = read.shrank() {
+                    out.push_str(&format!(": {} → {}", crate::compaction::grouped(before), crate::compaction::grouped(after)));
+                }
+                out.push('\n');
+                if let Some(summary) = summary.as_ref().filter(|summary| !summary.trim().is_empty()) {
+                    out.push_str(&format!("\n{}\n", summary.trim_end()));
+                }
+            }
             Item::Tool { name, input, output, failed, .. } => {
                 let about = match input {
                     Some(ToolInput::Command(command)) => command.to_string(),
@@ -278,9 +295,20 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
                         items.push(Item::Thinking { text: text.clone().into() });
                     }
                 }
-                ContentBlock::ToolUse { tool_use_id, tool_name, input_preview, status, .. } => {
+                ContentBlock::ToolUse { tool_use_id, tool_name, input_preview, status, meta } => {
                     if let Some(id) = tool_use_id {
                         calls.insert(id.clone(), items.len());
+                    }
+                    // Not a tool at all, but the mark of a compaction. In what
+                    // is read back it is over unless it says it is not.
+                    if let Some(read) = Compaction::read(meta.as_ref()) {
+                        items.push(Item::Compaction {
+                            failed: read.error.is_some() || status.as_deref() == Some("failed"),
+                            done: !matches!(status.as_deref(), Some("pending" | "in_progress")),
+                            read,
+                            summary: None,
+                        });
+                        continue;
                     }
                     items.push(Item::Tool {
                         name: tool_name.clone().into(),
@@ -302,6 +330,13 @@ pub fn items_from_turns(turns: &[MessageTurn]) -> Vec<Item> {
                             *failed = *failed || *is_error;
                             *done = true;
                             *images = pictures;
+                        }
+                        Some(Item::Compaction { read, summary, failed, done }) => {
+                            if read.has_summary {
+                                *summary = shown.filter(|kept| !kept.trim().is_empty());
+                            }
+                            *failed = *failed || *is_error;
+                            *done = true;
                         }
                         // A result whose call is not on this page.
                         _ => items.push(Item::Tool {
@@ -785,6 +820,7 @@ impl ConversationView {
             system: label("system"),
             result: label("toolResult"),
             error: label("toolError"),
+            compacted: self.t("Folder.chat.contextCompaction.compacted").to_string(),
         };
         markdown_of(self.title().as_ref(), &self.subject.agent.to_string(), &self.transcript(), &labels)
     }
@@ -2362,6 +2398,7 @@ impl ConversationView {
                 .text_color(theme.muted_foreground)
                 .child(clip(text, 4))
                 .into_any_element(),
+            Item::Compaction { read, summary, failed, done } => self.render_compaction(index, read, summary.as_ref(), (*failed, *done), cx),
             Item::Tool { name, input, output, failed, done, images } => {
                 let opened = self.opened.contains(&index);
                 let card = self.render_tool(index, name, input.as_ref(), output.as_ref(), (*failed, *done), opened, cx);
@@ -2464,6 +2501,71 @@ impl ConversationView {
         // Its height changed.
         self.list.remeasure_items(index..index + 1);
         cx.notify();
+    }
+
+    /// The line across the conversation where the agent made room: what
+    /// happened, how much smaller the conversation got and how long it
+    /// took, and under it (when asked for) the summary that was kept.
+    fn render_compaction(&self, index: usize, read: &Compaction, summary: Option<&SharedString>, (failed, done): (bool, bool), cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let t = |key: &str| self.t(&format!("Folder.chat.contextCompaction.{key}"));
+        let label = match (failed, done, read.shrank()) {
+            (true, _, _) => t("failed"),
+            (false, false, _) => t("compacting"),
+            (false, true, Some((before, after))) => self
+                .catalog
+                .tf("Folder.chat.contextCompaction.compactedTokens", &[("before", crate::compaction::grouped(before).into()), ("after", crate::compaction::grouped(after).into())])
+                .into(),
+            (false, true, None) => t("compacted"),
+        };
+        // Why it happened, after the label: the agent's reason for failing,
+        // or what set it off (in the two words every agent shares, else its own).
+        let why: Option<SharedString> = read.error.clone().map(Into::into).or_else(|| match read.trigger() {
+            Some(crate::compaction::Trigger::Manual) => Some(t("triggerManual")),
+            Some(crate::compaction::Trigger::Automatic) => Some(t("triggerAutomatic")),
+            None => read.trigger.clone().map(Into::into),
+        });
+        let opened = self.opened.contains(&index);
+        let rule = || div().flex_1().h(px(1.)).bg(theme.border);
+        let line = h_flex()
+            .w_full()
+            .gap_3()
+            .items_center()
+            .text_xs()
+            .text_color(if failed { theme.danger } else { theme.muted_foreground })
+            .child(rule())
+            .child(div().flex_none().child(label))
+            .children(read.took().filter(|_| done && !failed).map(|took| div().flex_none().child(format!("· {took}"))))
+            .children(why.map(|why| div().flex_none().max_w(px(320.)).truncate().child(format!("· {why}"))))
+            .children(summary.map(|_| {
+                h_flex()
+                    .id(("compaction-summary", index))
+                    .test_support()
+                    .flex_none()
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
+                    .child(t("summary"))
+                    .child(if opened { "▾" } else { "▸" })
+            }))
+            .child(rule());
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(line)
+            .children(summary.filter(|_| opened).map(|summary| {
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(TextView::markdown(("compaction-kept", index), summary.clone()).selectable(true))
+            }))
+            .into_any_element()
     }
 
     /// Whether the card at `index` has been opened.
@@ -3578,6 +3680,62 @@ mod tests {
         ContentBlock::Text { text: value.into() }
     }
 
+    /// A compaction read back from an agent's record: a line across the
+    /// conversation with what the record kept, not a tool card, and it is
+    /// in what is exported.
+    #[test]
+    fn a_compaction_in_the_record_is_a_line_with_what_it_kept() {
+        use serde_json::json;
+        let marked = |id: &str, meta: serde_json::Value, status: Option<&str>| ContentBlock::ToolUse {
+            tool_use_id: Some(id.into()),
+            tool_name: "Compact conversation".into(),
+            input_preview: None,
+            status: status.map(Into::into),
+            meta: Some(meta),
+        };
+        let result = |id: &str, output: &str| ContentBlock::ToolResult { tool_use_id: Some(id.into()), output_preview: Some(output.into()), is_error: false, agent_stats: None, images: vec![] };
+        let turns = [
+            turn(TurnRole::User, vec![text("接着做")]),
+            turn(
+                TurnRole::Assistant,
+                vec![
+                    // With its summary: the record says the output is one.
+                    marked("a", json!({ "contextCompaction": { "version": 1, "preTokens": 152_340, "postTokens": 31_200, "trigger": "auto" }, "codeg.compactionSummary": true }), Some("completed")),
+                    // The older shape: what it wrote is not a summary.
+                    marked("b", json!({ "contextCompaction": true, "tokensBefore": 9_000, "tokensAfter": 2_000 }), None),
+                    text("好了。"),
+                ],
+            ),
+            turn(TurnRole::User, vec![result("a", "Kept: the plan."), result("b", "{\"trigger\":\"auto\"}")]),
+        ];
+        let items = items_from_turns(&turns);
+        let lines: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Compaction { read, summary, failed, done } => Some((read.shrank(), summary.as_ref().map(|kept| kept.to_string()), *failed, *done)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, [(Some((152_340, 31_200)), Some("Kept: the plan.".to_string()), false, true), (Some((9_000, 2_000)), None, false, true)]);
+        assert!(!items.iter().any(|item| matches!(item, Item::Tool { .. })), "neither is a tool card");
+
+        let labels = super::ExportLabels {
+            agent: "代理".into(),
+            model: "模型".into(),
+            tokens: "令牌统计".into(),
+            counts: ["输入", "输出", "缓存读取", "缓存写入"].map(String::from),
+            user: "用户".into(),
+            assistant: "助手".into(),
+            system: "系统".into(),
+            result: "结果".into(),
+            error: "错误".into(),
+            compacted: "上下文已压缩".into(),
+        };
+        let exported = super::markdown_of("题", "Fake agent", &items, &labels);
+        assert!(exported.contains("\n---\n\n> 上下文已压缩: 152,340 → 31,200\n\nKept: the plan.\n"), "{exported}");
+        assert!(exported.contains("> 上下文已压缩: 9,000 → 2,000\n"));
+    }
+
     #[test]
     fn what_a_reply_cost_is_added_up_and_shown_once_under_it() {
         use super::{Stats, short_count};
@@ -3692,6 +3850,7 @@ mod tests {
             system: "系统".into(),
             result: "结果".into(),
             error: "错误".into(),
+            compacted: "上下文已压缩".into(),
         };
         let long: String = (0..60).map(|line| format!("line {line}\n")).collect();
         let items = vec![

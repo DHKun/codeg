@@ -46,6 +46,10 @@ the directory its session works in, and says so. It is looked for before
 anything else, since it comes wrapped in whatever the application adds
 around a task's description.
 
+A prompt containing "压缩" compacts the conversation the way the adapters
+report it: a tool call marked in its `_meta`, bare at first and with the
+counts when it ends.
+
 A prompt containing "画图" makes a picture: a tool call that comes back
 with an image in its content.
 
@@ -232,6 +236,19 @@ def run_prompt(request_id, params):
     if said.startswith("/"):
         name, _, rest = said[1:].partition(" ")
         text(session, f"命令：{name}；后面是：{rest.strip() or '（没有）'}")
+        time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "压缩" in said:
+        # As the adapters report it: one tool call, told apart by its
+        # `_meta`, that starts bare and ends with the counts.
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "compact-1", "title": "Compact conversation", "kind": "think",
+                         "status": "in_progress", "_meta": {"contextCompaction": {"version": 1, "trigger": "manual"}}})
+        time.sleep(0.3)
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "compact-1", "status": "completed",
+                         "_meta": {"contextCompaction": {"version": 1, "trigger": "manual", "preTokens": 152340,
+                                                         "postTokens": 31200, "durationMs": 3240}}})
+        text(session, "腾出地方了。")
         time.sleep(0.05)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return

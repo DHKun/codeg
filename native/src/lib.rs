@@ -12,6 +12,7 @@ pub mod automations;
 pub mod autostart;
 pub mod browser;
 pub mod changes;
+pub mod compaction;
 pub mod conversation;
 pub mod core;
 pub mod custom;

@@ -623,6 +623,12 @@ def check_session() -> dict:
     time.sleep(0.8)
     run.screenshot("5k-picture.png", shots)
 
+    # The agent making room in the conversation: a line across it.
+    send("压缩一下")
+    result["compaction_turn_over"] = run.wait_for_count("[native] turn over", 9)
+    time.sleep(0.8)
+    run.screenshot("5l-compaction.png", shots)
+
     time.sleep(3)
     result["cpu_percent_after"] = run.cpu_percent(10)
     result["memory_mb"] = run.memory_mb()

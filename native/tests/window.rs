@@ -393,6 +393,19 @@ fn a_conversation_is_typed_sent_allowed_and_stopped_in_the_window(cx: &mut TestA
     );
     drive(cx, window, |_, _| {});
 
+    // The agent making room in the conversation: what it reports as a tool
+    // call marked in its `_meta` comes through the core with the mark and
+    // the counts, and is a line across the conversation, not a card.
+    view.update(cx, |view, cx| view.submit("压缩一下".into(), cx));
+    until(cx, &view, "the compaction", |view| !view.is_busy() && view.transcript().last() == Some(&said("腾出地方了。")));
+    let transcript = view.update(cx, |view, _| view.transcript());
+    let Item::Compaction { read, summary, failed, done } = &transcript[transcript.len() - 2] else {
+        panic!("a compaction's line expected, got {:?}", transcript[transcript.len() - 2]);
+    };
+    assert_eq!((read.shrank(), read.took().as_deref(), read.trigger()), (Some((152_340, 31_200)), Some("3.2s"), Some(codeg_native::compaction::Trigger::Manual)));
+    assert_eq!((summary.is_none(), *failed, *done), (true, false, true));
+    drive(cx, window, |_, _| {});
+
     // Work left running behind a turn is listed over the transcript, and
     // outlives the turn. One stops when asked to; one will not be stopped,
     // and that is said. Word of a task never announced makes no row.
