@@ -116,6 +116,19 @@ fn main() -> ExitCode {
         }
     }
 
+    // Another Codeg on this data: the Tauri build, the server, or this
+    // shell started on the same directory some other way. Two on one
+    // database is what must never happen, so this one does not start.
+    if guard::data_dir_in_use(&data_dir) {
+        let said = format!("another Codeg is running on {}; close it first", data_dir.display());
+        eprintln!("codeg-native: {said}");
+        // Started from the desktop there is no terminal to read that in.
+        if std::env::var_os("CODEG_NATIVE_DEV").is_none() {
+            let _ = notify_rust::Notification::new().appname("Codeg").summary("Codeg").body(&said).show();
+        }
+        return ExitCode::from(3);
+    }
+
     // SAFETY: still single-threaded; the instance thread above only waits on
     // a socket and never reads the environment.
     let shell_env = unsafe { guard::adopt_shell_env() };

@@ -66,6 +66,22 @@ const SESSION_PREFIXES: [&str; 3] = ["LC_", "XDG_", "KDE_"];
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
 /// True in a process that descends from our own shell probe.
+/// Whether another Codeg is running on this data directory: the Tauri
+/// build, the server, or this shell started some other way. Each holds a
+/// lock on a file beside the database for as long as it runs (the core's
+/// automation engine takes it), and two of them on one database is what
+/// must not happen: each would take the other's running work for
+/// something a crash left behind.
+///
+/// Asked before this process opens the database. The lock is tried and let
+/// go again at once; the core takes it for good a moment later.
+pub fn data_dir_in_use(data_dir: &Path) -> bool {
+    let lock = data_dir.join(format!("{}.lock", codeg_lib::native_api::database_file_name()));
+    // No such file: nothing has ever run here.
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(lock) else { return false };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 pub fn is_probe_descendant() -> bool {
     std::env::var_os(PROBE_MARKER).is_some()
 }
@@ -415,6 +431,25 @@ mod tests {
 
     fn get<'a>(vars: &'a [(OsString, OsString)], key: &str) -> Option<&'a str> {
         vars.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.to_str())
+    }
+
+    #[test]
+    fn a_data_directory_another_codeg_runs_on_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing has ever run here: no lock file at all.
+        assert!(!data_dir_in_use(dir.path()));
+        // Left behind by one that has ended: the file is there, nobody holds it.
+        let lock = dir.path().join(format!("{}.lock", codeg_lib::native_api::database_file_name()));
+        std::fs::write(&lock, b"").unwrap();
+        assert!(!data_dir_in_use(dir.path()));
+        // One is running: it holds the lock, as the core's engine does.
+        let held = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        held.try_lock().expect("the lock is free");
+        assert!(data_dir_in_use(dir.path()));
+        // Asking took nothing: it still holds it, and it is free again once it lets go.
+        assert!(data_dir_in_use(dir.path()));
+        drop(held);
+        assert!(!data_dir_in_use(dir.path()));
     }
 
     #[test]
