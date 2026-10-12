@@ -26,6 +26,14 @@
       "resultSkipped": "已经装过，没有改动",
       "failed": "失败：{message}",
       "listFailed": "读不到智能体列表：{message}"
+    },
+    "git": {
+      "rebaseConflictTitle": "变基遇到冲突",
+      "continueRebase": "继续变基",
+      "abortRebase": "中止变基",
+      "rebased": "已变基到 {branchName}",
+      "rebaseContinued": "变基完成",
+      "rebaseAborted": "变基已中止"
     }
   }
 }

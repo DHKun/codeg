@@ -304,6 +304,43 @@ impl From<Credentials> for codeg_lib::models::system::GitCredentials {
     }
 }
 
+/// Something of git's that stops half-way when it meets a conflict, and
+/// waits to be carried through or given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Underway {
+    Merge,
+    Rebase,
+}
+
+impl Underway {
+    /// The core's name for it.
+    fn name(self) -> &'static str {
+        match self {
+            Underway::Merge => "merge",
+            Underway::Rebase => "rebase",
+        }
+    }
+}
+
+/// What is stopped half-way in the repository at `root`, read off what git
+/// keeps in its own directory while it is: the commits a rebase has yet to
+/// replay, or the head a merge is bringing in.
+async fn underway(root: &str) -> Option<Underway> {
+    let asked = tokio::process::Command::new("git").args(["rev-parse", "--git-dir"]).current_dir(root).stdin(std::process::Stdio::null()).output().await.ok()?;
+    let named = String::from_utf8_lossy(&asked.stdout).trim().to_string();
+    if !asked.status.success() || named.is_empty() {
+        return None;
+    }
+    let git_dir = std::path::Path::new(root).join(named);
+    if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+        Some(Underway::Rebase)
+    } else if git_dir.join("MERGE_HEAD").exists() {
+        Some(Underway::Merge)
+    } else {
+        None
+    }
+}
+
 /// Whether `path` is a file that may be run.
 fn is_program(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1244,14 +1281,45 @@ impl Core {
     }
 
     /// What is put by in the repository: `(its name to git, what it says)`,
-    /// the last put by first; and the files left in conflict, if any are.
-    pub async fn git_put_by(&self, root: String) -> (Vec<(String, String)>, Vec<String>) {
+    /// the last put by first; the files left in conflict, if any are; and
+    /// what it is that stopped on them.
+    pub async fn git_put_by(&self, root: String) -> (Vec<(String, String)>, Vec<String>, Option<Underway>) {
         let stashes = codeg_lib::commands::folders::git_stash_list(root.clone())
             .await
             .map(|entries| entries.into_iter().map(|entry| (entry.ref_name, entry.message)).collect())
             .unwrap_or_default();
-        let conflicts = codeg_lib::commands::folders::git_list_conflicts(root).await.unwrap_or_default();
-        (stashes, conflicts)
+        let conflicts = codeg_lib::commands::folders::git_list_conflicts(root.clone()).await.unwrap_or_default();
+        (stashes, conflicts, underway(&root).await)
+    }
+
+    /// Replay the checked-out branch's own commits on top of `branch`.
+    /// Returns the files left in conflict, if it stopped on any.
+    pub async fn git_rebase(&self, root: String, branch: String) -> Result<Vec<String>, String> {
+        codeg_lib::commands::folders::git_rebase(root, branch)
+            .await
+            .map(|rebased| rebased.conflict.map(|conflict| conflict.conflicted_files).unwrap_or_default())
+            .map_err(words!())
+    }
+
+    /// Give up what stopped on conflicts, or with `finish` carry it through
+    /// (every conflict has to be settled first).
+    pub async fn git_end(&self, root: String, what: Underway, finish: bool) -> Result<(), String> {
+        let done = match finish {
+            true => codeg_lib::commands::folders::git_continue_operation(root, what.name().into()).await,
+            false => codeg_lib::commands::folders::git_abort_operation(root, what.name().into()).await,
+        };
+        done.map_err(words!())
+    }
+
+    /// The two sides of a file in conflict: what the checked-out side has,
+    /// and what is coming in.
+    pub async fn git_conflict_sides(&self, root: String, file: String) -> Result<(String, String), String> {
+        codeg_lib::commands::folders::git_conflict_file_versions(root, file).await.map(|versions| (versions.ours, versions.theirs)).map_err(words!())
+    }
+
+    /// Settle a file in conflict: this is its content, and git is told so.
+    pub async fn git_resolve(&self, root: String, file: String, content: String) -> Result<(), String> {
+        codeg_lib::commands::folders::git_resolve_conflict(root, file, content).await.map_err(words!())
     }
 
     /// Put the changes by, leaving the files as the last commit has them.
@@ -1278,16 +1346,6 @@ impl Core {
             .await
             .map(|merged| (merged.merged_commits, merged.conflict.map(|conflict| conflict.conflicted_files).unwrap_or_default()))
             .map_err(words!())
-    }
-
-    /// Give up the merge that is under way, or with `finish` conclude it
-    /// (every conflict has to be settled and added first).
-    pub async fn git_end_merge(&self, root: String, finish: bool) -> Result<(), String> {
-        let done = match finish {
-            true => codeg_lib::commands::folders::git_continue_operation(root, "merge".into()).await,
-            false => codeg_lib::commands::folders::git_abort_operation(root, "merge".into()).await,
-        };
-        done.map_err(words!())
     }
 
     /// Delete a local branch; with `force`, even one whose commits are

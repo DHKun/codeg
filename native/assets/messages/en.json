@@ -26,6 +26,14 @@
       "resultSkipped": "Already there; nothing changed",
       "failed": "Failed: {message}",
       "listFailed": "The list of agents could not be read: {message}"
+    },
+    "git": {
+      "rebaseConflictTitle": "The rebase stopped on conflicts",
+      "continueRebase": "Continue the rebase",
+      "abortRebase": "Abort the rebase",
+      "rebased": "Rebased onto {branchName}",
+      "rebaseContinued": "The rebase is done",
+      "rebaseAborted": "The rebase was given up"
     }
   }
 }

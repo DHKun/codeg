@@ -16,7 +16,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::core::{Core, GitError};
+use crate::core::{Core, GitError, Underway};
 use crate::credentials::{Credentials, CredentialsEvent, CredentialsView, Refused};
 use crate::i18n::Catalog;
 
@@ -59,6 +59,20 @@ pub fn diff_row(row: &DiffRow, line_height: Pixels, theme: &gpui_kit::component:
         .text_color(colour)
         .child(row.text.clone())
         .into_any_element()
+}
+
+/// Whether a file still has the marks git leaves around the two sides of
+/// a conflict: a line that starts one side, and the line that ends the other.
+pub fn has_conflict_marks(content: &str) -> bool {
+    let mut opened = false;
+    for line in content.lines() {
+        if line.starts_with("<<<<<<< ") {
+            opened = true;
+        } else if opened && line.starts_with(">>>>>>> ") {
+            return true;
+        }
+    }
+    false
 }
 
 /// A unified diff, as `git diff` prints it, line by line.
@@ -165,6 +179,11 @@ pub struct ChangesView {
     /// The files a merge left in conflict: while there are any, the merge
     /// is under way and has to be given up or concluded.
     conflicts: Vec<String>,
+    /// What it is that stopped on them: a merge, or a rebase.
+    underway: Option<Underway>,
+    /// The branch the checked-out one is asked to be replayed onto, while
+    /// that is still a question.
+    rebase_onto: Option<String>,
     /// A branch git would not delete because its commits are nowhere
     /// else: asked whether to delete it all the same.
     force_delete: Option<String>,
@@ -254,6 +273,8 @@ impl ChangesView {
             naming_branch: false,
             stashes: Vec::new(),
             conflicts: Vec::new(),
+            underway: None,
+            rebase_onto: None,
             force_delete: None,
             remotes: None,
             remote_name,
@@ -345,7 +366,7 @@ impl ChangesView {
                     (changes, branches, put_by)
                 }
             });
-            let (result, branches, (stashes, conflicts)) = match listed.await {
+            let (result, branches, (stashes, conflicts, underway)) = match listed.await {
                 Ok(listed) => listed,
                 Err(error) => (Err(GitError::Other(error.to_string())), None, Default::default()),
             };
@@ -359,6 +380,7 @@ impl ChangesView {
                 }
                 this.stashes = stashes;
                 this.conflicts = conflicts;
+                this.underway = underway;
                 match result {
                     Ok(changes) => {
                         this.changes = changes.into_iter().map(|(status, file)| Change { status, file }).collect();
@@ -555,10 +577,70 @@ impl ChangesView {
         cx.notify();
     }
 
-    /// Give up the merge that is under way; or with `finish`, conclude it.
+    /// Give up what stopped on conflicts (a merge, or a rebase); or with
+    /// `finish`, carry it through.
     pub fn end_merge(&mut self, finish: bool, cx: &mut Context<Self>) {
-        let done = self.catalog.t(if finish { "Folder.branchDropdown.conflict.completeSuccess" } else { "Folder.branchDropdown.conflict.abortSuccess" });
-        self.act(cx, None, move |core, root| async move { core.git_end_merge(root, finish).await.map(|_| Some(done)) });
+        // Read as a merge where nothing says which: that is what the panel itself starts.
+        let what = self.underway.unwrap_or(Underway::Merge);
+        let done = self.catalog.t(match (what, finish) {
+            (Underway::Merge, true) => "Folder.branchDropdown.conflict.completeSuccess",
+            (Underway::Merge, false) => "Folder.branchDropdown.conflict.abortSuccess",
+            (Underway::Rebase, true) => "Native.git.rebaseContinued",
+            (Underway::Rebase, false) => "Native.git.rebaseAborted",
+        });
+        self.act(cx, None, move |core, root| async move { core.git_end(root, what, finish).await.map(|_| Some(done)) });
+    }
+
+    /// What it is that stopped on the files in conflict.
+    pub fn underway(&self) -> Option<Underway> {
+        self.underway
+    }
+
+    /// The branch a rebase onto is being asked about.
+    pub fn asks_to_rebase_onto(&self) -> Option<&str> {
+        self.rebase_onto.as_deref()
+    }
+
+    /// Ask whether the checked-out branch is really to be replayed onto
+    /// `branch`: it rewrites the branch's commits.
+    pub fn ask_to_rebase(&mut self, branch: String, cx: &mut Context<Self>) {
+        self.rebase_onto = Some(branch);
+        self.said = None;
+        cx.notify();
+    }
+
+    /// Replay the checked-out branch's own commits on top of the branch
+    /// that was asked about. Stopped on conflicts, it lists them like a merge's.
+    pub fn rebase(&mut self, cx: &mut Context<Self>) {
+        let Some(branch) = self.rebase_onto.take() else { return };
+        let done = self.catalog.tf("Native.git.rebased", &[("branchName", branch.as_str().into())]);
+        self.act(cx, None, move |core, root| async move {
+            // With files in conflict there is nothing to say yet: the list says it.
+            core.git_rebase(root, branch).await.map(|conflicts| conflicts.is_empty().then_some(done))
+        });
+    }
+
+    /// Settle a file in conflict with one of its two sides: what the
+    /// checked-out side has (`ours`), or what is coming in.
+    pub fn take_side(&mut self, file: String, ours: bool, cx: &mut Context<Self>) {
+        let done = self.catalog.t("MergePage.fileResolved");
+        self.act(cx, None, move |core, root| async move {
+            let (local, remote) = core.git_conflict_sides(root.clone(), file.clone()).await?;
+            core.git_resolve(root, file, if ours { local } else { remote }).await.map(|()| Some(done))
+        });
+    }
+
+    /// Settle a file in conflict as it now stands on disk, after it was
+    /// put right by hand. Not while it still has git's marks in it.
+    pub fn mark_resolved(&mut self, file: String, cx: &mut Context<Self>) {
+        let (done, unsettled) = (self.catalog.t("MergePage.fileResolved"), self.catalog.t("MergePage.unresolvedConflicts"));
+        self.act(cx, None, move |core, root| async move {
+            let content = std::fs::read_to_string(std::path::Path::new(&root).join(&file)).map_err(|error| error.to_string())?;
+            if has_conflict_marks(&content) {
+                return Err(unsettled);
+            }
+            core.git_resolve(root, file, content).await.map(|()| Some(done))
+        });
     }
 
     /// Delete a local branch. One whose commits are nowhere else is not
@@ -904,6 +986,7 @@ impl ChangesView {
             },
             self.catalog.t("Folder.branchDropdown.deleteBranch"),
         );
+        let rebase_onto = self.catalog.t("Folder.branchDropdown.confirm.rebaseTitle");
         let stash_view = view.clone();
         let branch = Button::new("branch-button").ghost().xsmall().label(label).dropdown_menu(move |mut menu, window, cx| {
             for name in &branches {
@@ -925,13 +1008,24 @@ impl ChangesView {
             // The other branches: merged into this one, or deleted.
             let others: Vec<String> = branches.iter().filter(|name| current.as_deref() != Some(name.as_str())).cloned().collect();
             if !others.is_empty() {
-                let (merged, deleted, to_merge, to_delete) = (view.clone(), view.clone(), others.clone(), others);
+                let (merged, deleted, to_merge, to_delete) = (view.clone(), view.clone(), others.clone(), others.clone());
+                let (rebased, to_rebase) = (view.clone(), others);
                 menu = menu
                     .submenu(merge_into.clone(), window, cx, move |mut menu, _, _| {
                         for name in &to_merge {
                             let (view, branch) = (merged.clone(), name.clone());
                             menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |this, cx| this.merge(branch.clone(), cx));
+                            }));
+                        }
+                        menu
+                    })
+                    // The checked-out branch's own commits, replayed on top of another: asked about first.
+                    .submenu(rebase_onto.clone(), window, cx, move |mut menu, _, _| {
+                        for name in &to_rebase {
+                            let (view, branch) = (rebased.clone(), name.clone());
+                            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| this.ask_to_rebase(branch.clone(), cx));
                             }));
                         }
                         menu
@@ -1031,18 +1125,61 @@ impl ChangesView {
             )
             .children(naming)
             .children(remotes)
-            // A merge left files in conflict: which, and the two ways out.
-            .when(!self.conflicts.is_empty(), |bar| {
+            // Whether the checked-out branch is really to be replayed onto another.
+            .children(self.rebase_onto.clone().map(|onto| {
+                let asks = self.catalog.tf(
+                    "Folder.branchDropdown.confirm.rebaseDescription",
+                    &[("currentBranch", self.branch.clone().unwrap_or_default().as_str().into()), ("branchName", onto.as_str().into())],
+                );
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .child(div().flex_1().min_w_0().text_color(theme.warning).child(asks))
+                    .child(div().id("rebase-confirm").test_support().flex_none().child(
+                        Button::new("rebase-confirm-button")
+                            .outline()
+                            .xsmall()
+                            .label(t("Folder.branchDropdown.confirm.rebaseTitle"))
+                            .on_click(cx.listener(|this, _, _, cx| this.rebase(cx))),
+                    ))
+                    .child(Button::new("rebase-cancel").ghost().xsmall().label(t("AcpAgentSettings.actions.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                        this.rebase_onto = None;
+                        cx.notify();
+                    })))
+            }))
+            // A merge or a rebase stopped with files in conflict, or stopped
+            // and has them all settled: each file with the ways to settle
+            // it, and the two ways out of the whole.
+            .when(!self.conflicts.is_empty() || self.underway.is_some(), |bar| {
+                let rebasing = self.underway == Some(Underway::Rebase);
+                let files = self.conflicts.iter().enumerate().map(|(index, file)| {
+                    let (ours, theirs, settled) = (file.clone(), file.clone(), file.clone());
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().truncate().pl_2().font_family(theme.mono_font_family.clone()).child(file.clone()))
+                        .child(div().id(("conflict-local", index)).test_support().flex_none().child(
+                            Button::new(("conflict-local-button", index)).ghost().xsmall().label(t("MergePage.acceptLocal")).on_click(cx.listener(move |this, _, _, cx| this.take_side(ours.clone(), true, cx))),
+                        ))
+                        .child(div().id(("conflict-remote", index)).test_support().flex_none().child(
+                            Button::new(("conflict-remote-button", index)).ghost().xsmall().label(t("MergePage.acceptRemote")).on_click(cx.listener(move |this, _, _, cx| this.take_side(theirs.clone(), false, cx))),
+                        ))
+                        .child(div().id(("conflict-resolved", index)).test_support().flex_none().child(
+                            Button::new(("conflict-resolved-button", index)).ghost().xsmall().label(t("MergePage.markResolved")).on_click(cx.listener(move |this, _, _, cx| this.mark_resolved(settled.clone(), cx))),
+                        ))
+                });
+                let title: SharedString = match (rebasing, self.conflicts.is_empty()) {
+                    (_, true) => t("MergePage.allResolved"),
+                    (true, false) => format!("{} · {}", t("Native.git.rebaseConflictTitle"), t("Folder.branchDropdown.conflict.description")).into(),
+                    (false, false) => format!("{} · {}", t("Folder.branchDropdown.conflict.title"), t("Folder.branchDropdown.conflict.description")).into(),
+                };
                 bar.child(
                     v_flex()
                         .gap_1()
                         .text_xs()
-                        .child(div().text_color(theme.warning).child(format!(
-                            "{} · {}",
-                            t("Folder.branchDropdown.conflict.title"),
-                            t("Folder.branchDropdown.conflict.description")
-                        )))
-                        .children(self.conflicts.iter().map(|file| div().pl_2().font_family(theme.mono_font_family.clone()).child(file.clone())))
+                        .child(div().text_color(theme.warning).child(title))
+                        .children(files)
                         .child(
                             h_flex()
                                 .gap_2()
@@ -1051,7 +1188,7 @@ impl ChangesView {
                                         Button::new("merge-abort-button")
                                             .outline()
                                             .xsmall()
-                                            .label(t("Folder.branchDropdown.conflict.abort"))
+                                            .label(t(if rebasing { "Native.git.abortRebase" } else { "Folder.branchDropdown.conflict.abort" }))
                                             .on_click(cx.listener(|this, _, _, cx| this.end_merge(false, cx))),
                                     ),
                                 )
@@ -1060,7 +1197,7 @@ impl ChangesView {
                                         Button::new("merge-finish-button")
                                             .ghost()
                                             .xsmall()
-                                            .label(t("Folder.branchDropdown.conflict.completeMerge"))
+                                            .label(t(if rebasing { "Native.git.continueRebase" } else { "Folder.branchDropdown.conflict.completeMerge" }))
                                             .on_click(cx.listener(|this, _, _, cx| this.end_merge(true, cx))),
                                     ),
                                 ),
@@ -1440,6 +1577,24 @@ impl Render for ChangesView {
 #[cfg(test)]
 mod tests {
     use super::{new_file_rows, parse_diff, LineKind};
+
+    /// A file is still in conflict while it has both of git's marks in
+    /// it, in their order; a line of equals signs or a lone mark is not one.
+    #[test]
+    fn gits_marks_are_told_from_what_only_looks_like_them() {
+        let unsettled = "fn main() {\n<<<<<<< HEAD\n    ours();\n=======\n    theirs();\n>>>>>>> feature\n}\n";
+        assert!(super::has_conflict_marks(unsettled));
+        for settled in [
+            "fn main() { ours(); }\n",
+            "=======\nA heading\n=======\n",
+            ">>>>>>> quoted, with nothing opened before it\n",
+            "<<<<<<< opened, and never closed\n",
+            "    <<<<<<< not at the start of a line\n    >>>>>>> nor this\n",
+            "",
+        ] {
+            assert!(!super::has_conflict_marks(settled), "{settled}");
+        }
+    }
 
     #[test]
     fn a_diff_is_read_line_by_line_and_file_names_are_not_changes() {

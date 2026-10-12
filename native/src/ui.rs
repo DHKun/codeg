@@ -7422,6 +7422,7 @@ mod tests {
                 .output()
                 .expect("git runs");
             assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8_lossy(&done.stdout).trim().to_string()
         };
         git(&["init", "-q"]);
         for (key, value) in [("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] {
@@ -7520,6 +7521,72 @@ mod tests {
         .unwrap();
         settle(cx, "the merge to be given up", &|panel| panel.conflicts().is_empty() && panel.said() == Some((true, "合并已中止".to_string())));
         assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "fn main() { main_side(); }\n");
+
+        // Merged again, the conflict is settled from the panel: the side
+        // that is checked out is taken for the file, and the merge carried through.
+        use crate::core::Underway;
+        let click = |cx: &mut TestAppContext, id: gpui_kit::ElementId| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+        };
+        panel.update(cx, |panel, cx| panel.merge("clash".into(), cx));
+        settle(cx, "the conflict again", &|panel| panel.conflicts() == ["main.rs"] && panel.underway() == Some(Underway::Merge));
+        click(cx, ("conflict-local", 0usize).into());
+        settle(cx, "the file to be settled", &|panel| panel.conflicts().is_empty() && panel.said() == Some((true, "文件已解决".to_string())));
+        assert_eq!(panel.update(cx, |panel, _| panel.underway()), Some(Underway::Merge), "settled, but the merge is not concluded yet");
+        assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "fn main() { main_side(); }\n");
+        click(cx, "merge-finish".into());
+        settle(cx, "the merge to be concluded", &|panel| panel.underway().is_none() && panel.said() == Some((true, "合并完成".to_string())));
+
+        // A rebase onto a branch that changed the same line: asked about
+        // first, then stopped on the file like a merge.
+        let here = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        git(&["checkout", "-q", "-b", "onto"]);
+        std::fs::write(repo.join("main.rs"), "fn main() { onto(); }\n").unwrap();
+        git(&["commit", "-q", "-am", "onto side"]);
+        git(&["checkout", "-q", &here]);
+        std::fs::write(repo.join("main.rs"), "fn main() { topic(); }\n").unwrap();
+        git(&["commit", "-q", "-am", "topic side"]);
+        let before = git(&["rev-parse", "HEAD"]);
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        settle(cx, "the new branch", &|panel| panel.branches().contains(&"onto".to_string()));
+        panel.update(cx, |panel, cx| panel.ask_to_rebase("onto".into(), cx));
+        assert_eq!(panel.update(cx, |panel, _| panel.asks_to_rebase_onto().map(str::to_string)).as_deref(), Some("onto"));
+        cx.run_until_parked();
+        assert_eq!(git(&["rev-parse", "HEAD"]), before, "asking rebases nothing");
+        click(cx, "rebase-confirm".into());
+        settle(cx, "the rebase to stop on the file", &|panel| panel.conflicts() == ["main.rs"] && panel.underway() == Some(Underway::Rebase));
+        // Marked as settled while git's marks are still in it: refused.
+        click(cx, ("conflict-resolved", 0usize).into());
+        settle(cx, "the refusal", &|panel| panel.said() == Some((false, "文件中仍有未解决的冲突标记".to_string())));
+        assert_eq!(panel.update(cx, |panel, _| panel.conflicts().to_vec()), ["main.rs"]);
+        // Put right by hand, it is taken as it stands; the rebase goes on to its end.
+        std::fs::write(repo.join("main.rs"), "fn main() { onto(); topic(); }\n").unwrap();
+        click(cx, ("conflict-resolved", 0usize).into());
+        settle(cx, "the file put right by hand", &|panel| panel.conflicts().is_empty() && panel.said() == Some((true, "文件已解决".to_string())));
+        click(cx, "merge-finish".into());
+        settle(cx, "the rebase to be done", &|panel| panel.underway().is_none() && panel.said() == Some((true, "变基完成".to_string())));
+        assert_eq!(std::fs::read_to_string(repo.join("main.rs")).unwrap(), "fn main() { onto(); topic(); }\n");
+        assert_eq!(git(&["log", "--format=%s", "-2"]), "topic side\nonto side", "the branch's own commit is on top of the other's");
+
+        // One that is given up leaves the branch where it was.
+        git(&["checkout", "-q", "-b", "other-side", "HEAD~1"]);
+        std::fs::write(repo.join("main.rs"), "fn main() { other(); }\n").unwrap();
+        git(&["commit", "-q", "-am", "other side"]);
+        let before = git(&["rev-parse", "HEAD"]);
+        panel.update(cx, |panel, cx| panel.refresh(cx));
+        settle(cx, "the branch checked out", &|panel| panel.branch() == Some("other-side"));
+        panel.update(cx, |panel, cx| {
+            panel.ask_to_rebase(here.clone(), cx);
+            panel.rebase(cx);
+        });
+        settle(cx, "the second rebase to stop", &|panel| panel.underway() == Some(Underway::Rebase));
+        click(cx, "merge-abort".into());
+        settle(cx, "the rebase to be given up", &|panel| panel.underway().is_none() && panel.said() == Some((true, "变基已中止".to_string())));
+        assert_eq!(git(&["rev-parse", "HEAD"]), before);
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
