@@ -88,6 +88,12 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     });
     shell.update(cx, |shell, cx| shell.open_folder(sandbox.workspace.clone(), cx));
     until(cx, &shell, "the folder and the agent", |shell, _| shell.has_folder(folder) && shell.agent_choices().contains(&agent));
+    // Opening the folder said so, over the foot of the sidebar; what is
+    // said slides in past the buttons there. They are pressed once it has gone.
+    for _ in 0..120 {
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+    }
 
     let tap = |cx: &mut TestAppContext, id: &'static str| {
         cx.update_window(window, |_, window, cx| {

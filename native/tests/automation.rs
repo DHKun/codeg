@@ -69,6 +69,12 @@ fn an_automation_is_made_run_by_hand_given_a_schedule_and_deleted(cx: &mut TestA
     });
     shell.update(cx, |shell, cx| shell.open_folder(sandbox.workspace.clone(), cx));
     until(cx, &shell, "the folder and the agent", |shell, _| shell.has_folder(folder) && shell.agent_choices().contains(&agent));
+    // Opening the folder said so, over the foot of the sidebar; what is
+    // said slides in past the buttons there. They are pressed once it has gone.
+    for _ in 0..120 {
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+    }
 
     let tap = |cx: &mut TestAppContext, id: &'static str| {
         cx.update_window(window, |_, window, cx| {
@@ -120,7 +126,8 @@ fn an_automation_is_made_run_by_hand_given_a_schedule_and_deleted(cx: &mut TestA
     let run = page.update(cx, |page, _| page.runs()[0].clone());
     assert_eq!((run.status, run.by_hand), (RunStatus::Succeeded, true), "{:?}", run.said);
     let had_in = run.conversation.expect("the conversation it was had in");
-    assert_eq!(page.update(cx, |page, _| page.listed()[0].last_status), Some(RunStatus::Succeeded));
+    // The list says so too, once it has read again (it and the runs are read apart).
+    until(cx, &shell, "the list to say how the run ended", |_, cx| page.read(cx).listed()[0].last_status == Some(RunStatus::Succeeded));
 
     // That conversation is opened from the run's line: what the agent
     // was told, and what it answered.
