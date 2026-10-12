@@ -245,6 +245,13 @@ impl Render for DraggedTab {
     }
 }
 
+/// What this build is: the shell's version, the core's, and the commit it
+/// was built at, when the build was told (the install script tells it).
+pub fn about() -> String {
+    let built = option_env!("CODEG_NATIVE_COMMIT").map(|commit| format!(" · {commit}")).unwrap_or_default();
+    format!("Codeg native {} · core {}{built}", env!("CARGO_PKG_VERSION"), codeg_lib::commands::config_sync::APP_VERSION)
+}
+
 /// The tips of the welcome page that are true of this shell (the catalog
 /// has more, about parts that are not here).
 const TIPS: [&str; 7] = ["slashAtMention", "pasteDropFiles", "queueMessage", "forkFromTurn", "taskBoard", "automations", "tokenUsage"];
@@ -342,6 +349,11 @@ pub struct Shell {
     notifier: Option<Notifier>,
     /// Whether the user wants them (the setting).
     notifications_on: bool,
+    /// Asked for in the settings: closing the window leaves the
+    /// application in the tray.
+    close_to_tray: bool,
+    /// Whether the desktop took the tray's item, once it was asked to.
+    tray_up: Option<bool>,
     /// Whether the window has the keyboard.
     window_active: bool,
     /// Which conversations were waiting on the user when last looked at,
@@ -473,10 +485,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let data_dir = launch.data_dir.clone();
+        // A core that is up already: the window before this one was closed
+        // to the tray, and what it started has been running since.
+        let running = booted.lock().ok().and_then(|slot| slot.clone());
         let boot = cx.spawn_in(window, async move |this, cx| {
-            let booted = match runtime.spawn(Core::boot(data_dir)).await {
-                Ok(result) => result,
-                Err(error) => Err(format!("the core's startup task failed: {error}")),
+            let booted = match running {
+                Some(core) => Ok(core),
+                None => match runtime.spawn(Core::boot(data_dir)).await {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("the core's startup task failed: {error}")),
+                },
             };
             let _ = this.update_in(cx, |this, window, cx| this.core_booted(booted, window, cx));
         });
@@ -547,6 +565,8 @@ impl Shell {
             closing_with: None,
             notifier,
             notifications_on: true,
+            close_to_tray: false,
+            tray_up: None,
             window_active: true,
             waiting: HashSet::new(),
             focus: cx.focus_handle(),
@@ -643,14 +663,17 @@ impl Shell {
             let task = settings.spawn({
                 let core = settings.clone();
                 async move {
-                    let notifications = core.notifications_enabled().await;
+                    let notifications = (core.notifications_enabled().await, core.close_to_tray().await);
                     (core.language_settings().await, core.appearance().await, core.fonts().await, core.opened_tabs().await, notifications)
                 }
             });
-            if let Ok((language, appearance, chosen, (tabs, version), notifications)) = task.await {
+            if let Ok((language, appearance, chosen, (tabs, version), (notifications, stay))) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.notifications_on = notifications;
+                    this.close_to_tray = stay;
                     this.apply_language(language, window, cx);
+                    // In the words of the language just read.
+                    this.apply_close_to_tray(cx);
                     fonts::apply(&chosen, cx);
                     this.apply_appearance(appearance, window, cx);
                     this.tabs_version = version;
@@ -801,9 +824,76 @@ impl Shell {
     pub fn answer_closing(&mut self, close: bool, cx: &mut Context<Self>) {
         self.closing_with = None;
         if close {
-            cx.quit();
+            if stays_in_tray(cx) {
+                // The window goes, and what was running in it; the application stays.
+                // A terminal's shell is ended by being told to, not by its view going.
+                for terminal in self.terminals.drain(..) {
+                    terminal.update(cx, |terminal, _| terminal.end());
+                }
+                let window = self.window;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                });
+            } else {
+                cx.quit();
+            }
         }
         cx.notify();
+    }
+
+    // ---- starting at login ---------------------------------------------------
+
+    /// Whether the application is started when the user logs in, and
+    /// whether that can be changed from this run (it can from one started
+    /// through its installed launcher).
+    pub fn autostart(&self) -> (bool, bool) {
+        (crate::autostart::is_on(), crate::autostart::launcher().is_some())
+    }
+
+    pub fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(launcher) = crate::autostart::launcher() else { return };
+        if let Err(error) = crate::autostart::set(on, &launcher) {
+            let said = self.catalog.tf("SystemSettings.autostartSaveFailed", &[("message", error.to_string().as_str().into())]);
+            self.say(Said::Failed, said, cx);
+        }
+        cx.notify();
+    }
+
+    // ---- staying in the tray ------------------------------------------------
+
+    /// Whether closing the window is set to leave the application in the tray.
+    pub fn closes_to_tray(&self) -> bool {
+        self.close_to_tray
+    }
+
+    /// Whether the desktop took the tray's item: `None` until it was asked to.
+    pub fn tray_is_up(&self) -> Option<bool> {
+        self.tray_up
+    }
+
+    /// Have closing the window leave the application in the tray, or end it.
+    pub fn set_close_to_tray(&mut self, stay: bool, cx: &mut Context<Self>) {
+        self.close_to_tray = stay;
+        if let Some(core) = self.core.clone() {
+            let writer = core.clone();
+            let stored = core.in_order(async move { writer.set_close_to_tray(stay).await });
+            self._tasks.push(cx.background_spawn(async move {
+                if let Ok(Err(error)) = stored.await {
+                    tracing::error!("[native] saving what closing the window does failed: {error}");
+                }
+            }));
+        }
+        self.apply_close_to_tray(cx);
+        cx.notify();
+    }
+
+    /// Tell whoever runs the application what closing the window is to do.
+    fn apply_close_to_tray(&mut self, cx: &mut Context<Self>) {
+        let (stay, open, quit) = (self.close_to_tray, self.t("Browser.status.ownedWindowShow").to_string(), self.t("CloseRequestDialog.exit").to_string());
+        if !stay {
+            self.tray_up = None;
+        }
+        cx.defer(move |cx| set_close_to_tray(stay, open, quit, cx));
     }
 
     fn render_closing(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4506,9 +4596,28 @@ impl Shell {
                 .children(self.custom_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::VersionControl => page.children(self.accounts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
-            Section::System => page
-                .children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))
-                .children(self.proxy_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::System => {
+                let (on, can) = self.autostart();
+                page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))
+                    .children(self.proxy_view.clone().map(|view| div().max_w(px(860.)).child(view)))
+                    .child(section(self.t("SystemSettings.autostartTitle")))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div().id("autostart-toggle").test_support().child(
+                                    Button::new("autostart-toggle-button")
+                                        .small()
+                                        .when(on, |button| button.primary())
+                                        .disabled(!can)
+                                        .label(self.t(if on { "AcpAgentSettings.status.enabled" } else { "AcpAgentSettings.status.disabled" }))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.set_autostart(!on, cx))),
+                                ),
+                            )
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(self.t("SystemSettings.autostartDescription"))),
+                    )
+            }
             Section::QuickMessages => page.children(self.quick_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Logs => page.children(self.logs_view.clone().map(|view| div().max_w(px(980.)).child(view))),
             Section::Mcp => page.children(self.mcp_view.clone().map(|view| div().max_w(px(980.)).child(view))),
@@ -4564,7 +4673,37 @@ impl Shell {
                             .label(self.t("DesktopNotificationSettings.sendTest"))
                             .on_click(cx.listener(|this, _, _, _| this.send_test_notification())),
                     ),
-            ),
+            )
+                // What the window's close button does.
+                .child(section(self.t("CloseBehaviorSettings.title")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div().id("close-exits").test_support().child(
+                                Button::new("close-exits-button")
+                                    .small()
+                                    .when(!self.close_to_tray, |button| button.primary())
+                                    .label(self.t("CloseBehaviorSettings.behaviorExit"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.set_close_to_tray(false, cx))),
+                            ),
+                        )
+                        .child(
+                            div().id("close-stays").test_support().child(
+                                Button::new("close-stays-button")
+                                    .small()
+                                    .when(self.close_to_tray, |button| button.primary())
+                                    .label(self.t("CloseBehaviorSettings.behaviorMinimize"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.set_close_to_tray(true, cx))),
+                            ),
+                        ),
+                )
+                // Asked to stay where there is no tray to stay in: said, since closing will end it after all.
+                .when(self.close_to_tray && self.tray_up == Some(false), |page| {
+                    page.child(div().text_xs().text_color(cx.theme().warning).child(self.t("CloseBehaviorSettings.trayUnavailable")))
+                })
+                // What this is: the shell's version, the core's, and the commit it was built at.
+                .child(div().pt_4().text_xs().text_color(cx.theme().muted_foreground).child(about())),
         };
         h_flex().size_full().items_start().child(nav).child(page).into_any_element()
     }
@@ -4952,9 +5091,116 @@ fn install_emoji_font(cx: &mut App) {
     }
 }
 
-/// Open the main window and run until it closes. `later_launches` carries
-/// the command lines of launches that were handed to this instance. Returns
-/// the core, if it came up, so the caller can close what it still holds.
+/// What runs the application, as far as its windows are concerned: what a
+/// window is made from, the one there is, and what closing it does.
+struct Main {
+    launch: Launch,
+    runtime: tokio::runtime::Handle,
+    booted: Booted,
+    window: Option<(AnyWindowHandle, Entity<Shell>)>,
+    /// Asked for in the settings: closing the window leaves the
+    /// application in the tray.
+    stay: bool,
+    /// The tray's item, while there is one.
+    tray: Option<crate::tray::Tray>,
+    asked: smol::channel::Sender<crate::tray::Asked>,
+}
+
+impl Global for Main {}
+
+/// Whether closing the window now would leave the application running, in
+/// the tray. Never where there is no `Main`: a window a test made has
+/// nothing to stay as.
+fn stays_in_tray(cx: &App) -> bool {
+    cx.try_global::<Main>().is_some_and(|main| crate::tray::stays(main.stay, main.tray.is_some()))
+}
+
+/// Set what closing the window does. Asked to stay, the tray is given its
+/// item (`open` and `quit` are the words of its menu), and the shell is
+/// told whether the desktop took it; asked not to, the item is taken out.
+/// Only the program's own run does any of this: one a smoke test drives
+/// puts nothing in the tray of whoever runs it.
+fn set_close_to_tray(stay: bool, open: String, quit: String, cx: &mut App) {
+    let Some(main) = cx.try_global::<Main>() else { return };
+    if !main.launch.keep_window {
+        return;
+    }
+    let (asked, runtime, up) = (main.asked.clone(), main.runtime.clone(), main.tray.is_some());
+    let main = cx.global_mut::<Main>();
+    main.stay = stay;
+    if !stay {
+        main.tray = None;
+        return;
+    }
+    if up {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let started = crate::tray::Tray::start(open, quit, asked, runtime).await;
+        cx.update(|cx| {
+            let up = started.is_ok();
+            match &started {
+                Ok(_) => tracing::info!("[native] in the tray"),
+                Err(error) => tracing::warn!("[native] no tray to stay in: {error}"),
+            }
+            let main = cx.global_mut::<Main>();
+            // Asked not to stay after all while the tray was being asked: it is let go again.
+            main.tray = started.ok().filter(|_| main.stay);
+            if let Some((_, shell)) = main.window.clone() {
+                shell.update(cx, |shell, cx| {
+                    shell.tray_up = Some(up);
+                    cx.notify();
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+/// The main window: the one there is, or a new one when it was closed and
+/// the application stayed. A new one is a new shell on the core that has
+/// been running all along.
+fn main_window(cx: &mut App) -> Option<(AnyWindowHandle, Entity<Shell>)> {
+    let main = cx.try_global::<Main>()?;
+    if let Some(open) = main.window.clone() {
+        return Some(open);
+    }
+    let (launch, runtime, slot) = (main.launch.clone(), main.runtime.clone(), main.booted.clone());
+    // As it was left: its size, and maximised if it was.
+    let kept = if launch.keep_window { crate::window_state::load(&launch.data_dir) } else { Default::default() };
+    let bounds = Bounds::centered(None, size(px(kept.width), px(kept.height)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(if kept.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
+        titlebar: Some(TitlebarOptions { title: Some("Codeg".into()), ..Default::default() }),
+        app_id: Some(APP_ID.into()),
+        window_min_size: Some(size(px(720.), px(480.))),
+        ..Default::default()
+    };
+    let opened = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(launch, runtime, slot, window, cx)));
+    match opened {
+        Ok(opened) => {
+            let main = cx.global_mut::<Main>();
+            main.window = Some(opened.clone());
+            // What the command line asked for was asked of the first
+            // window: one opened later does not import again, or go back
+            // to the conversation that launch's link named.
+            main.launch.open = None;
+            main.launch.import = false;
+            cx.activate(true);
+            Some(opened)
+        }
+        Err(error) => {
+            tracing::error!("[native] the main window did not open: {error}");
+            None
+        }
+    }
+}
+
+/// Open the main window and run until the application ends: when its
+/// window closes, or, where closing is set to leave it in the tray, when it
+/// is told to quit there. `later_launches` carries the command lines of
+/// launches that were handed to this instance. Returns the core, if it
+/// came up, so the caller can close what it still holds.
 pub fn run(
     launch: Launch,
     runtime: tokio::runtime::Handle,
@@ -4965,37 +5211,52 @@ pub fn run(
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         install_emoji_font(cx);
-        // As it was left: its size, and maximised if it was.
-        let kept = if launch.keep_window { crate::window_state::load(&launch.data_dir) } else { Default::default() };
-        let bounds = Bounds::centered(None, size(px(kept.width), px(kept.height)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(if kept.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
-            titlebar: Some(TitlebarOptions { title: Some("Codeg".into()), ..Default::default() }),
-            app_id: Some(APP_ID.into()),
-            window_min_size: Some(size(px(720.), px(480.))),
-            ..Default::default()
-        };
-        let (window, shell) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| Shell::new(launch, runtime, slot, window, cx))
-        })
-        .expect("open the main window");
-        cx.activate(true);
-        // One window: closing it ends the application.
+        let (asked, asks) = smol::channel::unbounded::<crate::tray::Asked>();
+        cx.set_global(Main { launch, runtime, booted: slot, window: None, stay: false, tray: None, asked });
+        if main_window(cx).is_none() {
+            cx.quit();
+            return;
+        }
+        // The window closed: the application ends with it, unless it was
+        // asked to stay and has a tray to be come back to from.
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if !cx.windows().is_empty() {
+                return;
+            }
+            cx.global_mut::<Main>().window = None;
+            if stays_in_tray(cx) {
+                tracing::info!("[native] the window closed; staying in the tray");
+            } else {
                 cx.quit();
             }
         })
         .detach();
 
-        // A second launch brings this window forward, and opens the
-        // conversation its `codeg://` link names, if it carries one.
+        // What is asked for at the tray.
+        cx.spawn(async move |cx| {
+            while let Ok(asked) = asks.recv().await {
+                cx.update(|cx| match asked {
+                    crate::tray::Asked::Window => {
+                        if let Some((window, _)) = main_window(cx) {
+                            let _ = window.update(cx, |_, window, _| window.activate_window());
+                        }
+                    }
+                    crate::tray::Asked::Quit => cx.quit(),
+                });
+            }
+        })
+        .detach();
+
+        // A second launch brings the window forward (opening one when the
+        // application was left in the tray), and opens the conversation
+        // its `codeg://` link names, if it carries one.
         cx.spawn(async move |cx| {
             while let Ok(args) = later_launches.recv().await {
                 tracing::info!("[native] a later launch handed over {} argument(s)", args.len());
                 let open = crate::link::conversation_in_args(&args);
                 let commands = crate::link::dev_commands_in_args(&args);
                 cx.update(|cx| {
+                    let Some((window, shell)) = main_window(cx) else { return };
                     let _ = window.update(cx, |_, window, _| window.activate_window());
                     shell.update(cx, |shell, cx| {
                         if let Some(id) = open {
@@ -5025,6 +5286,7 @@ mod tests {
     use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
     use std::collections::HashSet;
     use std::path::Path;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     /// Let the shell and its core (on real threads, in real time) both make
@@ -5043,6 +5305,12 @@ mod tests {
     }
 
     fn open_shell(cx: &mut TestAppContext, data: &Path, runtime: &tokio::runtime::Runtime) -> (AnyWindowHandle, Entity<Shell>) {
+        open_shell_on(cx, data, runtime, Booted::default())
+    }
+
+    /// The same, with the place a core is kept between windows given: a
+    /// window made with one that holds a core is a shell on that core.
+    fn open_shell_on(cx: &mut TestAppContext, data: &Path, runtime: &tokio::runtime::Runtime, booted: Booted) -> (AnyWindowHandle, Entity<Shell>) {
         let launch = Launch { data_dir: data.to_path_buf(), ..Default::default() };
         let runtime = runtime.handle().clone();
         cx.update(|cx| {
@@ -5050,10 +5318,69 @@ mod tests {
             gpui_kit::open_window(
                 WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
                 cx,
-                move |window, cx| cx.new(|cx| Shell::new(launch, runtime, Booted::default(), window, cx)),
+                move |window, cx| cx.new(|cx| Shell::new(launch, runtime, booted, window, cx)),
             )
             .expect("open the test window")
         })
+    }
+
+    /// The window closed and opened again (as when the application was left
+    /// in the tray): the second is a new shell on the core the first
+    /// started, with the tabs that were open, and it hears what the core
+    /// says from then on. What closing does is stored, and without a tray
+    /// to stay in closing ends the application whatever is stored.
+    #[gpui_kit::test]
+    fn a_window_opened_again_is_a_new_shell_on_the_core_that_was_running(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let booted = Booted::default();
+        let (window, shell) = open_shell_on(cx, &dir.path().join("data"), &runtime, booted.clone());
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        assert!(booted.lock().unwrap().as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &core)), "kept for the next window");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let id = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, work.to_str().unwrap()).await.unwrap().id;
+            conversation_service::create(conn, folder, AgentType::ClaudeCode, Some("留着的".into()), None).await.unwrap().id
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 1);
+        shell.update(cx, |shell, cx| shell.open_conversation(id, cx));
+        until(cx, &shell, "the tab to be stored", |shell| shell.tabs.len() == 1 && shell.tabs_are_saved());
+
+        // What closing the window does is the user's to set, and is stored
+        // where the other build keeps it. Here there is no tray (nothing
+        // runs the application around this window), so closing would end it.
+        assert!(!shell.update(cx, |shell, _| shell.closes_to_tray()));
+        shell.update(cx, |shell, cx| shell.set_close_to_tray(true, cx));
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert!(runtime.block_on(core.close_to_tray()));
+        assert!(!cx.update(|cx| super::stays_in_tray(cx)));
+        shell.update(cx, |shell, cx| shell.set_close_to_tray(false, cx));
+        runtime.block_on(core.in_order(async {})).unwrap();
+        assert!(!runtime.block_on(core.close_to_tray()));
+
+        // The window goes; the core does not.
+        drop(shell);
+        cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+
+        // Another window: a shell on the same core, without starting one.
+        let (_window, again) = open_shell_on(cx, &dir.path().join("data"), &runtime, booted.clone());
+        until(cx, &again, "the second shell to start", |shell| shell.started);
+        let same = again.update(cx, |shell, _| shell.core.clone()).expect("a core");
+        assert!(Arc::ptr_eq(&same, &core), "the core that was running, not a second one");
+        assert_eq!(again.update(cx, |shell, _| shell.tabs.tabs().iter().map(|tab| tab.spec.conversation_id).collect::<Vec<_>>()), [Some(id)], "its tabs are back");
+        // It hears the core from now on: a conversation renamed through the
+        // core has its new name in the list without the list being asked to look.
+        until(cx, &again, "the list", |shell| shell.sidebar.conversations.len() == 1);
+        runtime.block_on(core.rename_conversation(id, "改了名".into())).unwrap();
+        until(cx, &again, "word of the new name", |shell| shell.sidebar.conversations[0].title.as_deref() == Some("改了名"));
+        runtime.shutdown_timeout(Duration::from_secs(2));
     }
 
     /// The window's keys, pressed as keys: with the keyboard in a
@@ -6598,12 +6925,28 @@ mod tests {
             }
         };
         let paths = |cx: &mut TestAppContext| panel.update(cx, |panel, _| panel.rows().iter().map(|row| row.path.clone()).collect::<Vec<_>>());
+        // A line is clicked once it has been drawn: the list draws what
+        // fits, and what fits is known a frame after the list changes.
         let click = |cx: &mut TestAppContext, path: &str| {
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.click(gpui_kit::SharedString::from(format!("file-{path}")), cx);
-            })
-            .unwrap();
+            let id = gpui_kit::SharedString::from(format!("file-{path}"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let drawn = cx
+                    .update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.try_find(id.clone()).is_some()
+                    })
+                    .unwrap();
+                if drawn {
+                    break;
+                }
+                let listed = panel.update(cx, |panel, _| panel.rows().iter().map(|row| row.path.clone()).collect::<Vec<_>>());
+                assert!(Instant::now() < deadline, "the line for {path} was never drawn; the panel lists {listed:?}");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cx.update_window(window, |_, window, cx| window.click(id, cx)).unwrap();
         };
 
         // The folder itself: its directory first, no `.git`, nothing of what is under `src` yet.
@@ -6641,13 +6984,19 @@ mod tests {
         settle(cx, "the picture", &|panel| matches!(panel.preview(), Preview::Image(_)));
         click(cx, "blob.bin");
         settle(cx, "the refusal", &|panel| matches!(panel.preview(), Preview::Binary));
-        // A file that went away between being listed and being clicked: the core says why.
+        // A file that is asked for and is no longer there: the core says
+        // why. (Asked for by its path, the way a link to it asks, not by
+        // clicking its line: the folder is watched, and the line goes by
+        // itself a moment after the file does.)
         std::fs::remove_file(project.join("blob.bin")).unwrap();
         click(cx, "README.md");
         settle(cx, "the text again", &|panel| matches!(panel.preview(), Preview::Code(_)));
-        click(cx, "blob.bin");
+        panel.update(cx, |panel, cx| panel.open("blob.bin", cx));
         settle(cx, "the reason", &|panel| matches!(panel.preview(), Preview::Unavailable(_)));
+        settle(cx, "its line to go, unasked", &|panel| panel.rows().iter().all(|row| row.path != "blob.bin"));
+        // And back with the file, the same way.
         std::fs::write(project.join("blob.bin"), [0u8, 1, 2]).unwrap();
+        settle(cx, "its line to be back, unasked", &|panel| panel.rows().iter().any(|row| row.path == "blob.bin"));
         // Drawn with each of them on screen.
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
 

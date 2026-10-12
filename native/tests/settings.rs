@@ -647,6 +647,42 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert!(logs.update(cx, |logs, _| logs.files().is_empty()));
     assert!(!sandbox.data.join("logs").exists(), "looking made no directory either");
 
+    // ---- starting at login, and what closing the window does -------------------
+
+    // Where this run keeps what the desktop would start at login: its own
+    // home, never that of whoever runs the test.
+    let entry = codeg_native::autostart::entry_path().expect("a place for the entry");
+    assert!(entry.starts_with(std::env::var("HOME").unwrap()), "{}", entry.display());
+    // A run from the source tree has no launcher to start at login: the switch is not offered.
+    assert_eq!(shell.update(cx, |shell, _| shell.autostart()), (false, false));
+    shell.update(cx, |shell, cx| shell.set_autostart(true, cx));
+    assert!(!entry.exists());
+    // Started through its launcher, it can be: the entry is the whole of it.
+    std::env::set_var("CODEG_NATIVE_LAUNCHER", "/opt/somewhere/codeg");
+    shell.update(cx, |shell, cx| shell.show_settings(Section::System, cx));
+    assert_eq!(shell.update(cx, |shell, _| shell.autostart()), (false, true));
+    press(cx, "autostart-toggle");
+    assert_eq!(shell.update(cx, |shell, _| shell.autostart()), (true, true));
+    assert!(std::fs::read_to_string(&entry).unwrap().contains("\nExec=\"/opt/somewhere/codeg\"\n"));
+    press(cx, "autostart-toggle");
+    assert_eq!(shell.update(cx, |shell, _| shell.autostart()), (false, true));
+    assert!(!entry.exists());
+    std::env::remove_var("CODEG_NATIVE_LAUNCHER");
+
+    // Closing the window ends the application unless set to leave it in the
+    // tray; the choice is stored. (No tray is asked for here: this window
+    // is a test's, and nothing of it goes on the desktop.)
+    shell.update(cx, |shell, cx| shell.show_settings(Section::General, cx));
+    assert!(!shell.update(cx, |shell, _| shell.closes_to_tray()));
+    press(cx, "close-stays");
+    assert!(shell.update(cx, |shell, _| shell.closes_to_tray()));
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert!(runtime.block_on(core.close_to_tray()));
+    assert_eq!(shell.update(cx, |shell, _| shell.tray_is_up()), None, "no tray was asked for");
+    press(cx, "close-exits");
+    runtime.block_on(core.in_order(async {})).unwrap();
+    assert!(!runtime.block_on(core.close_to_tray()));
+
     // ---- accounts on git servers ----------------------------------------------
 
     // A server of this test's own stands in for a GitHub of one's own: it

@@ -651,9 +651,34 @@ impl Core {
         result
     }
 
-    /// The core's event stream. `None` after the first call.
+    /// The core's event stream. The first to ask gets the one that was
+    /// subscribed before anything could emit; a window opened later (the
+    /// first was closed to the tray, and this is the one that came back)
+    /// gets one that starts now, which is all it needs: it reads what there
+    /// is as it comes up.
     pub fn take_events(&self) -> Option<broadcast::Receiver<WebEvent>> {
-        self.events.lock().ok()?.take()
+        let first = self.events.lock().ok()?.take();
+        first.or_else(|| match &self.state.emitter {
+            EventEmitter::WebOnly { broadcaster, .. } => Some(broadcaster.subscribe()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        })
+    }
+
+    /// Whether closing the window leaves the application in the tray: the
+    /// setting the Tauri build keeps (`ask`, `minimize` or `exit`), of which
+    /// only `minimize` means staying.
+    pub async fn close_to_tray(&self) -> bool {
+        let stored = app_metadata_service::get_value(&self.state.db.conn, native_api::SYSTEM_CLOSE_BEHAVIOR_SETTINGS_KEY).await;
+        let behavior = stored.ok().flatten().and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        behavior.is_some_and(|settings| settings["behavior"] == "minimize")
+    }
+
+    pub async fn set_close_to_tray(&self, stay: bool) -> Result<(), String> {
+        let settings = serde_json::json!({ "behavior": if stay { "minimize" } else { "exit" } }).to_string();
+        app_metadata_service::upsert_value(&self.state.db.conn, native_api::SYSTEM_CLOSE_BEHAVIOR_SETTINGS_KEY, &settings)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub async fn sidebar(&self) -> Result<Sidebar, String> {
@@ -2443,7 +2468,8 @@ mod tests {
 
         use codeg_lib::models::system::{AppLocale, LanguageMode};
         let mut events = core.take_events().expect("the first take");
-        assert!(core.take_events().is_none());
+        // A later taker (a window opened again) hears what is said from then on.
+        let mut later = core.take_events().expect("another, starting now");
         core.set_language_settings(SystemLanguageSettings { mode: LanguageMode::Manual, language: AppLocale::ZhCn })
             .await
             .unwrap();
@@ -2451,5 +2477,8 @@ mod tests {
         assert_eq!((stored.mode, stored.language), (LanguageMode::Manual, AppLocale::ZhCn));
         let event = events.try_recv().expect("the change is announced");
         assert_eq!(event.channel, native_api::LANGUAGE_SETTINGS_UPDATED_EVENT);
+        assert_eq!(later.try_recv().expect("to the later taker too").channel, native_api::LANGUAGE_SETTINGS_UPDATED_EVENT);
+        // One who comes after the change does not hear of it.
+        assert!(core.take_events().expect("a third").try_recv().is_err());
     }
 }

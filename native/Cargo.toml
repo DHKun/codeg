@@ -62,6 +62,12 @@ serde = { version = "1", features = ["derive"] }
 # Field order as the agents sent it: a tool call's input is shown in that order.
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
+# The icon in the desktop's tray (the StatusNotifierItem protocol KDE and
+# others speak), over the session bus, without GTK.
+ksni = "0.3"
+# Reads the application's icon for that tray (the version the toolkit
+# already has in the lock file, with only the one format).
+image = { version = "0.25", default-features = false, features = ["png"] }
 # The name of this machine's time zone, which a schedule is kept in (the
 # version the core already has in the lock file).
 iana-time-zone = "0.1"

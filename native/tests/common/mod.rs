@@ -47,6 +47,13 @@ impl Sandbox {
         // Whatever the core or an agent keeps under the home directory
         // lands here, not in the developer's own.
         std::env::set_var("HOME", &home);
+        // And what is kept by the desktop's own rules. Where the session a
+        // test is run from names these directories, they are looked for
+        // there and not under the home directory: named here, they are
+        // this run's, whatever the session says.
+        for (name, under) in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"), ("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state")] {
+            std::env::set_var(name, home.join(under));
+        }
         // The language of the machine the tests run on is not theirs to
         // depend on: what they read off the screen is read in this one.
         std::env::set_var("LC_ALL", "zh_CN.UTF-8");
