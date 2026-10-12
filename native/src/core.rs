@@ -665,6 +665,16 @@ impl Core {
         })
     }
 
+    /// The conversation a `codeg://` link names, looked up as the core looks
+    /// these up: by Codeg's number for it first, then by the agent's own id
+    /// for the session. `None` for a link that names none, and for one whose
+    /// conversation is gone.
+    pub async fn conversation_of_link(&self, link: &str) -> Option<i32> {
+        let parsed = codeg_lib::deep_link::parse_deep_link(link)?;
+        let found = codeg_lib::deep_link::resolve_deep_link(&self.state.db, &parsed).await.ok().flatten()?;
+        Some(found.conversation_id)
+    }
+
     /// Whether closing the window leaves the application in the tray: the
     /// setting the Tauri build keeps (`ask`, `minimize` or `exit`), of which
     /// only `minimize` means staying.

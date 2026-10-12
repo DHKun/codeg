@@ -1,30 +1,24 @@
-//! `codeg://` links (docs/url-scheme.md), as far as the native shell handles
-//! them yet: opening a conversation by its numeric id.
+//! `codeg://` links (docs/url-scheme.md): which of them ask for a
+//! conversation. They are read by the core's own reading of these links, so
+//! the forms are the ones the Tauri build takes; looking the conversation up
+//! is `Core::conversation_of_link`.
 //!
 //! Also the `codeg://dev/…` links, which exist only in this build and only
 //! work when it was started with `CODEG_NATIVE_DEV=1`. They press the
 //! window's own buttons from a script, for the smoke tests: this machine has
 //! no way to inject keystrokes into a Wayland session.
 
-/// The conversation a link asks to open, if it names one by number.
-///
-/// `codeg://session/<external id>` (an agent's own session id) is not
-/// handled yet and yields `None`.
-pub fn conversation_id(link: &str) -> Option<i32> {
-    let rest = link.strip_prefix("codeg://")?;
-    if let Some(id) = rest.strip_prefix("session/") {
-        return id.trim_end_matches('/').parse().ok();
-    }
-    let query = rest.strip_prefix("workspace")?.strip_prefix('?')?;
-    query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("conversationId="))
-        .and_then(|id| id.parse().ok())
+/// Whether a link asks for a conversation: by Codeg's number for it, by the
+/// agent's own id for its session, or as a workspace query. Which one it is
+/// only the database can say.
+pub fn names_a_conversation(link: &str) -> bool {
+    use codeg_lib::deep_link::{parse_deep_link, DeepLink};
+    matches!(parse_deep_link(link), Some(DeepLink::Session { .. } | DeepLink::Workspace { .. }))
 }
 
 /// The first link among a launch's arguments that names a conversation.
-pub fn conversation_in_args(args: &[String]) -> Option<i32> {
-    args.iter().find_map(|arg| conversation_id(arg))
+pub fn conversation_in_args(args: &[String]) -> Option<String> {
+    args.iter().find(|arg| names_a_conversation(arg)).cloned()
 }
 
 /// Something a smoke test asks the window to do, as if the user had.
@@ -384,23 +378,34 @@ mod tests {
     }
 
     #[test]
-    fn the_documented_forms_resolve() {
-        assert_eq!(conversation_id("codeg://session/214"), Some(214));
-        assert_eq!(conversation_id("codeg://session/214/"), Some(214));
-        assert_eq!(conversation_id("codeg://workspace?conversationId=214"), Some(214));
-        assert_eq!(conversation_id("codeg://workspace?folderId=3&conversationId=214&agent=grok"), Some(214));
-        // Shows the workspace without changing the tab.
-        assert_eq!(conversation_id("codeg://open"), None);
-        assert_eq!(conversation_id("codeg://"), None);
-        // An agent's own session id: not handled yet.
-        assert_eq!(conversation_id("codeg://session/0193c0de-aaaa-7bbb-8ccc-ddddeeeeffff"), None);
-        assert_eq!(conversation_id("https://example.com/session/214"), None);
+    fn the_documented_forms_are_told_apart() {
+        for names_one in [
+            "codeg://session/214",
+            "codeg://session/214/",
+            "codeg://workspace?conversationId=214",
+            "codeg://workspace?folderId=3&conversationId=214&agent=grok",
+            // An agent's own id for the session.
+            "codeg://session/0193c0de-aaaa-7bbb-8ccc-ddddeeeeffff",
+        ] {
+            assert!(names_a_conversation(names_one), "{names_one}");
+        }
+        for names_none in [
+            // Shows the workspace without changing the tab.
+            "codeg://open",
+            "codeg://",
+            // This build's own, for the smoke tests.
+            "codeg://dev/new",
+            "https://example.com/session/214",
+            "--data-dir",
+        ] {
+            assert!(!names_a_conversation(names_none), "{names_none}");
+        }
     }
 
     #[test]
     fn a_launch_is_searched_for_its_link() {
         let args = ["codeg-native".to_string(), "--data-dir".into(), "/x".into(), "codeg://session/7".into()];
-        assert_eq!(conversation_in_args(&args), Some(7));
+        assert_eq!(conversation_in_args(&args).as_deref(), Some("codeg://session/7"));
         assert_eq!(conversation_in_args(&args[..3]), None);
     }
 }

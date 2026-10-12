@@ -67,8 +67,8 @@ pub struct Launch {
     pub import: bool,
     /// Quit after this many seconds (for the smoke tests).
     pub exit_after: Option<f32>,
-    /// A conversation a `codeg://` link on the command line asked for.
-    pub open: Option<i32>,
+    /// A `codeg://` link on the command line that names a conversation.
+    pub open: Option<String>,
     /// Honour `codeg://dev/…` links (see `link.rs`). Off unless the process
     /// was started with `CODEG_NATIVE_DEV=1`.
     pub dev: bool,
@@ -454,6 +454,9 @@ pub struct Shell {
     window: AnyWindowHandle,
     /// A conversation asked for before the sidebar had loaded.
     pending_open: Option<i32>,
+    /// A link to a conversation, handed over before there was a core to
+    /// look it up with.
+    pending_link: Option<String>,
     scroll: UniformListScrollHandle,
     language: SystemLanguageSettings,
     appearance: Appearance,
@@ -536,7 +539,7 @@ impl Shell {
                 cx.update(|cx| cx.quit());
             }));
         }
-        let pending_open = launch.open;
+        let pending_link = launch.open.clone();
         let catalog = Rc::new(Catalog::load(Locale::from_environment()));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Folder.sidebar.searchPlaceholder")));
         cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
@@ -617,7 +620,8 @@ impl Shell {
             saving_tabs: false,
             save_tabs_again: false,
             window: window.window_handle(),
-            pending_open,
+            pending_open: None,
+            pending_link,
             scroll: UniformListScrollHandle::new(),
             language: SystemLanguageSettings::default(),
             appearance: Appearance::System,
@@ -1713,6 +1717,33 @@ impl Shell {
                 cx.notify();
             }
         }
+        if let Some(link) = self.pending_link.take() {
+            self.open_link(link, cx);
+        }
+    }
+
+    /// Show the conversation a `codeg://` link names. Which one that is the
+    /// database says, so a link that comes before the core is up is kept
+    /// until it is. A link to a conversation that is not there changes
+    /// nothing: the window has been brought forward, and that is all.
+    pub fn open_link(&mut self, link: String, cx: &mut Context<Self>) {
+        let (Some(core), true) = (self.core.clone(), self.started) else {
+            self.pending_link = Some(link);
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let looked_up = core.spawn({
+                let core = core.clone();
+                async move { core.conversation_of_link(&link).await }
+            });
+            match looked_up.await.ok().flatten() {
+                Some(id) => {
+                    let _ = this.update(cx, |this, cx| this.open_conversation(id, cx));
+                }
+                None => tracing::info!("[native] a link named a conversation that is not here"),
+            }
+        });
+        self._tasks.push(task);
     }
 
     fn drop_tabs_of_gone_conversations(&mut self) -> bool {
@@ -5259,8 +5290,8 @@ pub fn run(
                     let Some((window, shell)) = main_window(cx) else { return };
                     let _ = window.update(cx, |_, window, _| window.activate_window());
                     shell.update(cx, |shell, cx| {
-                        if let Some(id) = open {
-                            shell.open_conversation(id, cx);
+                        if let Some(link) = open {
+                            shell.open_link(link, cx);
                         }
                         for command in commands {
                             shell.run_dev_command(command, cx);
@@ -5322,6 +5353,69 @@ mod tests {
             )
             .expect("open the test window")
         })
+    }
+
+    /// A `codeg://` link opens the conversation it names: by Codeg's number
+    /// for it, or by the agent's own id for its session. One that names a
+    /// conversation that is not there changes nothing. A link the window
+    /// was launched with waits for the core and the list.
+    #[gpui_kit::test]
+    fn a_link_opens_the_conversation_it_names(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (_window, shell) = open_shell(cx, &data, &runtime);
+        until(cx, &shell, "the shell to start", |shell| shell.started);
+        let core = shell.update(cx, |shell, _| shell.core.clone()).expect("the core is up");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let ids: Vec<i32> = runtime.block_on(async {
+            let conn = &core.state.db.conn;
+            let folder = folder_service::add_folder(conn, work.to_str().unwrap()).await.unwrap().id;
+            let mut ids = Vec::new();
+            for title in ["甲", "乙"] {
+                ids.push(conversation_service::create(conn, folder, AgentType::ClaudeCode, Some(title.into()), None).await.unwrap().id);
+            }
+            conversation_service::bind_external_id(conn, ids[1], "0193c0de-aaaa-7bbb-8ccc-ddddeeeeffff", &[]).await.unwrap();
+            ids
+        });
+        shell.update(cx, |shell, cx| shell.reload_sidebar(cx));
+        until(cx, &shell, "the list", |shell| shell.sidebar.conversations.len() == 2);
+        let shown = |shell: &Shell| shell.tabs.active_tab().and_then(|tab| tab.spec.conversation_id);
+
+        shell.update(cx, |shell, cx| shell.open_link(format!("codeg://session/{}", ids[0]), cx));
+        until(cx, &shell, "the conversation named by number", |shell| shown(shell) == Some(ids[0]));
+        shell.update(cx, |shell, cx| shell.open_link("codeg://session/0193c0de-aaaa-7bbb-8ccc-ddddeeeeffff".into(), cx));
+        until(cx, &shell, "the conversation named by its agent's id", |shell| shown(shell) == Some(ids[1]));
+        shell.update(cx, |shell, cx| shell.open_link(format!("codeg://workspace?conversationId={}", ids[0]), cx));
+        until(cx, &shell, "the conversation a workspace link names", |shell| shown(shell) == Some(ids[0]));
+
+        // Not there: nothing opens, nothing is left waiting. (The link
+        // after it is there so that there is something to wait for.)
+        shell.update(cx, |shell, cx| shell.open_link("codeg://session/no-such-session".into(), cx));
+        shell.update(cx, |shell, cx| shell.open_link(format!("codeg://session/{}", ids[1]), cx));
+        until(cx, &shell, "the link after the one to nowhere", |shell| shown(shell) == Some(ids[1]));
+        shell.update(cx, |shell, _| {
+            assert_eq!(shell.tabs.len(), 2);
+            assert!(shell.pending_link.is_none() && shell.pending_open.is_none());
+        });
+
+        // A second window on the same data, launched with a link: it is
+        // looked up once there is a core to ask.
+        let launch = Launch { data_dir: data.clone(), open: Some("codeg://session/0193c0de-aaaa-7bbb-8ccc-ddddeeeeffff".into()), ..Default::default() };
+        let slot = Booted::default();
+        *slot.lock().unwrap() = Some(core.clone());
+        let handle = runtime.handle().clone();
+        let (_second_window, second) = cx.update(|cx| {
+            let bounds = Bounds { origin: Point::default(), size: size(px(1200.), px(800.)) };
+            gpui_kit::open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, cx, move |window, cx| {
+                cx.new(|cx| Shell::new(launch, handle, slot, window, cx))
+            })
+            .expect("open the second window")
+        });
+        until(cx, &second, "the link the window was launched with", |shell| shown(shell) == Some(ids[1]));
     }
 
     /// The window closed and opened again (as when the application was left
