@@ -1,0 +1,31 @@
+{
+  "Native": {
+    "browser": {
+      "title": "让智能体使用你的浏览器",
+      "description": "这个版本不内嵌浏览器。智能体需要操作网页时，通过 BrowserSkill（腾讯开源的命令行工具 bsk 加浏览器扩展）借用你已经登录的 Chrome 或 Edge：任务在单独的 Agent 窗口里进行，要用你的标签页会先问你。这里只做两件事：找到 bsk，给各个智能体装上教它使用 bsk 的 skill。",
+      "notFound": "没有找到 bsk。请先按 BrowserSkill 项目主页的说明安装命令行工具和浏览器扩展，然后重新检测。",
+      "projectPage": "打开项目主页",
+      "lookAgain": "重新检测",
+      "found": "bsk {version}",
+      "at": "位于 {path}",
+      "doctor": "检查连接",
+      "doctorHint": "运行 bsk doctor。bsk 的后台服务没在运行时，它会把服务启动起来。",
+      "doctorRunning": "正在检查…",
+      "doctorPassed": "bsk doctor 没有发现问题",
+      "doctorFailed": "bsk doctor 报告了问题",
+      "agentsTitle": "为各个智能体安装 skill",
+      "agentsHint": "skill 是一组说明文件，放在智能体自己的 skills 目录里。本机没有的智能体只列出来，不提供按钮。",
+      "installed": "已安装",
+      "notInstalled": "未安装",
+      "notDetected": "本机没有",
+      "install": "安装",
+      "update": "更新",
+      "installing": "安装中…",
+      "resultInstalled": "已安装到 {path}",
+      "resultUpdated": "已更新 {path}",
+      "resultSkipped": "已经装过，没有改动",
+      "failed": "失败：{message}",
+      "listFailed": "读不到智能体列表：{message}"
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "Native": {
+    "browser": {
+      "title": "Agents in your browser",
+      "description": "This build has no browser of its own. When an agent has to work in a web page it borrows the Chrome or Edge you are already signed in to, through BrowserSkill (Tencent's open-source bsk command and its browser extension): the work happens in a separate Agent window, and a tab of yours is taken only after you are asked. Two things are done here: finding bsk, and giving each agent the skill that tells it how to use it.",
+      "notFound": "bsk was not found. Install BrowserSkill's command and its browser extension as its page describes, then look again.",
+      "projectPage": "Open its page",
+      "lookAgain": "Look again",
+      "found": "bsk {version}",
+      "at": "at {path}",
+      "doctor": "Check the connection",
+      "doctorHint": "Runs bsk doctor, which starts bsk's background service if it is not running.",
+      "doctorRunning": "Checking…",
+      "doctorPassed": "bsk doctor found nothing wrong",
+      "doctorFailed": "bsk doctor reported problems",
+      "agentsTitle": "The skill, for each agent",
+      "agentsHint": "The skill is a set of instructions kept in the agent's own skills directory. Agents that are not on this machine are listed without a button.",
+      "installed": "Installed",
+      "notInstalled": "Not installed",
+      "notDetected": "Not on this machine",
+      "install": "Install",
+      "update": "Update",
+      "installing": "Installing…",
+      "resultInstalled": "Installed in {path}",
+      "resultUpdated": "Updated in {path}",
+      "resultSkipped": "Already there; nothing changed",
+      "failed": "Failed: {message}",
+      "listFailed": "The list of agents could not be read: {message}"
+    }
+  }
+}

@@ -56,7 +56,7 @@ gpui-kit = { version = "=0.7.1", features = [
 ] }
 # The core runs on tokio; the UI on gpui's executor. These carry work and
 # events between the two.
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process"] }
 smol = "2"
 serde = { version = "1", features = ["derive"] }
 # Field order as the agents sent it: a tool call's input is shown in that order.

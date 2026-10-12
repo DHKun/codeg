@@ -1,10 +1,14 @@
 //! The web UI's translations, used as they are.
 //!
-//! `src/i18n/messages/*.json` stays the single source of every string: the
-//! files are compiled in, looked up by the same dotted keys the web code
-//! uses, and formatted with the part of ICU MessageFormat they actually
-//! contain (placeholders and plurals). Ten languages and whatever upstream
-//! adds later come along for free.
+//! `src/i18n/messages/*.json` stays the source of every string the web UI
+//! has: the files are compiled in, looked up by the same dotted keys the
+//! web code uses, and formatted with the part of ICU MessageFormat they
+//! actually contain (placeholders and plurals). Ten languages and whatever
+//! upstream adds later come along for free.
+//!
+//! What this shell says that the web UI has no words for is in
+//! `native/assets/messages/`, under `Native.*`, in English and Chinese;
+//! the other languages read the English.
 
 use std::collections::HashMap;
 
@@ -50,6 +54,15 @@ impl Locale {
             Locale::Fr => "Language.french",
             Locale::Pt => "Language.portuguese",
             Locale::Ar => "Language.arabic",
+        }
+    }
+
+    /// This shell's own messages for the language: Chinese for the two
+    /// Chinese ones, English for the rest.
+    fn own_source(self) -> &'static str {
+        match self {
+            Locale::ZhCn | Locale::ZhTw => include_str!("../assets/messages/zh-CN.json"),
+            _ => include_str!("../assets/messages/en.json"),
         }
     }
 
@@ -170,11 +183,12 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn load(locale: Locale) -> Self {
-        Self {
-            locale,
-            messages: flatten(locale.source()),
-            english: if locale == Locale::En { HashMap::new() } else { flatten(Locale::En.source()) },
-        }
+        let read = |locale: Locale| {
+            let mut messages = flatten(locale.source());
+            messages.extend(flatten(locale.own_source()));
+            messages
+        };
+        Self { locale, messages: read(locale), english: if locale == Locale::En { HashMap::new() } else { read(Locale::En) } }
     }
 
     pub fn locale(&self) -> Locale {
@@ -373,13 +387,37 @@ mod tests {
 
     #[test]
     fn every_language_file_loads_with_the_same_keys() {
-        let english = flatten(Locale::En.source());
+        let english = Catalog::load(Locale::En).messages;
         assert!(english.len() > 5000, "the catalogue should be the full web one");
         for locale in Locale::ALL {
             let catalog = Catalog::load(locale);
             assert_eq!(catalog.messages.len(), english.len(), "{locale:?} is missing keys");
             assert_ne!(catalog.t(locale.name_key()), locale.name_key());
         }
+    }
+
+    /// What the web UI has no words for is said in this shell's own: the
+    /// same keys in both of its languages, found by every language, and
+    /// never under a key the web UI's files use.
+    #[test]
+    fn the_shells_own_messages_are_there_in_every_language() {
+        let (english, chinese) = (flatten(Locale::En.own_source()), flatten(Locale::ZhCn.own_source()));
+        assert!(!english.is_empty());
+        let keys = |messages: &HashMap<String, String>| {
+            let mut keys: Vec<String> = messages.keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&english), keys(&chinese));
+        let web = flatten(Locale::En.source());
+        for key in english.keys() {
+            assert!(key.starts_with("Native."), "{key}");
+            assert!(!web.contains_key(key), "{key} is the web UI's");
+        }
+        assert_eq!(Catalog::load(Locale::ZhCn).t("Native.browser.install"), "安装");
+        assert_eq!(Catalog::load(Locale::ZhTw).t("Native.browser.install"), "安装");
+        assert_eq!(Catalog::load(Locale::Ja).t("Native.browser.install"), "Install");
+        assert_eq!(Catalog::load(Locale::En).tf("Native.browser.found", &[("version", "0.3.0".into())]), "bsk 0.3.0");
     }
 
     #[test]

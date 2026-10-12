@@ -260,18 +260,18 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 原生能力 | 状态 |
 |---|---|---|---|---|---|---|
-| 9.1 | 浏览器标签、导航、前进后退、刷新、停止 | `browser/browser-toolbar`、`browser-tab-view`、`browser-surface-host` | `browser_open_tab`、`browser_navigate`、`browser_go_back` 等 | `browser://state`、`browser://closed` | WebKit 辅助进程 | 未开始 |
-| 9.2 | 页内查找、开发者工具、下载、弹窗处理 | `browser/browser-find-bar` | `browser_find`、`browser_open_devtools`、`browser_list_downloads` | `browser://download`、`browser://popup` | 同上 | 未开始 |
-| 9.3 | 设备模拟与自定义尺寸 | `browser/browser-device-*` | `browser_set_window_viewport`、`browser_set_bounds` | — | 同上 | 未开始 |
-| 9.4 | 截图标注、选取元素交给 agent | `browser/browser-screenshot-markup`、`browser-page-handoff` | `browser_page_capture`、`browser_pick_element` | — | 图片标注 | 未开始 |
-| 9.5 | agent 操作浏览器：快照、点击、执行脚本、授权确认 | `browser/browser-agent-access`、`browser-eval-confirm` | `browser_agent_*` 6 个、`browser_eval_decide` | `browser://agent-activity`、`browser://agent-grant`、`browser://eval-request` | 同 9.1 | 未开始 |
-| 9.6 | 识别终端里的开发服务地址并打开 | `browser/browser-service-bridge` | `browser_list_services` | `browser://service-detected` | — | 未开始 |
-| 9.7 | 浏览器数据与站点规则 | `settings/browser-settings` | `browser_clear_data`、`browser_set_host_rules`、`browser_remove_profile` | `browser://egress`、`browser://navigation-blocked` | — | 未开始 |
-| 9.8 | 文档预览（HTML、office） | `files/doc-guest-preview` | `browser_doc_open`、`browser_doc_state` | `browser://doc-state` | 同 9.1 | 未开始 |
-| 9.9 | computer use：驱动安装、权限、状态 | `settings/computer-use-settings` | `computer_driver_info`、`computer_driver_install`、`computer_status` | `computer://driver`、`computer://backend-status` | — | 未开始 |
-| 9.10 | computer use：选窗口共享、缩略图、撤销 | `computer/computer-window-picker`、`layout/status-bar-computer` | `computer_list_shareable_windows`、`computer_share_window`、`computer_window_thumbnail`、`computer_revoke_all` | `computer://state`、`computer://agent-grant` | — | 未开始 |
-| 9.11 | computer use：操作指示条与动作标记 | `computer/computer-indicator`、`computer-marker`、`app/computer-indicator`、`app/computer-marker` | `computer_indicator_fit`、`computer_stop` | `computer://marker`、`computer://agent-activity` | 透明、置顶、鼠标穿透的浮层 | 未开始 |
-| 9.12 | computer use：全局停止键 | — | `computer_stop_key_status` | `computer://stop-key` | S10 | 未开始 |
+| 9.1 | 浏览器标签、导航、前进后退、刷新、停止 | `browser/browser-toolbar`、`browser-tab-view`、`browser-surface-host` | `browser_open_tab`、`browser_navigate`、`browser_go_back` 等 | `browser://state`、`browser://closed` | WebKit 辅助进程 | 不做（2026-10-09 定的方向）：原生端不内嵌浏览器，见 9.5 |
+| 9.2 | 页内查找、开发者工具、下载、弹窗处理 | `browser/browser-find-bar` | `browser_find`、`browser_open_devtools`、`browser_list_downloads` | `browser://download`、`browser://popup` | 同上 | 不做（2026-10-09 定的方向）：原生端不内嵌浏览器，见 9.5 |
+| 9.3 | 设备模拟与自定义尺寸 | `browser/browser-device-*` | `browser_set_window_viewport`、`browser_set_bounds` | — | 同上 | 不做（2026-10-09 定的方向）：原生端不内嵌浏览器，见 9.5 |
+| 9.4 | 截图标注、选取元素交给 agent | `browser/browser-screenshot-markup`、`browser-page-handoff` | `browser_page_capture`、`browser_pick_element` | — | 图片标注 | 不做（2026-10-09 定的方向）：原生端不内嵌浏览器，见 9.5 |
+| 9.5 | agent 操作浏览器：快照、点击、执行脚本、授权确认 | `browser/browser-agent-access`、`browser-eval-confirm` | `browser_agent_*` 6 个、`browser_eval_decide` | `browser://agent-activity`、`browser://agent-grant`、`browser://eval-request` | 同 9.1 | 换了做法，完成。agent 通过腾讯的 BrowserSkill（`bsk`）借用你已登录的 Chrome / Edge，授权和确认由它的浏览器扩展负责。设置页「浏览器操作」：检测 `bsk` 和版本、`bsk doctor`、列出它认识的各个 agent 并给选中的装上或更新它的 skill。`bsk` 本身和浏览器扩展不由 Codeg 安装。没在装了真 `bsk` 的机器上试过 |
+| 9.6 | 识别终端里的开发服务地址并打开 | `browser/browser-service-bridge` | `browser_list_services` | `browser://service-detected` | — | 未开始。终端里的网址已经可以点开（交给系统浏览器）；识别开发服务并列出来没做 |
+| 9.7 | 浏览器数据与站点规则 | `settings/browser-settings` | `browser_clear_data`、`browser_set_host_rules`、`browser_remove_profile` | `browser://egress`、`browser://navigation-blocked` | — | 不做（2026-10-09 定的方向）：原生端不内嵌浏览器，见 9.5 |
+| 9.8 | 文档预览（HTML、office） | `files/doc-guest-preview` | `browser_doc_open`、`browser_doc_state` | `browser://doc-state` | 同 9.1 | 未开始。没有内嵌浏览器，HTML 和 office 文档的预览要另想办法（交给系统程序打开已经有了） |
+| 9.9 | computer use：驱动安装、权限、状态 | `settings/computer-use-settings` | `computer_driver_info`、`computer_driver_install`、`computer_status` | `computer://driver`、`computer://backend-status` | — | 暂不做（2026-10-09）。旧版靠 X11 帮助进程，Wayland 下本来就受限；将来按「命令行工具加 skill」的形状做 |
+| 9.10 | computer use：选窗口共享、缩略图、撤销 | `computer/computer-window-picker`、`layout/status-bar-computer` | `computer_list_shareable_windows`、`computer_share_window`、`computer_window_thumbnail`、`computer_revoke_all` | `computer://state`、`computer://agent-grant` | — | 暂不做（2026-10-09）。旧版靠 X11 帮助进程，Wayland 下本来就受限；将来按「命令行工具加 skill」的形状做 |
+| 9.11 | computer use：操作指示条与动作标记 | `computer/computer-indicator`、`computer-marker`、`app/computer-indicator`、`app/computer-marker` | `computer_indicator_fit`、`computer_stop` | `computer://marker`、`computer://agent-activity` | 透明、置顶、鼠标穿透的浮层 | 暂不做（2026-10-09）。旧版靠 X11 帮助进程，Wayland 下本来就受限；将来按「命令行工具加 skill」的形状做 |
+| 9.12 | computer use：全局停止键 | — | `computer_stop_key_status` | `computer://stop-key` | S10 | 暂不做（2026-10-09）。旧版靠 X11 帮助进程，Wayland 下本来就受限；将来按「命令行工具加 skill」的形状做 |
 
 **computer use 在 Wayland 下的现状（读代码得出，尚未实测）**
 

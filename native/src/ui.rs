@@ -103,6 +103,8 @@ pub enum Section {
     Appearance,
     Agents,
     Collaboration,
+    /// The browser the agents borrow (BrowserSkill).
+    Browser,
     Mcp,
     QuickMessages,
     Shortcuts,
@@ -113,12 +115,13 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
         Section::Mcp,
         Section::Collaboration,
+        Section::Browser,
         Section::QuickMessages,
         Section::Shortcuts,
         Section::VersionControl,
@@ -134,6 +137,7 @@ impl Section {
             Section::Agents => "agents",
             Section::Mcp => "mcp",
             Section::Collaboration => "collaboration",
+            Section::Browser => "browser",
             Section::QuickMessages => "quick_messages",
             Section::Shortcuts => "shortcuts",
             Section::VersionControl => "version_control",
@@ -440,6 +444,7 @@ pub struct Shell {
     adding_command: Option<(Entity<InputState>, Entity<InputState>)>,
     quick_view: Option<Entity<crate::quick::QuickView>>,
     logs_view: Option<Entity<crate::logs::LogsView>>,
+    browser_view: Option<Entity<crate::browser::BrowserView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
@@ -612,6 +617,7 @@ impl Shell {
             adding_command: None,
             quick_view: None,
             logs_view: None,
+            browser_view: None,
             mcp_view: None,
             side: None,
             terminals: Vec::new(),
@@ -1151,6 +1157,7 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 self.agents = Some(cx.new(|cx| AgentsView::new(core.clone(), catalog.clone(), cx)));
                 self.logs_view = Some(cx.new(|cx| crate::logs::LogsView::new(core.clone(), catalog.clone(), cx)));
+                self.browser_view = Some(cx.new(|cx| crate::browser::BrowserView::new(core.clone(), catalog.clone(), cx)));
                 self.tools_setting = Some(cx.new(|cx| ToolsSettingView::new(core, catalog, cx)));
             }
         }
@@ -3815,6 +3822,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.browser_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(agents) = &self.agents {
                 let catalog = self.catalog.clone();
                 agents.update(cx, |agents, cx| agents.set_catalog(catalog, cx));
@@ -4533,6 +4544,9 @@ impl Shell {
         if let (Section::VersionControl, Some(view)) = (section, &self.accounts_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::Browser, Some(view)) = (section, &self.browser_view) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -4545,6 +4559,10 @@ impl Shell {
 
     pub fn quick_view(&self) -> Option<Entity<crate::quick::QuickView>> {
         self.quick_view.clone()
+    }
+
+    pub fn browser_view(&self) -> Option<Entity<crate::browser::BrowserView>> {
+        self.browser_view.clone()
     }
 
     pub fn logs_view(&self) -> Option<Entity<crate::logs::LogsView>> {
@@ -4627,6 +4645,7 @@ impl Shell {
                 .children(self.custom_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::VersionControl => page.children(self.accounts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::Browser => page.children(self.browser_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::System => {
                 let (on, can) = self.autostart();
                 page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))

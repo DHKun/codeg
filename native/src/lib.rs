@@ -10,6 +10,7 @@ pub mod asking;
 pub mod attach;
 pub mod automations;
 pub mod autostart;
+pub mod browser;
 pub mod changes;
 pub mod conversation;
 pub mod core;

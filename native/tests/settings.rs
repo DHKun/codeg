@@ -24,6 +24,11 @@
 //! run's own directory, never the keyring), a plain server's name and
 //! password are taken as given, and signing out forgets the token.
 //!
+//! The browser the agents borrow: no `bsk` of the machine's is looked for,
+//! a stand-in that is named is asked what it knows, its skill is installed
+//! and updated for an agent in this run's home, a refusal is shown in its
+//! words, and what its check of the connection wrote is kept.
+//!
 //! The proxy: one switched on needs an address, an address the core refuses
 //! is said to be refused, one it takes is stored with its scheme and is in
 //! the environment from then on, and switching it off takes it out again.
@@ -41,6 +46,7 @@ use codeg_lib::models::AgentType;
 use codeg_lib::db::service::folder_service;
 use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
+use codeg_native::browser::{Asked, Outcome, Tool};
 use codeg_native::core::Core;
 use codeg_native::custom::Kind as Custom;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
@@ -781,6 +787,64 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(heard(cx), Some((false, "账号已删除。".to_string())));
     assert_eq!(stored_token(&github.id), None);
     assert_eq!(stored_token(&plain.id).as_deref(), Some("a-password"), "the other's is untouched");
+
+    // ---- the browser the agents borrow ----------------------------------------
+
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Browser, cx));
+    let browser = shell.update(cx, |shell, _| shell.browser_view()).expect("the browser part of the page");
+    // A window that only tests the application looks for no `bsk` on the
+    // machine it runs on, whatever is installed there: none is found.
+    until(cx, &shell, "the look for bsk", |_, cx| *browser.read(cx).tool() == Tool::Missing);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("browser-project").is_some() && window.try_find("browser-doctor").is_none());
+    })
+    .unwrap();
+
+    // A stand-in is named, and looked at again: its version, and the agents
+    // it knows with where each keeps its skills.
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    core.set_browser_tool(Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_bsk.sh")));
+    press(cx, "browser-look");
+    until(cx, &shell, "what bsk reports", |_, cx| browser.read(cx).harnesses().len() == 3);
+    let skill = home.join(".claude/skills/browser-skill");
+    browser.update(cx, |browser, _| {
+        assert!(matches!(browser.tool(), Tool::Found { version, .. } if version == "0.3.0-standin"), "{:?}", browser.tool());
+        let claude = browser.harness("claude-code").expect("listed");
+        assert_eq!((claude.detected, claude.installed, claude.skills_dir.clone()), (true, false, home.join(".claude/skills")));
+        assert!(!browser.harness("cursor").unwrap().detected);
+    });
+    // An agent that is not on the machine is listed, with nothing to press.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("browser-install-claude-code").is_some() && window.try_find("browser-install-cursor").is_none());
+    })
+    .unwrap();
+
+    // The skill, for the agent that is there: installed, in this run's own home.
+    let settled = |cx: &mut TestAppContext, what: &str, id: &'static str| until(cx, &shell, what, |_, cx| !browser.read(cx).is_busy() && browser.read(cx).asked(id).is_some());
+    press(cx, "browser-install-claude-code");
+    settled(cx, "the skill to be installed", "claude-code");
+    assert_eq!(browser.update(cx, |browser, _| browser.asked("claude-code").cloned()), Some(Asked::Done(Outcome::Installed, skill.clone())));
+    assert_eq!(std::fs::read_to_string(skill.join("SKILL.md")).unwrap(), "# browser-skill (installed)\n");
+    until(cx, &shell, "the list to say so", |_, cx| browser.read(cx).harness("claude-code").is_some_and(|claude| claude.installed));
+    // Pressed again it is an update: the one that is there is written over.
+    press(cx, "browser-install-claude-code");
+    until(cx, &shell, "the skill to be updated", |_, cx| !browser.read(cx).is_busy() && matches!(browser.read(cx).asked("claude-code"), Some(Asked::Done(Outcome::Updated, _))));
+    assert_eq!(std::fs::read_to_string(skill.join("SKILL.md")).unwrap(), "# browser-skill (updated)\n");
+
+    // An agent whose directory cannot be written: what `bsk` said of it.
+    press(cx, "browser-install-codex");
+    settled(cx, "the refusal", "codex");
+    assert_eq!(browser.update(cx, |browser, _| browser.asked("codex").cloned()), Some(Asked::Failed("permission denied".into())));
+
+    // The check of the connection: what `bsk doctor` wrote, on both of its
+    // streams and without a terminal's colours, and that it ended badly.
+    press(cx, "browser-doctor");
+    until(cx, &shell, "the check", |_, cx| browser.read(cx).checked().is_some());
+    let checked = browser.update(cx, |browser, _| browser.checked().cloned()).unwrap();
+    assert_eq!((checked.ok, checked.said.as_ref()), (false, "✓ daemon running\n× no browser connected"));
 
     runtime.shutdown_timeout(Duration::from_secs(2));
 }

@@ -83,6 +83,18 @@ pub struct Core {
     /// in this core's own data directory is always allowed: a test's
     /// scripted agent is one.
     built_in_agents: std::sync::atomic::AtomicBool,
+    /// BrowserSkill's command, when it has been named rather than found
+    /// (see [`Core::browser_tool`]).
+    browser_tool: Mutex<Option<PathBuf>>,
+}
+
+/// What a run of BrowserSkill's command left behind: whether it ended
+/// well, and what it wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 /// What is said when a built-in agent is asked for where none may be started.
@@ -247,6 +259,12 @@ pub struct Companion {
 }
 
 /// The name of this machine's time zone, as schedules are kept in.
+/// Whether `path` is a file that may be run.
+fn is_program(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+}
+
 fn local_timezone() -> String {
     iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string())
 }
@@ -626,6 +644,7 @@ impl Core {
             terminal_shells: Arc::default(),
             default_shell: Mutex::new(default_shell),
             built_in_agents: std::sync::atomic::AtomicBool::new(false),
+            browser_tool: Mutex::new(None),
         }))
     }
 
@@ -2034,6 +2053,57 @@ impl Core {
     pub async fn git_found(&self) -> Option<(String, String)> {
         let found = native_api::detect_git(&self.state.db.conn).await.ok()?;
         found.installed.then(|| (found.version.unwrap_or_default(), found.path.unwrap_or_default()))
+    }
+
+    // ---- the browser the agents borrow -----------------------------------------
+
+    /// Where BrowserSkill's command (`bsk`) is, when it is on this machine.
+    ///
+    /// It is looked for on the search path only where the machine's own
+    /// agents may be used ([`Self::allow_built_in_agents`]): `bsk` writes
+    /// into those agents' directories and starts a service of its own, and
+    /// a run that only tests the application is to find none but the
+    /// stand-in it names with [`Self::set_browser_tool`].
+    pub fn browser_tool(&self) -> Option<PathBuf> {
+        if let Some(named) = self.browser_tool.lock().ok().and_then(|named| named.clone()) {
+            return Some(named);
+        }
+        if !self.built_in_agents.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).map(|dir| dir.join("bsk")).find(|candidate| is_program(candidate))
+    }
+
+    /// Name the program to run as `bsk`, or with `None` go back to looking for it.
+    pub fn set_browser_tool(&self, tool: Option<PathBuf>) {
+        if let Ok(mut named) = self.browser_tool.lock() {
+            *named = tool;
+        }
+    }
+
+    /// Run `bsk` with `args` and wait for it, for no longer than `within`.
+    /// Nothing is typed into it, and it is asked for no colours.
+    pub async fn run_browser_tool(&self, args: &[&str], within: std::time::Duration) -> Result<Ran, String> {
+        let tool = self.browser_tool().ok_or_else(|| "bsk is not on this machine".to_string())?;
+        let child = tokio::process::Command::new(tool)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let output = tokio::time::timeout(within, child.wait_with_output())
+            .await
+            .map_err(|_| format!("bsk {} did not finish within {} s", args.join(" "), within.as_secs()))?
+            .map_err(|error| error.to_string())?;
+        Ok(Ran {
+            ok: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 
     // ---- watching a folder ---------------------------------------------------
