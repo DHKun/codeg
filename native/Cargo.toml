@@ -79,6 +79,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 iana-time-zone = "0.1"
 # Images go to and come from the agents as base64.
 base64 = "0.22"
+# Markdown to HTML, for a conversation exported as a page (the version the
+# toolkit reads Markdown with, so nothing is added to the build).
+markdown = "1"
 # The terminal's screen: what a program writes, turned into a grid of cells.
 # The pseudo-terminal itself is the core's.
 alacritty_terminal = "0.26"

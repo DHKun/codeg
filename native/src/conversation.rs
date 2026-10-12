@@ -90,6 +90,53 @@ pub struct ExportLabels {
 /// How much of what a tool returned goes into an export.
 const EXPORTED_OUTPUT_LINES: usize = 40;
 
+/// What a conversation is exported as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exported {
+    Markdown,
+    /// A page a browser opens, with nothing beside it: its style is in it.
+    Html,
+}
+
+impl Exported {
+    /// The kind a file of this name is: a page when it is named as one.
+    pub fn of(path: &std::path::Path) -> Exported {
+        match path.extension().and_then(|extension| extension.to_str()).map(str::to_lowercase).as_deref() {
+            Some("html" | "htm") => Exported::Html,
+            _ => Exported::Markdown,
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Exported::Markdown => "md",
+            Exported::Html => "html",
+        }
+    }
+}
+
+/// The few rules an exported page is drawn by: readable in a browser's
+/// light or dark, code and tables as such, nothing fetched from anywhere.
+const PAGE_STYLE: &str = "\
+:root{color-scheme:light dark}\
+body{font:16px/1.6 system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem}\
+h1{font-size:1.6rem}h2{font-size:1.15rem;margin-top:2rem;border-bottom:1px solid #8884;padding-bottom:.2rem}\
+pre{background:#8881;padding:.8rem;border-radius:6px;overflow:auto}\
+code{font:.9em ui-monospace,monospace}:not(pre)>code{background:#8882;padding:.1em .3em;border-radius:4px}\
+blockquote{margin:1rem 0;padding:.1rem 1rem;border-left:3px solid #8886;color:#888}\
+table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.3rem .6rem}\
+hr{border:0;border-top:1px solid #8886;margin:2rem 0}img{max-width:100%}";
+
+/// A conversation's Markdown as a page: the same text, read as the
+/// Markdown the toolkit shows (tables, task lists, strike-through), in a
+/// document of its own. Markup inside the conversation stays text: what an
+/// agent wrote is shown, never run.
+pub fn html_of(title: &str, markdown: &str) -> String {
+    let escaped = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let body = markdown::to_html_with_options(markdown, &markdown::Options::gfm()).unwrap_or_else(|_| format!("<pre>{}</pre>", escaped(markdown)));
+    format!("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>{PAGE_STYLE}</style>\n</head>\n<body>\n{body}</body>\n</html>\n", escaped(title))
+}
+
 /// A fence long enough to hold `text`, which may have fences of its own.
 fn fence_for(text: &str) -> String {
     let longest = text.lines().map(|line| line.trim_start().chars().take_while(|letter| *letter == '`').count()).max().unwrap_or(0);
@@ -825,9 +872,13 @@ impl ConversationView {
         markdown_of(self.title().as_ref(), &self.subject.agent.to_string(), &self.transcript(), &labels)
     }
 
-    /// Write the conversation to `path` as Markdown, and say how that went.
+    /// Write the conversation to `path`, and say how that went: as a page
+    /// when the file is named as one (`.html`), as Markdown otherwise.
     pub fn export_to(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        let document = self.export_markdown();
+        let document = match Exported::of(&path) {
+            Exported::Markdown => self.export_markdown(),
+            Exported::Html => html_of(self.title().as_ref(), &self.export_markdown()),
+        };
         let written = std::fs::write(&path, document);
         tracing::info!("[native] conversation exported: {}", written.is_ok());
         let (text, grave) = match written {
@@ -839,12 +890,12 @@ impl ConversationView {
     }
 
     /// Ask where the conversation is to be written, and write it there.
-    pub fn export(&mut self, cx: &mut Context<Self>) {
+    pub fn export(&mut self, kind: Exported, cx: &mut Context<Self>) {
         // Offered next to the folder's files, under the conversation's title.
         let name: String = self.title().chars().map(|letter| if matches!(letter, '/' | '\\' | ':' | '\n') { '-' } else { letter }).take(80).collect();
         let home = || std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
         let directory = std::path::PathBuf::from(self.subject.working_dir.clone().unwrap_or_else(home));
-        let picked = cx.prompt_for_new_path(&directory, Some(&format!("{name}.md")));
+        let picked = cx.prompt_for_new_path(&directory, Some(&format!("{name}.{}", kind.extension())));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = picked.await else { return };
             let _ = this.update(cx, |this, cx| this.export_to(path, cx));
@@ -2793,17 +2844,20 @@ impl ConversationView {
                     ),
                 )
             })
-            // What has been said so far, as a Markdown file.
+            // What has been said so far, as a file: Markdown, or a page.
             .when(self.subject.conversation_id.is_some(), |header| {
-                header.child(
-                    div().id("export").test_support().flex_none().child(
-                        Button::new("export-button")
-                            .ghost()
-                            .xsmall()
-                            .label(self.t("Folder.conversation.exportConversation"))
-                            .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
-                    ),
-                )
+                let (this, kinds) = (cx.entity().downgrade(), [(self.t("Folder.conversation.exportMarkdown"), Exported::Markdown), (self.t("Folder.conversation.exportHtml"), Exported::Html)]);
+                header.child(div().id("export").test_support().flex_none().child(
+                    Button::new("export-button").ghost().xsmall().label(self.t("Folder.conversation.exportConversation")).dropdown_menu(move |mut menu, _, _| {
+                        for (label, kind) in kinds.clone() {
+                            let this = this.clone();
+                            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| this.export(kind, cx));
+                            }));
+                        }
+                        menu
+                    }),
+                ))
             })
             // Only where the agent can do it; greyed while a turn runs.
             .when(self.forks(), |header| {
@@ -3678,6 +3732,31 @@ mod tests {
 
     fn text(value: &str) -> ContentBlock {
         ContentBlock::Text { text: value.into() }
+    }
+
+    /// A conversation as a page: its Markdown read as Markdown, in a
+    /// document with its own style, and whatever markup the conversation
+    /// holds shown as text.
+    #[test]
+    fn an_exported_page_is_the_markdown_as_a_document_of_its_own() {
+        use super::{html_of, Exported};
+        use std::path::Path;
+        let markdown = "# 标题 <b>\n\n## 用户\n\n看一下 `main.rs`，~~算了~~。\n\n<script>alert(1)</script>\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n";
+        let page = html_of("标题 <b> & 别的", markdown);
+        assert!(page.starts_with("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">"));
+        assert!(page.contains("<title>标题 &lt;b&gt; &amp; 别的</title>"), "the title is text: {page}");
+        for part in ["<h2>用户</h2>", "<code>main.rs</code>", "<del>算了</del>", "<table>", "<td>1</td>", "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>", "<style>"] {
+            assert!(page.contains(part), "{part} is missing from {page}");
+        }
+        // What an agent wrote is shown, never run.
+        assert!(!page.contains("<script>") && page.contains("&lt;script&gt;"), "{page}");
+        assert!(page.trim_end().ends_with("</html>"));
+
+        assert_eq!(Exported::of(Path::new("/x/会话.html")), Exported::Html);
+        assert_eq!(Exported::of(Path::new("/x/会话.HTM")), Exported::Html);
+        for other in ["/x/会话.md", "/x/会话", "/x/会话.txt", "/x/html"] {
+            assert_eq!(Exported::of(Path::new(other)), Exported::Markdown, "{other}");
+        }
     }
 
     /// A compaction read back from an agent's record: a line across the

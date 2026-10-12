@@ -136,6 +136,13 @@ fn a_conversation_started_in_the_window_is_back_in_its_tab_after_a_restart(cx: &
     assert!(document.starts_with("# ") && document.contains("- 代理: Fake agent"), "{document}");
     let (asked, answered) = (document.find("## 用户\n\nwhich model?").expect("the prompt"), document.rfind("## 助手\n\nmodel=fast").expect("the answer"));
     assert!(asked < answered);
+    // Named as a page, it is written as one: the same conversation, in a
+    // document a browser opens by itself.
+    let page = sandbox.workspace.join("导出.html");
+    view.update(cx, |view, cx| view.export_to(page.clone(), cx));
+    let document = std::fs::read_to_string(&page).unwrap();
+    assert!(document.starts_with("<!doctype html>") && document.contains("<meta charset=\"utf-8\">"), "{document}");
+    assert!(document.contains("<h2>用户</h2>") && document.contains("model=fast") && document.contains("<li>代理: Fake agent</li>"), "{document}");
     // Somewhere that cannot be written: said, and nothing else happens.
     view.update(cx, |view, cx| view.export_to(sandbox.workspace.join("没有这个目录/x.md"), cx));
     assert!(view.update(cx, |view, _| view.side_notice()).is_some_and(|said| said.starts_with("导出失败")));
