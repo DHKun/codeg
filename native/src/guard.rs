@@ -449,7 +449,14 @@ mod tests {
         // Asking took nothing: it still holds it, and it is free again once it lets go.
         assert!(data_dir_in_use(dir.path()));
         drop(held);
-        assert!(!data_dir_in_use(dir.path()));
+        // (Not asserted at once: other tests in this process start programs,
+        // and a child between its fork and its exec carries this
+        // descriptor, and with it the lock, for a moment longer.)
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while data_dir_in_use(dir.path()) {
+            assert!(std::time::Instant::now() < deadline, "still held five seconds after it was let go");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
