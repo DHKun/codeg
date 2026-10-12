@@ -62,6 +62,11 @@ are never committed. Needs kdotool and spectacle.
   claude    (only when named) the same with the real Claude Code: five short
             prompts, which use the subscription. Installs the adapter through
             the app's own install offer if it is missing.
+  installed (only when named) the build `install.sh` makes, on a copy of the
+            real data directory and of ~/.codeg (.native-work/dryrun): that
+            it opens the database the Tauri build kept, and that the real
+            directories are as they were afterwards. Build it first with
+            `install.sh --build-only`.
 
 `session` uses a directory of its own (.native-work/session-data, made anew
 on every run) that holds nothing but the scripted agent's made-up exchange,
@@ -72,11 +77,13 @@ window with `codeg://dev/…` links (native/src/link.rs).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import signal
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -88,6 +95,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 BINARY = REPO / "native" / "target" / "release" / "codeg-native"
+#: The build `install.sh` makes (tokens in the keyring), kept apart from the one above.
+INSTALLED = REPO / "native" / "target" / "installed" / "release" / "codeg-native"
 DATA = REPO / ".native-work" / "smoke-data"
 RAW = REPO / ".native-work" / "raw" / "native"
 SESSION_DATA = REPO / ".native-work" / "session-data"
@@ -188,13 +197,13 @@ def sh(cmd: list[str], timeout: float = 20) -> str:
 
 class Run:
     def __init__(self, tag: str, args: list[str] | None = None, env: dict | None = None, seconds: float = 20,
-                 data: Path = DATA):
+                 data: Path = DATA, binary: Path = BINARY):
         RAW.mkdir(parents=True, exist_ok=True)
         self.log_path = RAW / f"{tag}.log"
         self.log = open(self.log_path, "wb")
         self.data = data
         self.proc = subprocess.Popen(
-            [str(BINARY), "--data-dir", str(data), "--exit-after", str(seconds), *(args or [])],
+            [str(binary), "--data-dir", str(data), "--exit-after", str(seconds), *(args or [])],
             stdout=self.log, stderr=self.log, stdin=subprocess.DEVNULL, env=env or dict(os.environ),
         )
         self.window: str | None = None
@@ -1452,15 +1461,76 @@ def check_tasks() -> dict:
     return result
 
 
+def listing(root: Path) -> dict:
+    """What a directory holds: each file's size and when it last changed."""
+    found = {}
+    for path in sorted(root.rglob("*")) if root.is_dir() else []:
+        if path.is_file() and not path.is_symlink():
+            stat = path.stat()
+            found[str(path.relative_to(root))] = (stat.st_size, stat.st_mtime_ns)
+    return found
+
+
+def rows(database: Path, tables: tuple[str, ...]) -> dict:
+    """How many rows each table has. Numbers only: what the rows say is not this script's to read."""
+    with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as db:
+        return {table: db.execute(f'select count(*) from "{table}"').fetchone()[0] for table in tables}
+
+
+def check_installed() -> dict:
+    """The build `install.sh` makes, started on a copy of the data the Tauri
+    build has been keeping: that it opens that database (moving it to the
+    shape this core wants), lists what is in it and leaves quietly. The
+    directories themselves are only read, and are compared afterwards with
+    what they were."""
+    if not INSTALLED.exists():
+        return {"error": f"{INSTALLED} is missing; run docs/native/tools/install.sh --build-only"}
+    real = {"app.codeg": Path.home() / ".local" / "share" / "app.codeg", "dot-codeg": Path.home() / ".codeg"}
+    lock = real["app.codeg"] / "codeg.db.lock"
+    if lock.exists() and subprocess.run(["flock", "--nonblock", str(lock), "true"], check=False).returncode != 0:
+        return {"error": "a Codeg is running on the real data; close it first"}
+    before = {name: listing(path) for name, path in real.items()}
+    scratch = REPO / ".native-work" / "dryrun"
+    shutil.rmtree(scratch, ignore_errors=True)
+    scratch.mkdir(parents=True)
+    for name, path in real.items():
+        if path.is_dir():
+            shutil.copytree(path, scratch / name, symlinks=True)
+        else:
+            (scratch / name).mkdir()
+    database = scratch / "app.codeg" / "codeg.db"
+    counted = ("seaql_migrations", "folder", "conversation", "agent_setting")
+    result: dict = {"copied_files": {name: len(files) for name, files in before.items()}}
+    if database.exists():
+        result["rows_before"] = rows(database, counted)
+
+    env = dict(os.environ, CODEG_HOME=str(scratch / "dot-codeg"), CODEG_NATIVE_DEV="1")
+    run = Run("installed", env=env, seconds=10, data=scratch / "app.codeg", binary=INSTALLED)
+    result["listed"] = run.wait_for("[native] sidebar folders=", 30)
+    result["sidebar"] = next((l.split("[native] ")[-1] for l in run.text().splitlines() if "[native] sidebar folders=" in l), "")
+    result["first_frame_ms"] = run.number(r"first frame after (\d+) ms")
+    try:
+        result["exit"] = run.proc.wait(25)
+    except subprocess.TimeoutExpired:
+        result["exit"] = "did not leave by itself"
+    run.stop()
+    result["panics"] = run.count("panicked")
+    result["errors_logged"] = run.count(" ERROR ")
+    result["rows_after"] = rows(database, counted)
+    result["real_directories_untouched"] = before == {name: listing(path) for name, path in real.items()}
+    return result
+
+
 #: Checks that cost something and so only run when asked for by name.
-OPT_IN = {"claude"}
+OPT_IN = {"claude", "installed"}
 #: Checks that measure the real displays, so mean nothing off-screen.
 ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "claude": check_claude}
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "claude": check_claude,
+          "installed": check_installed}
 
 
 def main() -> int:
