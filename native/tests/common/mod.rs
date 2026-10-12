@@ -54,6 +54,14 @@ impl Sandbox {
         for (name, under) in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"), ("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state")] {
             std::env::set_var(name, home.join(under));
         }
+        // Nothing a test starts may ask its questions on the desktop of
+        // whoever runs it: a desktop session names a program for git and
+        // ssh to ask passwords through (`SSH_ASKPASS`), and a git that is
+        // refused by a server would put that program's dialog on the screen
+        // and wait on it.
+        for name in ["SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_ASKPASS"] {
+            std::env::remove_var(name);
+        }
         // The language of the machine the tests run on is not theirs to
         // depend on: what they read off the screen is read in this one.
         std::env::set_var("LC_ALL", "zh_CN.UTF-8");

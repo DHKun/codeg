@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::core::{Core, GitError};
+use crate::credentials::{Credentials, CredentialsEvent, CredentialsView, Refused};
 use crate::i18n::Catalog;
 
 /// A file that is new to git has no change to show, so its content is
@@ -146,6 +147,12 @@ pub struct ChangesView {
     branches: Vec<String>,
     /// What is going on with the remote, while it is.
     remote: Option<Remote>,
+    /// The window this panel is in: a form made later needs one to be made in.
+    window: AnyWindowHandle,
+    /// The form asking who is at the keyboard, for the thing the server
+    /// refused to do without knowing.
+    asking: Option<(Remote, Entity<CredentialsView>)>,
+    _asking: Option<Subscription>,
     /// How the last thing done to a branch or a remote went.
     said: Option<(bool, SharedString)>,
     /// The box a new branch is named in, and whether it is shown.
@@ -189,6 +196,15 @@ pub enum Remote {
     Push,
 }
 
+/// How one of them went, when it went through.
+enum Went {
+    Fetched,
+    /// How many files changed, and the files left in conflict.
+    Pulled(usize, Vec<String>),
+    /// How many commits went, and whether the branch's tracking was set up.
+    Pushed(usize, bool),
+}
+
 impl ChangesView {
     pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
@@ -227,6 +243,9 @@ impl ChangesView {
             branch: None,
             branches: Vec::new(),
             remote: None,
+            window: window.window_handle(),
+            asking: None,
+            _asking: None,
             said: None,
             branch_name,
             naming_branch: false,
@@ -256,6 +275,8 @@ impl ChangesView {
             self.left_out.clear();
             self.outcome = None;
             self.said = None;
+            self.asking = None;
+            self._asking = None;
             self.branch = None;
             self.branches.clear();
             self.naming_branch = false;
@@ -727,69 +748,129 @@ impl ChangesView {
     }
 
     pub fn fetch(&mut self, cx: &mut Context<Self>) {
-        self.act(cx, Some(Remote::Fetch), |core, root| async move { core.git_fetch(root).await.map(|_| None) });
+        self.with_remote(Remote::Fetch, None, false, cx);
     }
 
     /// Bring the branch up to what it tracks.
     pub fn pull(&mut self, cx: &mut Context<Self>) {
-        let catalog = self.catalog.clone();
-        let said = move |files: usize, conflicts: Vec<String>| match conflicts.is_empty() {
-            true => Ok(Some(catalog.tf("Folder.branchDropdown.toasts.updatedFiles", &[("count", files.into())]))),
-            // Left for the user to settle: say which files.
-            false => Err(conflicts.join(", ")),
-        };
-        // The catalog is not for another thread: the words are made back here.
-        let Some(root) = self.root.clone() else { return };
-        if self.remote.is_some() {
-            return;
-        }
-        self.remote = Some(Remote::Pull);
-        self.said = None;
-        let core = self.core.clone();
-        cx.spawn(async move |this, cx| {
-            let done = core.spawn({
-                let core = core.clone();
-                async move { core.git_pull(root).await }
-            });
-            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
-            let _ = this.update(cx, |this, cx| {
-                this.remote = None;
-                this.said = match result.and_then(|(files, conflicts)| said(files, conflicts)) {
-                    Ok(text) => text.map(|text| (true, text.into())),
-                    Err(error) => Some((false, error.into())),
-                };
-                this.refresh(cx);
-            });
-        })
-        .detach();
-        cx.notify();
+        self.with_remote(Remote::Pull, None, false, cx);
     }
 
     /// Push the branch to what it tracks, setting that up on a first push.
     pub fn push(&mut self, cx: &mut Context<Self>) {
+        self.with_remote(Remote::Push, None, false, cx);
+    }
+
+    /// The form asking who is at the keyboard, while one is up.
+    pub fn asking(&self) -> Option<Entity<CredentialsView>> {
+        self.asking.as_ref().map(|(_, form)| form.clone())
+    }
+
+    /// Fetch, pull or push, and say how it went. With `credentials` those
+    /// are used for this once, and kept as an account afterwards if `keep`
+    /// is set and the server took them.
+    ///
+    /// A server that will not go on without knowing who is asking is not a
+    /// failure to report: a form comes up for it (see `credentials.rs`), and
+    /// what it gives comes back through here. Refused again, the form says
+    /// so and stays.
+    fn with_remote(&mut self, what: Remote, credentials: Option<Credentials>, keep: bool, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         if self.remote.is_some() {
             return;
         }
-        self.remote = Some(Remote::Push);
+        self.remote = Some(what);
         self.said = None;
-        let (core, folder) = (self.core.clone(), self.folder_id);
+        let (core, folder, window, catalog) = (self.core.clone(), self.folder_id, self.window, self.catalog.clone());
+        let tried = credentials.is_some() || self.asking.is_some();
         cx.spawn(async move |this, cx| {
             let done = core.spawn({
-                let core = core.clone();
-                async move { core.git_push(root, folder).await }
+                let (core, root, credentials) = (core.clone(), root.clone(), credentials.clone());
+                async move {
+                    // What there is to say of each when it has gone through.
+                    Ok::<_, Refused>(match what {
+                        Remote::Fetch => core.git_fetch(root, credentials).await.map(|()| Went::Fetched)?,
+                        Remote::Pull => core.git_pull(root, credentials).await.map(|(files, conflicts)| Went::Pulled(files, conflicts))?,
+                        Remote::Push => core.git_push(root, folder, credentials).await.map(|(commits, tracked)| Went::Pushed(commits, tracked))?,
+                    })
+                }
             });
-            let result = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let result = done.await.unwrap_or_else(|error| Err(Refused::plainly(error.to_string())));
+            // Who to ask as, when it is credentials that are wanting and nobody has been asked yet.
+            let server = match &result {
+                Err(refused) if refused.wants_credentials && !tried => {
+                    let (core, root) = (core.clone(), root.clone());
+                    core.spawn({
+                        let core = core.clone();
+                        async move { core.remote_server(root).await }
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                _ => None,
+            };
+            if let Some(server) = server {
+                let _ = window.update(cx, |_, window, cx| {
+                    let form = cx.new(|cx| CredentialsView::new(core.clone(), catalog.clone(), server, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.remote = None;
+                        this._asking = Some(cx.subscribe(&form, move |this, form, event: &CredentialsEvent, cx| match event {
+                            CredentialsEvent::Entered { credentials, keep } => {
+                                form.update(cx, |form, cx| form.wait(cx));
+                                this.with_remote(what, credentials.clone(), *keep, cx);
+                            }
+                            CredentialsEvent::Cancelled => {
+                                this.asking = None;
+                                this._asking = None;
+                                cx.notify();
+                            }
+                        }));
+                        this.asking = Some((what, form));
+                        cx.notify();
+                    });
+                });
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.remote = None;
                 let count = |commits: usize| [("count", crate::i18n::Arg::from(commits))];
-                this.said = Some(match result {
-                    Ok((0, false)) => (true, this.catalog.t("Folder.branchDropdown.toasts.noCommitsToPush").into()),
-                    Ok((0, true)) => (true, this.catalog.t("Folder.branchDropdown.toasts.upstreamSet").into()),
-                    Ok((commits, true)) => (true, this.catalog.tf("Folder.branchDropdown.toasts.upstreamSetAndPushed", &count(commits)).into()),
-                    Ok((commits, false)) => (true, this.catalog.tf("Folder.branchDropdown.toasts.pushedCommits", &count(commits)).into()),
-                    Err(error) => (false, error.into()),
-                });
+                match result {
+                    // Still not who the server wants: the form says so, and stays for another try.
+                    Err(refused) if refused.wants_credentials && this.asking.is_some() => {
+                        if let Some((_, form)) = &this.asking {
+                            form.update(cx, |form, cx| form.refuse(cx));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Err(refused) => this.said = Some((false, refused.said.into())),
+                    Ok(Went::Fetched) => this.said = None,
+                    Ok(Went::Pulled(files, conflicts)) => {
+                        this.said = Some(match conflicts.is_empty() {
+                            true => (true, this.catalog.tf("Folder.branchDropdown.toasts.updatedFiles", &[("count", files.into())]).into()),
+                            // Left for the user to settle: say which files.
+                            false => (false, conflicts.join(", ").into()),
+                        })
+                    }
+                    Ok(Went::Pushed(0, false)) => this.said = Some((true, this.catalog.t("Folder.branchDropdown.toasts.noCommitsToPush").into())),
+                    Ok(Went::Pushed(0, true)) => this.said = Some((true, this.catalog.t("Folder.branchDropdown.toasts.upstreamSet").into())),
+                    Ok(Went::Pushed(commits, true)) => this.said = Some((true, this.catalog.tf("Folder.branchDropdown.toasts.upstreamSetAndPushed", &count(commits)).into())),
+                    Ok(Went::Pushed(commits, false)) => this.said = Some((true, this.catalog.tf("Folder.branchDropdown.toasts.pushedCommits", &count(commits)).into())),
+                }
+                // Whatever was asked has been settled: the form goes.
+                if let Some((_, form)) = this.asking.take() {
+                    this._asking = None;
+                    // The name and password worked and are to be kept: as an
+                    // account for that server, from which later calls take them.
+                    if let (true, Some(given), true) = (keep, credentials, this.said.as_ref().is_none_or(|(fine, _)| *fine)) {
+                        let (core, server) = (this.core.clone(), form.read(cx).server().to_string());
+                        drop(this.core.spawn(async move {
+                            let kept = core.add_account(crate::accounts::Kind::Plain, server, given.username, given.password).await;
+                            tracing::info!("[native] credentials kept as an account: {}", kept.is_ok());
+                        }));
+                    }
+                }
                 this.refresh(cx);
             });
         })
@@ -1004,6 +1085,7 @@ impl ChangesView {
                         }),
                     ))
             }))
+            .children(self.asking.as_ref().map(|(_, form)| form.clone()))
             .children(self.said.clone().map(|(fine, text)| {
                 div().text_xs().text_color(if fine { theme.muted_foreground } else { theme.danger }).child(crate::conversation::clip(&text, 4))
             }))

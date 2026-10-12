@@ -26,6 +26,8 @@ use codeg_lib::models::folder::OpenedTab;
 use codeg_lib::models::system::SystemLanguageSettings;
 use codeg_lib::models::{AgentType, DbConversationSummary, FolderDetail};
 use codeg_lib::native_api::{self, ConversationFilter};
+
+use crate::credentials::{Credentials, Refused};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEvent, WebEventBroadcaster};
 use tokio::sync::broadcast;
 
@@ -40,6 +42,21 @@ macro_rules! words {
         |error| match error.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
             Some(detail) => detail.to_string(),
             None => error.to_string(),
+        }
+    };
+}
+
+/// What the core said of a call to a git server that did not go through:
+/// git's own words where there are any, and whether it was credentials
+/// that were wanting. A macro for the reason [`words`] is one.
+macro_rules! refused {
+    () => {
+        |error| Refused {
+            wants_credentials: native_api::wants_credentials(&error),
+            said: match error.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
+                Some(detail) => detail.to_string(),
+                None => error.to_string(),
+            },
         }
     };
 }
@@ -272,6 +289,12 @@ fn skill_words(error: AcpError) -> String {
     match error {
         AcpError::Protocol(said) => said,
         other => other.to_string(),
+    }
+}
+
+impl From<Credentials> for codeg_lib::models::system::GitCredentials {
+    fn from(given: Credentials) -> Self {
+        Self { username: given.username, password: given.password }
     }
 }
 
@@ -1289,26 +1312,39 @@ impl Core {
 
     /// Clone the repository at `url` into the directory `target`, which
     /// must not exist or be empty.
-    pub async fn git_clone(&self, url: String, target: String) -> Result<(), String> {
-        native_api::git_clone(&url, &target, &self.state.db, &self.state.data_dir).await.map_err(words!())
+    ///
+    /// With `credentials` (here and in the three calls below) those are
+    /// used for this one call, in place of whatever account is stored. A
+    /// failure says whether the server wanted to know who was asking.
+    pub async fn git_clone(&self, url: String, target: String, credentials: Option<Credentials>) -> Result<(), Refused> {
+        native_api::git_clone(&url, &target, credentials.map(Into::into), &self.state.db, &self.state.data_dir).await.map_err(refused!())
     }
 
     /// Fetch every remote.
-    pub async fn git_fetch(&self, root: String) -> Result<(), String> {
-        native_api::git_fetch(&root, &self.state.db, &self.state.data_dir).await.map(|_| ()).map_err(|error| error.to_string())
+    pub async fn git_fetch(&self, root: String, credentials: Option<Credentials>) -> Result<(), Refused> {
+        native_api::git_fetch(&root, credentials.map(Into::into), &self.state.db, &self.state.data_dir).await.map(|_| ()).map_err(refused!())
     }
 
     /// Bring the checked-out branch up to its upstream. Returns how many
     /// files changed, and the files left in conflict.
-    pub async fn git_pull(&self, root: String) -> Result<(usize, Vec<String>), String> {
-        native_api::git_pull(&root, &self.state.db, &self.state.data_dir).await.map_err(|error| error.to_string())
+    pub async fn git_pull(&self, root: String, credentials: Option<Credentials>) -> Result<(usize, Vec<String>), Refused> {
+        native_api::git_pull(&root, credentials.map(Into::into), &self.state.db, &self.state.data_dir).await.map_err(refused!())
     }
 
     /// Push the checked-out branch. Returns how many commits went, and
     /// whether this push set up the branch it tracks.
-    pub async fn git_push(&self, root: String, folder_id: Option<i32>) -> Result<(usize, bool), String> {
+    pub async fn git_push(&self, root: String, folder_id: Option<i32>, credentials: Option<Credentials>) -> Result<(usize, bool), Refused> {
         let state = &self.state;
-        native_api::git_push(&state.data_dir, &state.emitter, folder_id, &root, &state.db).await.map_err(|error| error.to_string())
+        native_api::git_push(&state.data_dir, &state.emitter, folder_id, &root, credentials.map(Into::into), &state.db).await.map_err(refused!())
+    }
+
+    /// The server the repository at `root` fetches from and pushes to
+    /// (its `origin`, or failing that the first remote it has), as an
+    /// account for it is filed. `None` when it has none over HTTP.
+    pub async fn remote_server(&self, root: String) -> Option<String> {
+        let remotes = self.git_remotes(root).await.ok()?;
+        let (_, address) = remotes.iter().find(|(name, _)| name == "origin").or(remotes.first())?;
+        crate::credentials::server_of(address)
     }
 
     /// The last commits of the branch checked out in the repository at

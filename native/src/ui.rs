@@ -192,6 +192,10 @@ struct Cloning {
     parent: PathBuf,
     busy: bool,
     failure: Option<SharedString>,
+    /// The form asking who is at the keyboard, when the server would not
+    /// hand the repository over without knowing.
+    asking: Option<Entity<crate::credentials::CredentialsView>>,
+    _asking: Option<Subscription>,
 }
 
 /// The name a clone of `url` gets: the last part of the address, without
@@ -1285,7 +1289,8 @@ impl Shell {
         &self.choices
     }
 
-    fn reload_sidebar(&mut self, cx: &mut Context<Self>) {
+    /// Read the list again from the store.
+    pub fn reload_sidebar(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.clone() else { return };
         if self.loading {
             // One load at a time; remember that the data moved under it.
@@ -2684,7 +2689,7 @@ impl Shell {
             .and_then(|folder| std::path::Path::new(&folder.path).parent().map(std::path::Path::to_path_buf))
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/"));
-        self.cloning = Some(Cloning { url, parent, busy: false, failure: None });
+        self.cloning = Some(Cloning { url, parent, busy: false, failure: None, asking: None, _asking: None });
         cx.notify();
     }
 
@@ -2722,29 +2727,98 @@ impl Shell {
 
     /// Clone what the form names, and add the clone to the folders.
     pub fn clone_repository(&mut self, cx: &mut Context<Self>) {
+        self.clone_as(None, false, cx);
+    }
+
+    /// The form asking who is at the keyboard for a clone, while one is up.
+    pub fn clone_asking(&self) -> Option<Entity<crate::credentials::CredentialsView>> {
+        self.cloning.as_ref().and_then(|cloning| cloning.asking.clone())
+    }
+
+    /// The same, with a name and password for this once (kept as an account
+    /// afterwards if `keep` is set and the server took them). A server that
+    /// will not hand the repository over without knowing who is asking gets
+    /// a form put under the address, and what the form gives comes back
+    /// through here.
+    fn clone_as(&mut self, credentials: Option<crate::credentials::Credentials>, keep: bool, cx: &mut Context<Self>) {
+        use crate::credentials::{CredentialsEvent, CredentialsView, Refused};
         let Some(core) = self.core.clone() else { return };
         let Some((_, Some(target))) = self.clone_target(cx) else { return };
         let Some(cloning) = self.cloning.as_mut().filter(|cloning| !cloning.busy) else { return };
         let url = cloning.url.read(cx).value().trim().to_string();
         cloning.busy = true;
         cloning.failure = None;
+        let tried = credentials.is_some() || cloning.asking.is_some();
         let into = target.to_string_lossy().into_owned();
+        let (window, catalog) = (self.window, self.catalog.clone());
         cx.spawn(async move |this, cx| {
             let cloned = core.spawn({
-                let core = core.clone();
-                async move { core.git_clone(url, into).await }
+                let (core, url, credentials) = (core.clone(), url.clone(), credentials.clone());
+                async move { core.git_clone(url, into, credentials).await }
             });
-            let result = cloned.await.unwrap_or_else(|error| Err(error.to_string()));
+            let result = cloned.await.unwrap_or_else(|error| Err(Refused::plainly(error.to_string())));
+            // Credentials are wanting, nobody has been asked, and it is a
+            // server a password is any use on: the form.
+            let server = match &result {
+                Err(refused) if refused.wants_credentials && !tried => crate::credentials::server_of(&url),
+                _ => None,
+            };
+            if let Some(server) = server {
+                let _ = window.update(cx, |_, window, cx| {
+                    let form = cx.new(|cx| CredentialsView::new(core.clone(), catalog.clone(), server, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        let asking = cx.subscribe(&form, |this, form, event: &CredentialsEvent, cx| match event {
+                            CredentialsEvent::Entered { credentials, keep } => {
+                                form.update(cx, |form, cx| form.wait(cx));
+                                this.clone_as(credentials.clone(), *keep, cx);
+                            }
+                            CredentialsEvent::Cancelled => {
+                                if let Some(cloning) = this.cloning.as_mut() {
+                                    cloning.asking = None;
+                                    cloning._asking = None;
+                                }
+                                cx.notify();
+                            }
+                        });
+                        if let Some(cloning) = this.cloning.as_mut() {
+                            cloning.busy = false;
+                            cloning.asking = Some(form);
+                            cloning._asking = Some(asking);
+                        }
+                        cx.notify();
+                    });
+                });
+                return;
+            }
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
                     tracing::info!("[native] repository cloned");
+                    // The name and password worked and are to be kept: as an
+                    // account for that server, from which later calls take them.
+                    if let (true, Some(given), Some(server)) = (keep, credentials, crate::credentials::server_of(&url)) {
+                        drop(core.spawn({
+                            let core = core.clone();
+                            async move {
+                                let kept = core.add_account(crate::accounts::Kind::Plain, server, given.username, given.password).await;
+                                tracing::info!("[native] credentials kept as an account: {}", kept.is_ok());
+                            }
+                        }));
+                    }
                     this.cloning = None;
                     this.open_folder(target, cx);
                 }
-                Err(error) => {
+                Err(refused) => {
                     if let Some(cloning) = this.cloning.as_mut() {
                         cloning.busy = false;
-                        cloning.failure = Some(error.into());
+                        match (&cloning.asking, refused.wants_credentials) {
+                            // Still not who the server wants: the form says so, and stays.
+                            (Some(form), true) => form.update(cx, |form, cx| form.refuse(cx)),
+                            _ => {
+                                cloning.asking = None;
+                                cloning._asking = None;
+                                cloning.failure = Some(refused.said.into());
+                            }
+                        }
                     }
                     cx.notify();
                 }
@@ -2772,6 +2846,7 @@ impl Shell {
                 .child(div().id("clone-url").test_support().child(Input::new(&cloning.url).small()))
                 .child(div().text_xs().text_color(muted).child(path))
                 .children(cloning.failure.clone().map(|why| div().text_xs().text_color(cx.theme().danger).child(crate::conversation::clip(&why, 6))))
+                .children(cloning.asking.clone())
                 .child(
                     h_flex()
                         .gap_1()
@@ -3242,7 +3317,7 @@ impl Shell {
     }
 
     /// The conversation in front, if it has a row yet.
-    fn selected(&self) -> Option<i32> {
+    pub fn selected(&self) -> Option<i32> {
         self.tabs.active_tab()?.spec.conversation_id
     }
 
@@ -4965,6 +5040,11 @@ impl Shell {
 
     pub fn quick_view(&self) -> Option<Entity<crate::quick::QuickView>> {
         self.quick_view.clone()
+    }
+
+    /// The panel of what git says changed, while it is open.
+    pub fn changes_panel(&self) -> Option<Entity<ChangesView>> {
+        self.changes.clone()
     }
 
     pub fn browser_view(&self) -> Option<Entity<crate::browser::BrowserView>> {
