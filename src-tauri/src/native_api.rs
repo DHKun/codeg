@@ -182,14 +182,59 @@ pub async fn build_session_runtime_env(
 /// `commands::folders::clone_repository_core`: clone the repository at `url`
 /// into `target_dir`, with the accounts stored in the app standing in for a
 /// prompt.
-pub async fn git_clone(url: &str, target_dir: &str, db: &AppDatabase, data_dir: &Path) -> Result<(), crate::app_error::AppCommandError> {
-    crate::commands::folders::clone_repository_core(url, target_dir, None, db, data_dir).await
+pub async fn git_clone(
+    url: &str,
+    target_dir: &str,
+    credentials: Option<crate::models::system::GitCredentials>,
+    db: &AppDatabase,
+    data_dir: &Path,
+) -> Result<(), crate::app_error::AppCommandError> {
+    crate::commands::folders::clone_repository_core(url, target_dir, credentials.as_ref(), db, data_dir).await
+}
+
+/// For a call to a git server that nobody is there to answer for (no
+/// credentials were given, and no stored account is for that server): keep
+/// git's own question from going to the desktop.
+///
+/// The core switches the terminal prompt off for these calls, so that a
+/// server wanting credentials makes the call fail and the application can
+/// ask in its own way. But git asks a third place before it gives up: the
+/// program `SSH_ASKPASS` names, which a desktop session sets (KDE's is
+/// `ksshaskpass`). There the question came up as a dialog of the desktop's,
+/// with the call waiting on it for as long as nobody looked, and for ever
+/// when the call was one nobody was watching (an automation's push).
+///
+/// Git is given the core's own answering script instead, with nothing to
+/// answer with: the server refuses the empty name, and the call fails as
+/// one that wants credentials. The user's credential helpers are asked
+/// before any of this and are left as they are, and so is `SSH_ASKPASS`
+/// itself, which ssh still needs for the passphrase of a key.
+pub(crate) fn keep_git_from_asking_the_desktop(cmd: &mut tokio::process::Command, data_dir: &Path) {
+    if let Ok(askpass) = crate::git_credential::ensure_askpass_script(data_dir) {
+        cmd.env("GIT_ASKPASS", askpass).env("CODEG_GIT_USERNAME", "").env("CODEG_GIT_PASSWORD", "");
+    }
+}
+
+/// Whether a call to a git server failed because the server wanted to know
+/// who was asking and nothing it was told satisfied it: the core's own
+/// classing of git's words (`classify_remote_git_error`), read off the
+/// error's code, which cannot be named outside this crate.
+pub fn wants_credentials(error: &crate::app_error::AppCommandError) -> bool {
+    matches!(error.code, crate::app_error::AppErrorCode::AuthenticationFailed)
 }
 
 /// `commands::folders::git_fetch_core`: fetch every remote of the repository
 /// at `path`, with the accounts stored in the app standing in for a prompt.
-pub async fn git_fetch(path: &str, db: &AppDatabase, data_dir: &Path) -> Result<String, crate::app_error::AppCommandError> {
-    crate::commands::folders::git_fetch_core(path, None, db, data_dir).await
+///
+/// With `credentials` (here and in the two calls below) those are used
+/// for this one call, in place of whatever account is stored.
+pub async fn git_fetch(
+    path: &str,
+    credentials: Option<crate::models::system::GitCredentials>,
+    db: &AppDatabase,
+    data_dir: &Path,
+) -> Result<String, crate::app_error::AppCommandError> {
+    crate::commands::folders::git_fetch_core(path, credentials.as_ref(), db, data_dir).await
 }
 
 /// `commands::folders::git_pull_core`: fetch and bring the checked-out branch
@@ -197,10 +242,11 @@ pub async fn git_fetch(path: &str, db: &AppDatabase, data_dir: &Path) -> Result<
 /// there is one, as `(files, files in conflict)`.
 pub async fn git_pull(
     path: &str,
+    credentials: Option<crate::models::system::GitCredentials>,
     db: &AppDatabase,
     data_dir: &Path,
 ) -> Result<(usize, Vec<String>), crate::app_error::AppCommandError> {
-    let pulled = crate::commands::folders::git_pull_core(path, None, db, data_dir).await?;
+    let pulled = crate::commands::folders::git_pull_core(path, credentials.as_ref(), db, data_dir).await?;
     let conflicts = pulled.conflict.filter(|conflict| conflict.has_conflicts).map(|conflict| conflict.conflicted_files);
     Ok((pulled.updated_files, conflicts.unwrap_or_default()))
 }
@@ -213,9 +259,10 @@ pub async fn git_push(
     emitter: &EventEmitter,
     folder_id: Option<i32>,
     path: &str,
+    credentials: Option<crate::models::system::GitCredentials>,
     db: &AppDatabase,
 ) -> Result<(usize, bool), crate::app_error::AppCommandError> {
-    let pushed = crate::commands::folders::git_push_core(data_dir, emitter, folder_id, path, None, None, None, db).await?;
+    let pushed = crate::commands::folders::git_push_core(data_dir, emitter, folder_id, path, None, None, credentials.as_ref(), db).await?;
     Ok((pushed.pushed_commits, pushed.upstream_set))
 }
 

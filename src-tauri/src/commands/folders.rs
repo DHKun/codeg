@@ -63,7 +63,7 @@ async fn prepare_remote_git_cmd_with_remote(
         }
     } else {
         // Fall back to stored accounts, matching against the specified remote
-        crate::git_credential::try_inject_for_repo_remote(
+        let answered = crate::git_credential::try_inject_for_repo_remote(
             cmd,
             repo_path,
             remote_name,
@@ -71,6 +71,9 @@ async fn prepare_remote_git_cmd_with_remote(
             data_dir,
         )
         .await;
+        if !answered {
+            crate::native_api::keep_git_from_asking_the_desktop(cmd, data_dir);
+        }
     }
 }
 
@@ -93,8 +96,8 @@ async fn prepare_remote_git_cmd_for_url(
                 &askpass,
             );
         }
-    } else {
-        crate::git_credential::try_inject_for_url(cmd, clone_url, &db.conn, data_dir).await;
+    } else if !crate::git_credential::try_inject_for_url(cmd, clone_url, &db.conn, data_dir).await {
+        crate::native_api::keep_git_from_asking_the_desktop(cmd, data_dir);
     }
 }
 
