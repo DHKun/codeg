@@ -219,14 +219,14 @@
 | 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 未开始 |
 | 6.7 | 技能包 | `settings/skill-packs-settings` | 同 6.6 及第 12 组 | — | 未开始 |
 | 6.8 | 外观：主题、字体、自定义 CSS、背景 | `settings/appearance-settings`、`font-settings-section`、`custom-css-dialog` | `update_appearance_mode`、`background_*` | 自定义 CSS 在原生端没有对应物，需要替代方案 | 进行中。明暗主题已做；字体已做（界面、代码、终端各选字体和字号，只用系统已装的字体）。连字和换行开关、内置字体预设、自定义 CSS、背景没做 |
-| 6.9 | 通用：语言、关闭行为、通知与提示音 | `settings/general-settings`、`close-behavior-settings`、`desktop-notification-settings`、`notification-sound-settings` | `*_system_language_settings`、`*_system_close_behavior_settings`、`send_notification`、`notification_identity` | 播放提示音 | 未开始 |
+| 6.9 | 通用：语言、关闭行为、通知与提示音 | `settings/general-settings`、`close-behavior-settings`、`desktop-notification-settings`、`notification-sound-settings` | `*_system_language_settings`、`*_system_close_behavior_settings`、`send_notification`、`notification_identity` | 播放提示音 | 进行中。语言（十种，立即生效并保存）、关闭按钮行为（退出或最小化到托盘）、桌面通知开关和测试通知已做。「每次询问」的关闭方式、按事件细分的通知、提示音没做 |
 | 6.10 | 快捷键 | `settings/shortcut-settings` | — | — | 进行中。设置页「快捷键」一栏列出全部键位（只读）。改键、恢复默认没做 |
-| 6.11 | 系统：代理、终端、自启动、渲染 | `settings/system-network-settings` | `*_system_proxy_settings`、`*_system_autostart_settings` | S9。渲染设置是 WebKit 专用，不做 | 进行中。默认终端（系统默认或自定义路径）、网络代理（开关、地址、不走代理的地址）已做。自启动没做（留到阶段 5）；「给 agent 的命令强制上色」开关没有界面 |
+| 6.11 | 系统：代理、终端、自启动、渲染 | `settings/system-network-settings` | `*_system_proxy_settings`、`*_system_autostart_settings` | S9。渲染设置是 WebKit 专用，不做 | 进行中。默认终端（系统默认或自定义路径）、网络代理（开关、地址、不走代理的地址）、开机自启（只在安装版里提供）已做。「给 agent 的命令强制上色」开关没有界面；渲染模式是 WebKit 的事，不需要 |
 | 6.12 | 版本控制：git 路径、GitHub / GitLab / Gitea 账号与令牌 | `settings/version-control-settings`、`add-git-account-dialog` | `detect_git`、`get_git_settings`、`validate_*_token`、`save_account_token` | S11 | 进行中。设置页「版本控制」：显示检测到的 git（版本、路径）；账号列表，添加 GitHub / GitLab / Gitea 账号（令牌先向服务器验证，列出用户名和权限范围）或普通 Git 服务器账号（地址、用户名、密码），设为默认，删除（先确认）。自定义 git 路径、更新已有账号的令牌的专门入口（现在是同服务器同用户再登一次）、「生成令牌」的跳转没做 |
 | 6.13 | 日志：级别、实时查看、打开目录 | `settings/logs-settings` | `get_log_settings`、`get_recent_logs`、`list_log_files`、`read_log_file` | `logs://appended`，虚拟列表 | 进行中。设置页「运行日志」一栏：记录级别、最近 500 条（按级别筛、手动刷新）、日志文件列表、打开文件夹。搜索、按模块覆盖、实时滚动没做 |
-| 6.14 | 协作（委托）设置、codeg-mcp 工具组开关 | `settings/collaboration-settings`、`delegation-settings`、`agent-tools-settings` | `*_delegation_settings`、`set_codeg_mcp_tool_group`、各 `*_settings` | — | 进行中。设置页「会话内工具」：委派、实时反馈、提问、会话信息四个开关。委托深度、各 agent 作为子 agent 时的默认配置、结果缓存上限没做；浏览器、桌面、自动化、看板几组原生端不提供 |
-| 6.15 | 浏览器设置 | `settings/browser-settings` | `browser_set_host_rules` 等 | — | 未开始 |
-| 6.16 | computer use 设置 | `settings/computer-use-settings`、`computer-settings` | `get_computer_tools_settings` 等、`computer_driver_*` | — | 未开始 |
+| 6.14 | 协作（委托）设置、codeg-mcp 工具组开关 | `settings/collaboration-settings`、`delegation-settings`、`agent-tools-settings` | `*_delegation_settings`、`set_codeg_mcp_tool_group`、各 `*_settings` | — | 进行中。设置页「会话内工具」：委派、实时反馈、提问、会话信息、自动化、任务看板六个开关。委托深度、各 agent 作为子 agent 时的默认配置、结果缓存上限没做；浏览器、桌面两组原生端不提供 |
+| 6.15 | 浏览器设置 | `settings/browser-settings` | `browser_set_host_rules` 等 | — | 换了做法，完成。见 9.5：设置页「浏览器操作」是 BrowserSkill 的检测和给 agent 装 skill；内嵌浏览器的那些设置（链接在哪开、浏览数据、标签页承载方式）不适用 |
+| 6.16 | computer use 设置 | `settings/computer-use-settings`、`computer-settings` | `get_computer_tools_settings` 等、`computer_driver_*` | — | 暂不做，见 9.9 |
 | 6.17 | 聊天渠道、专家、科研、office 工具、快捷消息 | 见第 10、12、13 组 | — | — | 未开始 |
 | 6.18 | 发行说明 | `settings/release-notes` | `app_update_state` | 随自动更新一起定 | 未开始 |
 
