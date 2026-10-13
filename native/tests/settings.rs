@@ -30,6 +30,13 @@
 //! narrows the list, removing asks first, and a folder's own are shown
 //! apart from the agent's.
 //!
+//! Model providers: one needs a name, an address the core takes and a key;
+//! the key does not come back; binding is refused to a run that has not
+//! said the agents' files are its own; bound, Claude Code's own settings
+//! carry the provider and nothing else in them changes; a change to a bound
+//! provider reaches them; one in use is not removed; taken off, everything
+//! binding put there is gone; Codex is kept and not bound.
+//!
 //! The packs of skills: what the application carries is listed before it
 //! is in the store and cannot be given until it is; written there, a skill
 //! is given to an agent as a link into the store and taken away again; the
@@ -56,7 +63,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use codeg_lib::models::AgentType;
-use codeg_lib::db::service::folder_service;
+use codeg_lib::db::service::{agent_setting_service, folder_service};
 use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::browser::{Asked, Outcome, Tool};
@@ -64,6 +71,7 @@ use codeg_native::core::Core;
 use codeg_native::custom::Kind as Custom;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
 use codeg_native::packs::{Doing as PackDoing, Link as PackLink, Pack};
+use codeg_native::providers::{Form as ProviderForm, Models as ProviderModels};
 use codeg_native::proxy::Proxy;
 use codeg_native::skills::Mode as SkillMode;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
@@ -565,6 +573,98 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(runtime.block_on(core.fonts()), Fonts::default());
 
     runtime.block_on(core.shut_down());
+    // ---- model providers: kept and changed --------------------------------------
+
+    let claude_settings = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".claude/settings.json");
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Providers, cx));
+    until(cx, &shell, "the providers part of the page", |shell, _| shell.providers_view().is_some());
+    let providers = shell.update(cx, |shell, _| shell.providers_view()).unwrap();
+    until(cx, &shell, "the providers", |_, cx| providers.read(cx).is_settled());
+    assert!(providers.update(cx, |providers, _| providers.providers().is_empty() && providers.failure().is_none()));
+    let provider_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| providers.read(cx).is_settled() && providers.read(cx).said().is_some());
+        providers.update(cx, |providers, _| providers.said()).unwrap()
+    };
+    let provider_said = |cx: &mut TestAppContext| providers.update(cx, |providers, _| providers.said());
+    let stored_providers = |cx: &mut TestAppContext| providers.update(cx, |providers, _| providers.providers().to_vec());
+    // Typed into one of a row of boxes; with nothing to type, what is there is deleted.
+    let type_at = |cx: &mut TestAppContext, id: (&'static str, usize), text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.press("ctrl-a", cx);
+            match text.is_empty() {
+                true => window.press("backspace", cx),
+                false => window.input(text, cx),
+            }
+        })
+        .unwrap();
+    };
+
+    // A new one needs a name, an address and a key, and an address the core takes.
+    let secret = "sk-test-secret-0123456789";
+    press(cx, "providers-new");
+    assert_eq!(providers.update(cx, |providers, _| providers.form()), Some(ProviderForm::New(AgentType::ClaudeCode)));
+    press(cx, "provider-save");
+    assert_eq!(provider_said(cx), Some((true, "供应商名称不能为空。".to_string())));
+    type_into(cx, "provider-name", "网关");
+    press(cx, "provider-save");
+    assert_eq!(provider_said(cx), Some((true, "API 地址不能为空。".to_string())));
+    type_into(cx, "provider-address", "gateway.example/v1");
+    press(cx, "provider-save");
+    assert_eq!(provider_said(cx), Some((true, "API 密钥不能为空。".to_string())));
+    type_into(cx, "provider-key", secret);
+    press(cx, "provider-save");
+    let refused = provider_told(cx, "the refusal of an address that is not one");
+    assert!(refused.0 && refused.1.starts_with("保存更改失败。") && refused.1.contains("http://"), "{refused:?}");
+    assert!(providers.update(cx, |providers, _| providers.form().is_some() && providers.providers().is_empty()), "what was typed is still there to be put right");
+    type_into(cx, "provider-address", "https://gateway.example/v1");
+    type_at(cx, ("provider-claude", 0), "gw/sonnet-5");
+    type_at(cx, ("provider-claude", 4), "gw/opus-5");
+    press(cx, "provider-save");
+    until(cx, &shell, "the new provider", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers().len() == 1);
+    assert_eq!(providers.update(cx, |providers, _| (providers.said(), providers.form())), (Some((false, "供应商已创建。".to_string())), None));
+    let gateway = stored_providers(cx).remove(0);
+    assert_eq!((gateway.name.as_str(), gateway.address.as_str(), gateway.agent, gateway.bound), ("网关", "https://gateway.example/v1", AgentType::ClaudeCode, false));
+    assert_eq!(codeg_native::providers::summary(&gateway.models).as_deref(), Some("main: gw/sonnet-5 · opus: gw/opus-5"));
+    // The key does not come back: what is listed is its two ends.
+    assert!(gateway.key_masked.starts_with("sk-t") && gateway.key_masked.ends_with("6789") && !gateway.key_masked.contains("secret"), "{}", gateway.key_masked);
+
+    // One for Gemini and one for Codex: each asks for one model by name. The list can be narrowed to an agent's.
+    for (agent, name, model) in [(2, "Gemini 网关", "gemini-3-pro"), (1, "Codex 网关", "gpt-6-luna")] {
+        press(cx, "providers-new");
+        click(cx, ("provider-agent", agent));
+        type_into(cx, "provider-name", name);
+        type_into(cx, "provider-address", "https://other.example/v1");
+        type_into(cx, "provider-key", "another-key-000000");
+        type_into(cx, "provider-model", model);
+        press(cx, "provider-save");
+        until(cx, &shell, "another provider", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers().iter().any(|provider| provider.name == name));
+    }
+    let all = stored_providers(cx);
+    assert_eq!(all.iter().map(|provider| (provider.name.as_str(), provider.agent, provider.models.clone())).collect::<Vec<_>>(), [
+        ("网关", AgentType::ClaudeCode, gateway.models.clone()),
+        ("Gemini 网关", AgentType::Gemini, ProviderModels::Plain("gemini-3-pro".into())),
+        ("Codex 网关", AgentType::Codex, ProviderModels::Plain("gpt-6-luna".into())),
+    ]);
+    let codex_provider = all[2].id;
+    click(cx, ("providers-filter", 2));
+    assert_eq!(providers.update(cx, |providers, _| providers.listed().iter().map(|provider| provider.id).collect::<Vec<_>>()), [codex_provider]);
+    // Codex is not bound from here: its row has no switch.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("provider-bind", 0usize)).is_none() && window.try_find(("provider-edit", 0usize)).is_some());
+    })
+    .unwrap();
+    click(cx, ("providers-filter", 0));
+    assert_eq!(providers.update(cx, |providers, _| providers.listed().len()), 3);
+
+    // Binding writes into the agent's own files: a run that has not said those are its own is refused it.
+    click(cx, ("provider-bind", 0));
+    let refused = provider_told(cx, "the refusal to bind");
+    assert!(refused.0 && refused.1.contains("agents' own directories"), "{refused:?}");
+    assert!(!claude_settings.exists() && !stored_providers(cx)[0].bound);
+
     // ---- the agents' skills ---------------------------------------------------
 
     // One that Claude Code has everywhere, and one it has in the folder only.
@@ -818,6 +918,91 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert!(refused.0 && refused.1.starts_with("应用更改失败") && refused.1.contains("real directory"), "{refused:?}");
     assert!(!own.join("review").is_symlink());
     assert_eq!(std::fs::read_to_string(own.join("review/SKILL.md")).unwrap(), rewritten);
+
+    // ---- model providers: bound, changed while bound, and taken off again ---------
+
+    // Claude Code's own settings, with things of the user's in them.
+    std::fs::write(&claude_settings, r#"{"effortLevel":"high","env":{"KEEP":"1","ANTHROPIC_MODEL":"mine"}}"#).unwrap();
+    let settings_now = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&claude_settings).unwrap()).unwrap();
+    let setting_of = |agent: AgentType| runtime.block_on(agent_setting_service::get_by_agent_type(&core.state.db.conn, agent)).unwrap();
+    let env_before = setting_of(AgentType::ClaudeCode).and_then(|setting| setting.env_json);
+    shell.update(cx, |shell, cx| shell.show_settings(Section::Providers, cx));
+    until(cx, &shell, "the providers again", |_, cx| providers.read(cx).is_settled());
+    click(cx, ("provider-bind", 0));
+    assert_eq!(provider_told(cx, "Claude Code to be bound"), (false, "Claude Code 已改用「网关」".to_string()));
+    until(cx, &shell, "the binding to be seen", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers()[0].bound);
+    // The address, the key and the models are in Claude Code's own settings, over what was there under those names; the rest is left.
+    assert_eq!(settings_now(), serde_json::json!({
+        "effortLevel": "high",
+        "env": {
+            "KEEP": "1",
+            "ANTHROPIC_BASE_URL": "https://gateway.example/v1",
+            "ANTHROPIC_AUTH_TOKEN": secret,
+            "ANTHROPIC_MODEL": "gw/sonnet-5",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "gw/opus-5",
+        }
+    }));
+    let bound = setting_of(AgentType::ClaudeCode).unwrap();
+    assert_eq!(bound.model_provider_id, Some(gateway.id));
+    assert!(bound.env_json.as_deref().is_some_and(|env| env.contains("gw/sonnet-5")));
+
+    // Changed while bound (the key left as it is): what Claude Code has changes with it.
+    click(cx, ("provider-edit", 0));
+    assert_eq!(providers.update(cx, |providers, _| providers.form()), Some(ProviderForm::Edit(gateway.id)));
+    type_into(cx, "provider-address", "https://gateway2.example/v1");
+    type_at(cx, ("provider-claude", 0), "gw/sonnet-6");
+    type_at(cx, ("provider-claude", 4), "");
+    press(cx, "provider-save");
+    assert_eq!(provider_told(cx, "the change to be stored"), (false, "供应商已更新。".to_string()));
+    until(cx, &shell, "the change to be seen", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers()[0].address.ends_with("gateway2.example/v1"));
+    let changed = stored_providers(cx).remove(0);
+    assert_eq!(codeg_native::providers::summary(&changed.models).as_deref(), Some("main: gw/sonnet-6"));
+    assert!(changed.bound && changed.key_masked == gateway.key_masked);
+    assert_eq!(settings_now()["env"], serde_json::json!({
+        "KEEP": "1",
+        "ANTHROPIC_BASE_URL": "https://gateway2.example/v1",
+        "ANTHROPIC_AUTH_TOKEN": secret,
+        "ANTHROPIC_MODEL": "gw/sonnet-6",
+    }));
+
+    // One an agent is bound to is not removed: who uses it is said.
+    click(cx, ("provider-remove", 0));
+    assert_eq!(providers.update(cx, |providers, _| providers.asks_to_remove()), Some(gateway.id));
+    press(cx, "provider-remove-confirm");
+    assert_eq!(provider_told(cx, "the refusal to remove one in use"), (true, "Claude Code 正在使用该配置，请先解除关联后再删除。".to_string()));
+    until(cx, &shell, "the list again", |_, cx| providers.read(cx).is_settled());
+    assert_eq!(stored_providers(cx).len(), 3);
+
+    // Taken off it: everything binding and the change put there is gone, from the settings and from what is stored; the rest is as it was.
+    click(cx, ("provider-bind", 0));
+    assert_eq!(provider_told(cx, "Claude Code to be taken off"), (false, "Claude Code 已不再使用模型供应商".to_string()));
+    until(cx, &shell, "the unbinding to be seen", |_, cx| providers.read(cx).is_settled() && !providers.read(cx).providers()[0].bound);
+    assert_eq!(settings_now(), serde_json::json!({ "effortLevel": "high", "env": { "KEEP": "1" } }));
+    let unbound = setting_of(AgentType::ClaudeCode).unwrap();
+    assert_eq!((unbound.model_provider_id, unbound.env_json), (None, env_before));
+
+    // Gemini is bound in what is stored (its address and key go with it when it is started), and taken off again.
+    click(cx, ("provider-bind", 1));
+    assert_eq!(provider_told(cx, "Gemini to be bound"), (false, "Gemini CLI 已改用「Gemini 网关」".to_string()));
+    let bound = setting_of(AgentType::Gemini).unwrap();
+    assert_eq!(bound.model_provider_id, Some(all[1].id));
+    assert!(bound.env_json.as_deref().is_some_and(|env| env.contains("gemini-3-pro")));
+    until(cx, &shell, "Gemini's binding to be seen", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers()[1].bound);
+    click(cx, ("provider-bind", 1));
+    assert_eq!(provider_told(cx, "Gemini to be taken off"), (false, "Gemini CLI 已不再使用模型供应商".to_string()));
+    let unbound = setting_of(AgentType::Gemini).unwrap();
+    assert!(unbound.model_provider_id.is_none() && !unbound.env_json.unwrap_or_default().contains("gemini-3-pro"));
+    // Codex is refused by the core as well as not offered by the page.
+    let refused = runtime.block_on(core.bind_model_provider(AgentType::Codex, codex_provider)).unwrap_err();
+    assert!(refused.contains("not bound to"), "{refused}");
+    assert!(!std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".codex/config.toml").exists());
+
+    // Not in use any more, it is removed.
+    until(cx, &shell, "the list to settle", |_, cx| providers.read(cx).is_settled());
+    click(cx, ("provider-remove", 0));
+    press(cx, "provider-remove-confirm");
+    assert_eq!(provider_told(cx, "the provider to go"), (false, "供应商已删除。".to_string()));
+    until(cx, &shell, "the list without it", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers().len() == 2);
 
     // ---- MCP servers --------------------------------------------------------
 

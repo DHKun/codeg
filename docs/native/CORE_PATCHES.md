@@ -54,7 +54,7 @@
 | `pin_conversation` | 两步，照抄网页端处理函数 `update_conversation_pinned`：`update_conversation_pinned_core`、`emit_conversation_upsert` | 侧栏里置顶和取消置顶 |
 | `git_commit` | `commands::folders::git_commit_core`（`pub(crate)`） | 「变更」面板里的提交 |
 | `git_clone` | `commands::folders::clone_repository_core`（`pub(crate)`），同样多带一个可选的用户名密码 | 侧栏的「克隆仓库」 |
-| `set_agent_env` | 和已有的 `set_agent_enabled` 同一个做法：经 `agent_setting_service` 只写 `env_json` 一列，再 `emit_acp_agents_updated`（`pub(crate)`）。不走 `acp_update_agent_env_core`，因为它在 agent 绑了模型供应商时会连带改写 agent 自己的配置文件。两个函数现在共用一个私有的 `patch_agent_setting` | 设置页里每个 agent 的环境变量 |
+| `set_agent_env` | 和已有的 `set_agent_enabled` 同一个做法：经 `agent_setting_service` 只写 `env_json` 一列，再 `emit_acp_agents_updated`（`pub(crate)`）。**例外**（2026-10-13 起）：这个 agent 绑着模型供应商时，改走上游的 `acp_update_agent_env_core`，带上原来的开关和供应商 id，这样供应商给的模型仍然说了算，和旧版设置页一致 | 设置页里每个 agent 的环境变量 |
 | `SYSTEM_CLOSE_BEHAVIOR_SETTINGS_KEY` | `commands::system_settings` 里同名常量的值（`system_close_behavior_settings`）。那个常量只在带 Tauri 的构建里存在，这里没法引用，只能把字面量再写一遍；文件末尾有一条只在桌面构建里编译的测试，两边一旦不一致它就失败 | 读写「关闭按钮行为」 |
 | `database_file_name` | `db::database_file_name`（`pub(crate)`） | 启动前判断数据目录是不是已经有别的 Codeg 在用（它们在 `<数据库文件名>.lock` 上持锁） |
 | `wants_credentials` | 读核心错误的代码是不是 `AuthenticationFailed`（错误类型在核心的私有模块里，外面叫不出它的名字） | 推送、拉取、克隆被服务器以「要凭据」拒绝时，弹出凭据输入框而不是报错 |
@@ -64,6 +64,9 @@
 | `load_proxy_settings` | `commands::system_settings::load_system_proxy_settings`（`pub(crate)`） | 设置页「系统」里的网络代理 |
 | `set_proxy_settings` | 三步，照抄网页端处理函数 `update_system_proxy_settings`：`normalize_proxy_settings`（`pub(crate)`）、按 `SYSTEM_PROXY_SETTINGS_KEY`（`pub(crate)`）存库、`network::proxy::apply_system_proxy_settings`。没照搬的一步是通知内置浏览器换代理，那一步本来就只在 Tauri 构建里有 | 保存网络代理 |
 | `spawn_terminal` | 照抄网页端处理函数 `terminal_spawn`：`prepare_credential_env`（`pub(crate)`）加 `TerminalManager::spawn_with_id`。`terminal` 整个模块是私有的，它的启动参数结构在包外写不出来，所以只能在这里组装。多了一个参数：调用方可以再加环境变量 | 终端面板里开一个 shell |
+| `binds_model_providers` | 不是包装：原生端给哪些 agent 绑定模型供应商（Claude Code、Gemini）。Codex 不在内，它的绑定要靠网页前端那个专属面板去改 `~/.codex/config.toml` 才算完整，原生端还没有对应物 | 设置页「模型供应商」里要不要给出「启用」开关 |
+| `bind_model_provider` | `commands::acp::acp_update_agent_env_and_refresh`（`pub(crate)`），带上这个 agent 存着的开关和环境变量、加上供应商 id。绑定时写 agent 自己配置文件的事都是核心原有的逻辑 | 设置页「模型供应商」的「启用」 |
+| `unbind_model_provider` | **不是照抄**。旧版的解绑逻辑在网页前端（选「官方订阅」时改配置文本再保存）。这里做同样的事：从存着的环境变量和 agent 自己配置文件的 `env` 里，去掉地址、密钥（两个名字照抄 `commands::acp::agent_env_keys` 的两行，那个函数是私有的）和各个模型变量（取自 `parse_provider_model`，`pub(crate)`）；写文件用 `acp_update_agent_config_core`（`pub(crate)`，值为 null 的键被删掉），写库用 `acp_update_agent_env_and_refresh`。`native/tests/settings.rs` 里绑定、改供应商、再解绑，核对文件和库都回到原样：上游哪天改了变量名，那条测试会失败 | 设置页「模型供应商」的「停用」 |
 
 `rename_conversation`、`pin_conversation`、`set_proxy_settings`、`spawn_terminal` 这几个包装和其余的不同：它们不是把一个函数原样转出来，而是把网页端处理函数里的几步照搬了一遍（那些处理函数带着 HTTP 框架的参数，原生端调不了）。上游如果往那些处理函数里加了步骤，这里不会编译失败，要靠对照发现。删除会话没有这个问题，核心有现成的 `delete_conversation_with_cleanup_core`。
 

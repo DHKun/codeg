@@ -433,16 +433,29 @@ pub async fn set_agent_enabled(
 ///
 /// The settings page does this through `acp_update_agent_env_core`, which
 /// with a model provider bound to the agent also rewrites the agent's own
-/// config files from that provider. The native shell binds no providers, so
-/// it writes the one column, through the same service and in the same form
-/// (`None` for an empty map), and announces it the same way. A session that
-/// is running keeps the environment it was started with.
+/// config files from that provider. So does this, for an agent that is
+/// bound: the provider's models stay what the provider says. For one that
+/// is not it writes the one column, through the same service and in the
+/// same form (`None` for an empty map), and announces it the same way. A
+/// session that is running keeps the environment it was started with.
 pub async fn set_agent_env(
     agent_type: AgentType,
     env: BTreeMap<String, String>,
     db: &AppDatabase,
     emitter: &EventEmitter,
 ) -> Result<(), AcpError> {
+    let stored = stored_agent_setting(agent_type, db).await?;
+    if stored.model_provider_id.is_some() {
+        return crate::commands::acp::acp_update_agent_env_core(
+            agent_type,
+            stored.enabled,
+            env,
+            stored.model_provider_id,
+            db,
+            emitter,
+        )
+        .await;
+    }
     let env_json = if env.is_empty() {
         None
     } else {
@@ -453,6 +466,157 @@ pub async fn set_agent_env(
     Ok(())
 }
 
+/// The names an agent's environment carries a model provider's address and
+/// key under, for the agents the native shell binds providers to. They
+/// repeat two rows of `commands::acp::agent_env_keys`, which is private;
+/// `native/tests/settings.rs` binds, changes and unbinds a provider and
+/// fails if anything of it is left behind under some other name.
+fn provider_address_and_key_names(agent_type: AgentType) -> Option<[&'static str; 2]> {
+    match agent_type {
+        AgentType::ClaudeCode => Some(["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]),
+        AgentType::Gemini => Some(["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]),
+        _ => None,
+    }
+}
+
+/// Whether the native shell binds model providers to this agent, and takes
+/// them off again. Codex is not among them yet: its binding is finished in
+/// `~/.codex/config.toml` by the settings panel of the web front end, which
+/// the native shell has no counterpart of.
+pub fn binds_model_providers(agent_type: AgentType) -> bool {
+    provider_address_and_key_names(agent_type).is_some()
+}
+
+/// Bind an agent to a model provider, leaving the rest of its settings as
+/// they are: `commands::acp::acp_update_agent_env_and_refresh` with the
+/// stored switch and environment. The core makes the provider's models the
+/// agent's, writes what the agent's own config file needs of the provider
+/// (for Claude Code the address, the key and the models, into the `env` of
+/// `~/.claude/settings.json`), and tells the sessions of that agent that are
+/// running that what they were started with is stale. Returns how many
+/// those are.
+pub async fn bind_model_provider(
+    agent_type: AgentType,
+    provider_id: i32,
+    db: &AppDatabase,
+    manager: &crate::acp::manager::ConnectionManager,
+    data_dir: &Path,
+    emitter: &EventEmitter,
+) -> Result<usize, AcpError> {
+    if !binds_model_providers(agent_type) {
+        return Err(AcpError::protocol(format!(
+            "model providers are not bound to {agent_type} from here"
+        )));
+    }
+    let stored = stored_agent_setting(agent_type, db).await?;
+    crate::commands::acp::acp_update_agent_env_and_refresh(
+        agent_type,
+        stored.enabled,
+        env_of(&stored),
+        Some(provider_id),
+        db,
+        manager,
+        data_dir,
+        emitter,
+    )
+    .await
+}
+
+/// Take an agent off its model provider, back to signing in the agent's own
+/// way. What binding (and a later change of the provider) put into the
+/// agent's stored environment and into the `env` of its own config file
+/// (the address, the key, the models) is taken out of both; everything
+/// else in either is left. The web front end does the same from its
+/// settings panel when "official subscription" is chosen, by editing the
+/// config text and saving it through `acp_update_agent_config_core`, which
+/// is what writes the file here too. Returns how many running sessions are
+/// left on stale configuration.
+pub async fn unbind_model_provider(
+    agent_type: AgentType,
+    db: &AppDatabase,
+    manager: &crate::acp::manager::ConnectionManager,
+    data_dir: &Path,
+    emitter: &EventEmitter,
+) -> Result<usize, AcpError> {
+    let Some(address_and_key) = provider_address_and_key_names(agent_type) else {
+        return Err(AcpError::protocol(format!(
+            "model providers are not bound to {agent_type} from here"
+        )));
+    };
+    let mut names: Vec<String> = address_and_key.iter().map(|name| name.to_string()).collect();
+    names.extend(crate::commands::acp::parse_provider_model(agent_type, None).into_keys());
+
+    let stored = stored_agent_setting(agent_type, db).await?;
+    let mut env = env_of(&stored);
+    for name in &names {
+        env.remove(name);
+    }
+    // A null takes the key out of the file; a key that is not there is not made.
+    let gone: serde_json::Map<String, serde_json::Value> =
+        names.into_iter().map(|name| (name, serde_json::Value::Null)).collect();
+    let patch = serde_json::json!({ "env": gone }).to_string();
+    crate::commands::acp::acp_update_agent_config_core(
+        agent_type,
+        Some(patch),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        emitter,
+    )
+    .await?;
+    crate::commands::acp::acp_update_agent_env_and_refresh(
+        agent_type,
+        stored.enabled,
+        env,
+        None,
+        db,
+        manager,
+        data_dir,
+        emitter,
+    )
+    .await
+}
+
+/// The environment stored for an agent, as a map. Values that are not text
+/// (there should be none) are left out.
+fn env_of(setting: &crate::db::entities::agent_setting::Model) -> BTreeMap<String, String> {
+    setting
+        .env_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value.as_str()?.to_string())))
+        .collect()
+}
+
+/// An agent's stored settings, made first with the defaults when the agent
+/// has no row yet.
+async fn stored_agent_setting(
+    agent_type: AgentType,
+    db: &AppDatabase,
+) -> Result<crate::db::entities::agent_setting::Model, AcpError> {
+    use crate::acp::registry;
+    use crate::db::service::agent_setting_service::{self, AgentDefaultInput};
+    let protocol = |error: crate::db::error::DbError| AcpError::protocol(error.to_string());
+    let default = AgentDefaultInput {
+        agent_type,
+        registry_id: registry::registry_id_for(agent_type).to_string(),
+        default_sort_order: i32::MAX / 2,
+    };
+    agent_setting_service::ensure_defaults(&db.conn, &[default]).await.map_err(protocol)?;
+    agent_setting_service::get_by_agent_type(&db.conn, agent_type)
+        .await
+        .map_err(protocol)?
+        .ok_or_else(|| AcpError::protocol("agent setting not found"))
+}
+
 /// Change some of an agent's stored settings: what is there is read (made
 /// first, with the defaults, when the agent has no row yet), handed to
 /// `change`, and written back.
@@ -461,19 +625,9 @@ async fn patch_agent_setting(
     db: &AppDatabase,
     change: impl FnOnce(&mut crate::db::service::agent_setting_service::AgentSettingsUpdate),
 ) -> Result<(), AcpError> {
-    use crate::acp::registry;
-    use crate::db::service::agent_setting_service::{self, AgentDefaultInput, AgentSettingsUpdate};
+    use crate::db::service::agent_setting_service::{self, AgentSettingsUpdate};
     let protocol = |error: crate::db::error::DbError| AcpError::protocol(error.to_string());
-    let default = AgentDefaultInput {
-        agent_type,
-        registry_id: registry::registry_id_for(agent_type).to_string(),
-        default_sort_order: i32::MAX / 2,
-    };
-    agent_setting_service::ensure_defaults(&db.conn, &[default]).await.map_err(protocol)?;
-    let current = agent_setting_service::get_by_agent_type(&db.conn, agent_type)
-        .await
-        .map_err(protocol)?
-        .ok_or_else(|| AcpError::protocol("agent setting not found"))?;
+    let current = stored_agent_setting(agent_type, db).await?;
     let mut patch = AgentSettingsUpdate {
         enabled: current.enabled,
         env_json: current.env_json,

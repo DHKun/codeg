@@ -36,6 +36,7 @@ pub mod notify;
 pub mod packs;
 pub mod picture;
 pub mod pointer;
+pub mod providers;
 pub mod proxy;
 pub mod quick;
 pub mod shell_setting;

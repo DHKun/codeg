@@ -110,6 +110,8 @@ pub enum Section {
     Skills,
     /// The skills kept in one store and handed to the agents.
     SkillPacks,
+    /// Where else an agent's requests can be sent, and with what key.
+    Providers,
     QuickMessages,
     Shortcuts,
     /// Git, and the accounts git servers are signed in to.
@@ -119,10 +121,11 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 13] = [
+    pub const ALL: [Section; 14] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
+        Section::Providers,
         Section::Mcp,
         Section::Skills,
         Section::SkillPacks,
@@ -144,6 +147,7 @@ impl Section {
             Section::Mcp => "mcp",
             Section::Skills => "skills",
             Section::SkillPacks => "skill_packs",
+            Section::Providers => "model_providers",
             Section::Collaboration => "collaboration",
             Section::Browser => "browser",
             Section::QuickMessages => "quick_messages",
@@ -490,6 +494,7 @@ pub struct Shell {
     browser_view: Option<Entity<crate::browser::BrowserView>>,
     skills_view: Option<Entity<crate::skills::SkillsView>>,
     packs_view: Option<Entity<crate::packs::PacksView>>,
+    providers_view: Option<Entity<crate::providers::ProvidersView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
@@ -672,6 +677,7 @@ impl Shell {
             browser_view: None,
             skills_view: None,
             packs_view: None,
+            providers_view: None,
             mcp_view: None,
             side: None,
             terminals: Vec::new(),
@@ -1259,6 +1265,7 @@ impl Shell {
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
                     let packs_view = cx.new(|cx| crate::packs::PacksView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
+                    let providers_view = cx.new(|cx| crate::providers::ProvidersView::new(core.clone(), catalog.clone(), window, cx));
                     let skills_view = cx.new(|cx| crate::skills::SkillsView::new(core.clone(), catalog.clone(), skilled, folders, window, cx));
                     let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
                     let custom_view = cx.new(|cx| crate::custom::CustomAgentsView::new(core.clone(), catalog.clone(), window, cx));
@@ -1292,6 +1299,10 @@ impl Shell {
                             packs_view.update(cx, |view, cx| view.show(cx));
                         }
                         this.packs_view = Some(packs_view);
+                        if this.section == Section::Providers {
+                            providers_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.providers_view = Some(providers_view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
@@ -3564,6 +3575,7 @@ impl Shell {
             DevCommand::Tile => "tile",
             DevCommand::Skill { .. } => "skill",
             DevCommand::Pack { .. } => "pack",
+            DevCommand::Provider { .. } => "provider",
             DevCommand::Group { .. } => "group",
             DevCommand::Automations { .. } => "automations",
             DevCommand::Tasks { .. } => "tasks",
@@ -3765,6 +3777,20 @@ impl Shell {
                         None => Ok(()),
                     }
                 });
+            }
+            DevCommand::Provider { bind, edit } => {
+                if let Some(view) = self.providers_view.clone() {
+                    let _ = self.window.update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            if let Some(id) = bind {
+                                view.toggle_bound(id, cx);
+                            }
+                            if let Some(id) = edit {
+                                view.edit(id, window, cx);
+                            }
+                        });
+                    });
+                }
             }
             DevCommand::Pack { pack, pick, give } => {
                 if let Some(view) = &self.packs_view {
@@ -4331,6 +4357,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.packs_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.providers_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -5289,6 +5319,9 @@ impl Shell {
                 view.show(cx);
             });
         }
+        if let (Section::Providers, Some(view)) = (section, &self.providers_view) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -5318,6 +5351,10 @@ impl Shell {
 
     pub fn packs_view(&self) -> Option<Entity<crate::packs::PacksView>> {
         self.packs_view.clone()
+    }
+
+    pub fn providers_view(&self) -> Option<Entity<crate::providers::ProvidersView>> {
+        self.providers_view.clone()
     }
 
     /// The agents whose skills the settings page offers: the ones switched
@@ -5416,6 +5453,7 @@ impl Shell {
             Section::Browser => page.children(self.browser_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Skills => page.children(self.skills_view.clone().map(|view| div().max_w(px(1080.)).child(view))),
             Section::SkillPacks => page.children(self.packs_view.clone().map(|view| div().max_w(px(1080.)).child(view))),
+            Section::Providers => page.children(self.providers_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::System => {
                 let (on, can) = self.autostart();
                 page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))

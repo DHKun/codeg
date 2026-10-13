@@ -29,6 +29,7 @@ use codeg_lib::native_api::{self, ConversationFilter};
 
 use crate::credentials::{Credentials, Refused};
 use crate::packs::{Link, Pack, PackLink, PackSkill};
+use crate::providers::{InUse, Provider};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEvent, WebEventBroadcaster};
 use tokio::sync::broadcast;
 
@@ -2436,6 +2437,90 @@ impl Core {
             Some(one) => Err(one.error.unwrap_or_else(|| "the skill was not removed".to_string())),
             None => Err("nothing was done".to_string()),
         }
+    }
+
+    // ---- model providers ---------------------------------------------------------
+
+    /// The model providers that are stored, each with whether the agent it
+    /// is for is bound to it. The keys stay behind in the core: what comes
+    /// out carries only their masked form.
+    pub async fn model_providers(&self) -> Result<Vec<Provider>, String> {
+        let stored = codeg_lib::commands::model_provider::list_model_providers_core(&self.state.db).await.map_err(words!())?;
+        let settings = codeg_lib::db::service::agent_setting_service::list_map_by_agent_type(&self.state.db.conn).await.map_err(|error| error.to_string())?;
+        Ok(stored
+            .into_iter()
+            .filter_map(|provider| {
+                let agent: AgentType = serde_json::from_value(serde_json::Value::String(provider.agent_type)).ok()?;
+                Some(Provider {
+                    bound: settings.get(&agent).is_some_and(|setting| setting.model_provider_id == Some(provider.id)),
+                    models: crate::providers::models_of(agent, provider.model.as_deref()),
+                    id: provider.id,
+                    name: provider.name,
+                    address: provider.api_url,
+                    key_masked: provider.api_key_masked,
+                    agent,
+                })
+            })
+            .collect())
+    }
+
+    /// Store a new model provider. Returns its id.
+    pub async fn add_model_provider(&self, agent: AgentType, name: String, address: String, key: String, models: Option<String>) -> Result<i32, String> {
+        let made = codeg_lib::commands::model_provider::create_model_provider_core(&self.state.db, name, address, key, agent.as_wire().to_string(), models).await;
+        made.map(|provider| provider.id).map_err(words!())
+    }
+
+    /// Change a stored provider. A key of `None` keeps the one there is;
+    /// models of `None` keep those there are, and of `""` clear them. An
+    /// agent that is bound to the provider has its own config rewritten
+    /// from it, which is why this is not for a run that has not said the
+    /// agents' files are its own. Returns how many running sessions are
+    /// left on what they were started with.
+    pub async fn change_model_provider(&self, id: i32, name: String, address: String, key: Option<String>, models: Option<String>) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        let changed = codeg_lib::commands::model_provider::update_model_provider_and_refresh(
+            &state.db,
+            &state.connection_manager,
+            &state.data_dir,
+            id,
+            Some(name),
+            Some(address),
+            key,
+            None,
+            models,
+            &state.emitter,
+        )
+        .await;
+        changed.map(|done| done.affected_running_sessions).map_err(words!())
+    }
+
+    /// Forget a provider. One an agent is bound to is not forgotten: the
+    /// names of the agents that are come back in place of a reason.
+    pub async fn remove_model_provider(&self, id: i32) -> Result<(), InUse> {
+        let removed = codeg_lib::commands::model_provider::delete_model_provider_core(&self.state.db, id).await;
+        removed.map_err(words!()).map_err(|said| match said.split_once("PROVIDER_IN_USE:") {
+            Some((_, agents)) => InUse::By(agents.trim().to_string()),
+            None => InUse::Failed(said),
+        })
+    }
+
+    /// Bind an agent to a provider: the provider's address, key and models
+    /// become what the agent is started with, and go into the agent's own
+    /// config file where it has one for them. Returns how many running
+    /// sessions are left on what they were started with.
+    pub async fn bind_model_provider(&self, agent: AgentType, id: i32) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        native_api::bind_model_provider(agent, id, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// Take an agent off its provider: what binding put into its
+    /// environment and its own config file is taken out again.
+    pub async fn unbind_model_provider(&self, agent: AgentType) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        native_api::unbind_model_provider(agent, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
     }
 
     // ---- the browser the agents borrow -----------------------------------------
