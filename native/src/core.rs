@@ -2350,6 +2350,70 @@ impl Core {
         codeg_lib::commands::acp::acp_delete_agent_skill(agent, scope, id, workspace).await.map_err(skill_words)
     }
 
+    // ---- backing up, and putting a backup back ---------------------------------
+
+    /// Pack the application's data into one file at `dest`: the database
+    /// and the application's own directories, with the agents' own sessions
+    /// if asked (which reads their directories), encrypted if a passphrase
+    /// is given.
+    pub async fn backup_to(&self, dest: PathBuf, with_sessions: bool, passphrase: Option<String>) -> Result<(), Failure> {
+        if with_sessions {
+            self.may_touch_agent_files().map_err(Failure::plainly)?;
+        }
+        let state = &self.state;
+        native_api::create_backup(&state.db, &state.data_dir, with_sessions, passphrase, &dest, &state.emitter).await.map(drop).map_err(failure!())
+    }
+
+    /// Open a backup (with its passphrase where it has one) and say what
+    /// it is. Opened, it is kept ready under a name until it is laid ready
+    /// to be put back, or until the application next starts.
+    pub async fn backup_preview(&self, path: PathBuf, passphrase: Option<String>) -> Result<crate::backup::Preview, Failure> {
+        let opened = codeg_lib::commands::backup::source::prepare_source_core(&path, &self.state.data_dir, passphrase.as_deref(), false).await.map_err(failure!())?;
+        let manifest = opened.preview.manifest;
+        Ok(crate::backup::Preview {
+            source: opened.source_id,
+            encrypted: opened.preview.encrypted,
+            needs_passphrase: opened.preview.needs_passphrase,
+            compatible: opened.preview.compatible,
+            created: manifest.as_ref().map(|manifest| manifest.created_at.clone()),
+            version: manifest.as_ref().map(|manifest| manifest.app_version.clone()),
+            with_sessions: manifest.as_ref().is_some_and(|manifest| manifest.includes_external_transcripts),
+        })
+    }
+
+    /// Lay an opened backup ready to take the place of what is there the
+    /// next time the application starts. Nothing changes until then. The
+    /// agents' sessions in it are left in the archive, or with
+    /// `sessions_beside` put in a directory of their own: where, comes back.
+    pub async fn stage_restore(&self, source: String, sessions_beside: bool) -> Result<Option<String>, Failure> {
+        let state = &self.state;
+        let staged = native_api::stage_restore(&source, sessions_beside, &state.data_dir, &state.connection_manager, &state.emitter).await.map_err(failure!())?;
+        Ok(staged.restored_external_path)
+    }
+
+    /// Whether something is laid ready to take the place of the data at the next start.
+    pub fn restore_pending(&self) -> bool {
+        self.state.data_dir.join(codeg_lib::commands::backup::restore::PENDING_MARKER).exists()
+    }
+
+    /// Throw away what is laid ready. `false` when nothing was.
+    pub fn discard_restore(&self) -> Result<bool, Failure> {
+        codeg_lib::commands::backup::restore::discard_pending_restore_core(&self.state.data_dir).map_err(failure!())
+    }
+
+    /// What was there before each of the last times something was put back.
+    pub fn safety_snapshots(&self) -> Vec<crate::backup::Snapshot> {
+        codeg_lib::commands::backup::restore::list_safety_snapshots_core(&self.state.data_dir)
+            .into_iter()
+            .map(|snapshot| crate::backup::Snapshot { id: snapshot.id, created: snapshot.created_at, bytes: snapshot.size_bytes, can_go_back: snapshot.rollback_supported })
+            .collect()
+    }
+
+    /// Lay a snapshot ready to take the place of what is there at the next start.
+    pub fn roll_back(&self, snapshot: &str) -> Result<(), Failure> {
+        codeg_lib::commands::backup::restore::rollback_to_snapshot_core(&self.state.data_dir, snapshot).map(drop).map_err(failure!())
+    }
+
     // ---- the agents' own config files --------------------------------------------
 
     /// An agent's own config: its file's text, where the file is, and for

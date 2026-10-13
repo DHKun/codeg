@@ -119,11 +119,13 @@ pub enum Section {
     /// Git, and the accounts git servers are signed in to.
     VersionControl,
     System,
+    /// The application's data, packed into a file and put back from one.
+    Backup,
     Logs,
 }
 
 impl Section {
-    pub const ALL: [Section; 15] = [
+    pub const ALL: [Section; 16] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
@@ -138,6 +140,7 @@ impl Section {
         Section::Shortcuts,
         Section::VersionControl,
         Section::System,
+        Section::Backup,
         Section::Logs,
     ];
 
@@ -158,6 +161,7 @@ impl Section {
             Section::Shortcuts => "shortcuts",
             Section::VersionControl => "version_control",
             Section::System => "system",
+            Section::Backup => "backup",
             Section::Logs => "logs",
         }
     }
@@ -169,6 +173,8 @@ impl Section {
     pub fn label(self) -> String {
         match self {
             Section::AgentConfig => "AcpAgentSettings.configManagement".to_string(),
+            // Inside "system" on the web front end's page; a part of its own here.
+            Section::Backup => "Native.backup.title".to_string(),
             part => format!("SettingsShell.nav.{}", part.key()),
         }
     }
@@ -516,6 +522,7 @@ pub struct Shell {
     packs_view: Option<Entity<crate::packs::PacksView>>,
     providers_view: Option<Entity<crate::providers::ProvidersView>>,
     agent_config_view: Option<Entity<crate::agent_config::AgentConfigView>>,
+    backup_view: Option<Entity<crate::backup::BackupView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
@@ -701,6 +708,7 @@ impl Shell {
             packs_view: None,
             providers_view: None,
             agent_config_view: None,
+            backup_view: None,
             mcp_view: None,
             side: None,
             terminals: Vec::new(),
@@ -1290,6 +1298,7 @@ impl Shell {
                     let packs_view = cx.new(|cx| crate::packs::PacksView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
                     let providers_view = cx.new(|cx| crate::providers::ProvidersView::new(core.clone(), catalog.clone(), window, cx));
                     let agent_config_view = cx.new(|cx| crate::agent_config::AgentConfigView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
+                    let backup_view = cx.new(|cx| crate::backup::BackupView::new(core.clone(), catalog.clone(), window, cx));
                     let skills_view = cx.new(|cx| crate::skills::SkillsView::new(core.clone(), catalog.clone(), skilled, folders, window, cx));
                     let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
                     let custom_view = cx.new(|cx| crate::custom::CustomAgentsView::new(core.clone(), catalog.clone(), window, cx));
@@ -1328,6 +1337,10 @@ impl Shell {
                         }
                         this.providers_view = Some(providers_view);
                         this.agent_config_view = Some(agent_config_view);
+                        if this.section == Section::Backup {
+                            backup_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.backup_view = Some(backup_view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
@@ -4544,6 +4557,10 @@ impl Shell {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
+            if let Some(view) = &self.backup_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
             if let Some(agents) = &self.agents {
                 let catalog = self.catalog.clone();
                 agents.update(cx, |agents, cx| agents.set_catalog(catalog, cx));
@@ -5489,6 +5506,9 @@ impl Shell {
         if let (Section::Agents, Some(view)) = (section, &self.custom_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::Backup, Some(view)) = (section, &self.backup_view) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         if let (Section::AgentConfig, Some(view)) = (section, &self.agent_config_view) {
             // The agents that are switched on may have changed since the page was made.
             let agents = self.skilled_agents();
@@ -5556,6 +5576,10 @@ impl Shell {
 
     pub fn agent_config_view(&self) -> Option<Entity<crate::agent_config::AgentConfigView>> {
         self.agent_config_view.clone()
+    }
+
+    pub fn backup_view(&self) -> Option<Entity<crate::backup::BackupView>> {
+        self.backup_view.clone()
     }
 
     /// The agents whose skills the settings page offers: the ones switched
@@ -5650,6 +5674,7 @@ impl Shell {
                 .children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents)))
                 .children(self.custom_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::AgentConfig => page.children(self.agent_config_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::Backup => page.children(self.backup_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::VersionControl => page.children(self.accounts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Browser => page.children(self.browser_view.clone().map(|view| div().max_w(px(860.)).child(view))),

@@ -68,6 +68,12 @@
       "reload": "Read again",
       "reading": "Reading…",
       "network": "Allow the network in a workspace it may write in"
+    },
+    "backup": {
+      "title": "Backup and restore",
+      "open": "Open the backup",
+      "restart": "Quit Codeg and open it again.",
+      "browse": "Choose…"
     }
   }
 }

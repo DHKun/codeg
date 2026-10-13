@@ -466,6 +466,62 @@ pub async fn set_agent_env(
     Ok(())
 }
 
+/// `commands::backup::core::create_backup_core`, called the way the desktop
+/// command `backup_create` calls it (that command exists only in the build
+/// with Tauri): the live places of every part the application keeps are
+/// resolved here, and the archive is written to `dest` (to a `.part` beside
+/// it first). With a passphrase the archive is encrypted. Not cancellable
+/// from here.
+pub async fn create_backup(
+    db: &AppDatabase,
+    data_dir: &Path,
+    include_external_transcripts: bool,
+    passphrase: Option<String>,
+    dest: &Path,
+    emitter: &EventEmitter,
+) -> Result<crate::commands::backup::manifest::BackupManifest, crate::app_error::AppCommandError> {
+    use crate::commands::backup::core::{create_backup_core, BackupInputs, BackupOptions};
+    let inputs = BackupInputs {
+        conn: &db.conn,
+        data_dir,
+        live_roots: crate::commands::backup::sections::LiveRoots::resolve(data_dir),
+        app_version: env!("CARGO_PKG_VERSION"),
+        runtime_label: "desktop",
+    };
+    let options = BackupOptions { include_external_transcripts, passphrase };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    create_backup_core(inputs, options, dest, emitter, &uuid::Uuid::new_v4().to_string(), &cancel).await
+}
+
+/// The desktop command `backup_restore_stage`, step for step: the archive
+/// that was opened under `source_id` is extracted, checked and laid ready
+/// (`stage_restore_core`), the agents' own sessions in it are left where
+/// they are in the archive or put in a directory of their own beside the
+/// data (`dispatch_external_after_stage`; putting them over the agents' own
+/// files is not offered from here), and the opened copy is let go. Nothing
+/// that is live changes: what was laid ready takes its place when the
+/// database is next opened (`db::init_database`).
+pub async fn stage_restore(
+    source_id: &str,
+    sessions_beside: bool,
+    data_dir: &Path,
+    connections: &crate::acp::manager::ConnectionManager,
+    emitter: &EventEmitter,
+) -> Result<crate::commands::backup::restore::StagedRestore, crate::app_error::AppCommandError> {
+    use crate::commands::backup::restore::{dispatch_external_after_stage, stage_restore_core, ExternalRestoreMode};
+    use crate::commands::backup::source::{release_source_core, resolve_prepared_zip};
+    let zip = resolve_prepared_zip(data_dir, source_id)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut staged = stage_restore_core(&zip, data_dir, emitter, &uuid::Uuid::new_v4().to_string(), &cancel).await?;
+    let mode = match sessions_beside {
+        true => ExternalRestoreMode::SideLocation,
+        false => ExternalRestoreMode::Skip,
+    };
+    dispatch_external_after_stage(&mut staged, data_dir, connections, mode, &cancel).await;
+    let _ = release_source_core(data_dir, source_id);
+    Ok(staged)
+}
+
 /// `commands::acp::acp_update_agent_config_and_refresh`: write an agent's own
 /// config file through the core, which checks the text and writes it the
 /// way that agent's file is written (merged for Claude Code and Gemini,

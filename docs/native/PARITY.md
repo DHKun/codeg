@@ -315,7 +315,7 @@
 | 13.1 | 用量看板：筛选、图表、同步 | `token-usage/` | `token_usage_report`、`token_usage_facets`、`token_usage_sync` | `token-usage-sync://progress` | 图表 | 进行中。「Token 用量」页：时间范围、总量和四种 token 的构成、按天趋势、按智能体 / 模型 / 文件夹分布、消耗最高的会话、手动刷新统计。筛选、粒度、对比、热力图、全量重建没做 |
 | 13.2 | 用量分享卡片 | `token-usage/share-card` | — | — | 离屏渲染成图 | 未开始 |
 | 13.3 | 项目启动器：shadcn、hyperframes | `project-boot/`、`app/project-boot` | `detect_package_manager`、`create_shadcn_project`、`create_hyperframes_project` | `folder://open-in-workspace` | shadcn 预览现在是网页，需要替代方案 | 未开始 |
-| 13.4 | 备份与恢复 | `settings/backup-settings` | `backup_*` 11 个：9 个的逻辑在 web handler 里，`backup_create` 只有桌面壳版本，`backup_create_ticket` 是 web 专用 | `backup://progress` | S5 | 未开始 |
+| 13.4 | 备份与恢复 | `settings/backup-settings` | `backup_*` 11 个：9 个的逻辑在 web handler 里，`backup_create` 只有桌面壳版本，`backup_create_ticket` 是 web 专用 | `backup://progress` | S5 | 进行中。设置页「备份与恢复」。备份：选保存位置、是否包含各智能体的会话记录、可选口令（要输两遍；没有口令时提示归档里的密钥是明文）。恢复：选文件、有口令的先解锁、看备份详情（时间、版本、是否兼容），确认后暂存，**下次启动时生效**（核心在打开数据库之前替换，并先给当前数据做快照）；暂存后可以放弃；备份里的会话记录可以不恢复或恢复到旁路目录。恢复前快照可以回退。「恢复到各 CLI 的原始位置」、进度条和取消、暂存后自动重启没做 |
 | 13.5 | 配置同步（WebDAV） | `settings/config-sync-settings`、`data-sync-settings` | `config_sync_*` 15 个 | `config-sync://status` | S5 | 未开始 |
 | 13.6 | 快捷消息 | `settings/quick-messages-settings` | `quick_messages_*` 5 个 | — | — | 进行中。设置页「快捷消息」一栏：新建、修改、删除；输入框旁的下拉把选中的一条放进输入框。拖动排序、搜索没做 |
 

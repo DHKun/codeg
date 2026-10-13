@@ -68,6 +68,12 @@
       "reload": "重新读取",
       "reading": "正在读取…",
       "network": "可写工作区里允许联网"
+    },
+    "backup": {
+      "title": "备份与恢复",
+      "open": "读取备份",
+      "restart": "退出 Codeg 再打开即可。",
+      "browse": "选择…"
     }
   }
 }
