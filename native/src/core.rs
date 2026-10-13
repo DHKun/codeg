@@ -21,6 +21,7 @@ use codeg_lib::acp::types::{AgentSkillScope as SkillScope, PromptInputBlock};
 use codeg_lib::acp::{EventEnvelope, LiveSessionSnapshot};
 use codeg_lib::app_state::AppState;
 use codeg_lib::db::service::app_metadata_service;
+use codeg_lib::forge::{ForgeComment, ForgeIssueList, ForgeIssueRow, ForgeSort, ForgeTab};
 use codeg_lib::models::conversation::{ScanSessionStatus, SelectedSessionKey};
 use codeg_lib::models::folder::OpenedTab;
 use codeg_lib::models::system::SystemLanguageSettings;
@@ -28,6 +29,7 @@ use codeg_lib::models::{AgentType, DbConversationSummary, FolderDetail};
 use codeg_lib::native_api::{self, ConversationFilter};
 
 use crate::credentials::{Credentials, Refused};
+use crate::forge::Failure;
 use crate::packs::{Link, Pack, PackLink, PackSkill};
 use crate::providers::{InUse, Provider};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEvent, WebEventBroadcaster};
@@ -44,6 +46,22 @@ macro_rules! words {
         |error| match error.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
             Some(detail) => detail.to_string(),
             None => error.to_string(),
+        }
+    };
+}
+
+/// What the core said of a call to a forge that did not go through: its
+/// words, and where it names an entry of the catalog for them, that entry
+/// and what goes into it. A macro for the reason [`words`] is one.
+macro_rules! failure {
+    () => {
+        |error| crate::forge::Failure {
+            said: match error.detail.as_deref().map(str::trim).filter(|detail| !detail.is_empty()) {
+                Some(detail) => detail.to_string(),
+                None => error.to_string(),
+            },
+            key: error.i18n_key.clone(),
+            params: error.i18n_params.clone().unwrap_or_default(),
         }
     };
 }
@@ -2437,6 +2455,63 @@ impl Core {
             Some(one) => Err(one.error.unwrap_or_else(|| "the skill was not removed".to_string())),
             None => Err("nothing was done".to_string()),
         }
+    }
+
+    // ---- the repository panel ----------------------------------------------------
+
+    /// Which repository a folder's `origin` is, and on which forge. `None`
+    /// for a folder without one that can be told. Nothing leaves the
+    /// machine for this: git is asked for the address.
+    pub async fn forge_remote(&self, folder: i32) -> Result<Option<codeg_lib::commands::forge::ForgeRemote>, Failure> {
+        codeg_lib::commands::forge::folder_forge_remote_core(&self.state.db, folder).await.map_err(failure!())
+    }
+
+    /// A page of the issues, or of the pull requests, of a folder's
+    /// repository, read with the account stored for its host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forge_items(&self, folder: i32, tab: ForgeTab, state: String, mine: bool, search: Option<String>, sort: ForgeSort, page: u32) -> Result<ForgeIssueList, Failure> {
+        let filters = codeg_lib::forge::ListFilters { tab, state, assigned_me: mine, labels: Vec::new(), search, sort, page, per_page: codeg_lib::forge::DEFAULT_PER_PAGE, account_id: None };
+        codeg_lib::commands::forge::forge_list_issues_core(&self.state.db, folder, filters).await.map_err(failure!())
+    }
+
+    /// How many items a tab holds under the same narrowing, where the forge says.
+    pub async fn forge_count(&self, folder: i32, tab: ForgeTab, state: String, mine: bool, search: Option<String>) -> Option<i64> {
+        let filters = codeg_lib::forge::CountFilters { state, assigned_me: mine, labels: Vec::new(), search, account_id: None };
+        codeg_lib::commands::forge::forge_tab_count_core(&self.state.db, folder, tab, filters).await.ok().flatten()
+    }
+
+    /// A page of the comments on an item (`kind`: `issue` or `pr`).
+    pub async fn forge_comments(&self, folder: i32, kind: &str, number: i64, page: u32) -> Result<codeg_lib::forge::ForgeCommentList, Failure> {
+        let filters = codeg_lib::forge::CommentFilters { kind: kind.to_string(), number, page, per_page: codeg_lib::forge::DEFAULT_COMMENT_PER_PAGE, account_id: None };
+        codeg_lib::commands::forge::forge_list_comments_core(&self.state.db, folder, filters).await.map_err(failure!())
+    }
+
+    /// Post a comment on an item. What comes back is the comment as the forge stored it.
+    pub async fn forge_comment(&self, folder: i32, kind: &str, number: i64, body: String) -> Result<ForgeComment, Failure> {
+        let draft = codeg_lib::forge::CommentDraft { kind: kind.to_string(), number, body, account_id: None };
+        codeg_lib::commands::forge::forge_create_comment_core(&self.state.db, folder, draft).await.map_err(failure!())
+    }
+
+    /// Close an item, or reopen it. What comes back is the row the forge now serves.
+    pub async fn forge_set_state(&self, folder: i32, kind: &str, number: i64, close: bool) -> Result<ForgeIssueRow, Failure> {
+        let action = match close {
+            true => codeg_lib::forge::ForgeStateAction::Close,
+            false => codeg_lib::forge::ForgeStateAction::Reopen,
+        };
+        let request = codeg_lib::forge::StateChangeRequest { kind: kind.to_string(), number, action, account_id: None };
+        codeg_lib::commands::forge::forge_set_item_state_core(&self.state.db, folder, request).await.map_err(failure!())
+    }
+
+    /// Open a new issue on a folder's repository.
+    pub async fn forge_new_issue(&self, folder: i32, title: String, body: Option<String>) -> Result<ForgeIssueRow, Failure> {
+        let draft = codeg_lib::forge::NewIssueDraft { title, body, labels: Vec::new(), account_id: None };
+        codeg_lib::commands::forge::forge_create_issue_core(&self.state.db, folder, draft).await.map_err(failure!())
+    }
+
+    /// The name the account for a folder's forge goes by there: who a
+    /// comment is written as. Nothing is asked of the forge for it.
+    pub async fn forge_identity(&self, folder: i32) -> Option<String> {
+        codeg_lib::commands::forge::forge_identity_core(&self.state.db, folder, None).await.ok().map(|who| who.username)
     }
 
     // ---- model providers ---------------------------------------------------------

@@ -670,7 +670,7 @@ impl Render for AgentsView {
             .w_full()
             .gap_3()
             .items_center()
-            .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("AcpAgentSettings.title")))
+            .child(div().flex_1().text_sm().font_weight(FontWeight::BOLD).child(t("AcpAgentSettings.title")))
             .child(
                 div().id("agents-refresh").test_support().child(
                     Button::new("agents-refresh-button")

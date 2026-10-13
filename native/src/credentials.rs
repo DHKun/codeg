@@ -213,7 +213,7 @@ impl Render for CredentialsView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t(if github { "githubTitle" } else { "title" })))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t(if github { "githubTitle" } else { "title" })))
             .child(div().text_xs().text_color(muted).child(t(if github { "githubDescription" } else { "description" })))
             .child(div().text_xs().text_color(muted).font_family(theme.mono_font_family.clone()).child(SharedString::from(self.server.clone())))
             .when(!github, |form| {

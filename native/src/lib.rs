@@ -21,6 +21,7 @@ pub mod details;
 pub mod diff;
 pub mod files;
 pub mod fonts;
+pub mod forge;
 pub mod gitlog;
 pub mod groups;
 pub mod guard;

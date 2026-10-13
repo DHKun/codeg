@@ -1,0 +1,1130 @@
+//! The repository panel: the issues and the pull requests of the forge a
+//! folder's `origin` is on (GitHub, GitLab, Gitea), read and answered from
+//! here.
+//!
+//! Which repository it is and which account speaks to it are the core's to
+//! work out, from the folder's own remote and the accounts stored on the
+//! settings page: nothing here names a repository or carries a token, and
+//! with no account for the host nothing leaves the machine. What the core
+//! refuses it says in the catalog's words where it names an entry for them
+//! (`Failure`), so that "no account for this host" can offer the way to
+//! add one.
+//!
+//! The list is a page at a time, as the forge counts them: the tab that is
+//! shown comes with its own count, and the other tab's is asked for
+//! beside it. An item is opened beside the list: its description, its
+//! comments (a page at a time), a box to add one, and closing or reopening
+//! it, which is asked about first because everyone watching the item sees
+//! it. After a change the row is the forge's answer, never a guess made
+//! here.
+//!
+//! Nothing is asked of a forge until this page is shown.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use codeg_lib::commands::forge::ForgeRemote;
+use codeg_lib::forge::{ForgeComment, ForgeIssueList, ForgeIssueRow, ForgeProvider, ForgeSort, ForgeTab};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::core::Core;
+use crate::i18n::{Arg, Catalog};
+
+/// The catalog's entry for "no account is stored for this host".
+const NO_ACCOUNT: &str = "Forge.errors.noAccount";
+
+/// Why a call to a forge did not go through: the core's words, and where
+/// the core names an entry of the catalog for them, that entry and what
+/// goes into it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Failure {
+    pub said: String,
+    pub key: Option<String>,
+    pub params: BTreeMap<String, String>,
+}
+
+impl Failure {
+    pub fn plainly(said: impl Into<String>) -> Self {
+        Failure { said: said.into(), ..Default::default() }
+    }
+
+    /// In the language of the page where the catalog has the words.
+    pub fn words(&self, catalog: &Catalog) -> String {
+        match self.key.as_deref().filter(|key| catalog.has(key)) {
+            Some(key) => {
+                let params: Vec<(&str, Arg)> = self.params.iter().map(|(name, value)| (name.as_str(), value.as_str().into())).collect();
+                catalog.tf(key, &params)
+            }
+            None => self.said.clone(),
+        }
+    }
+
+    /// An account for the host is what is missing: adding one is the way on.
+    pub fn wants_account(&self) -> bool {
+        self.key.as_deref() == Some(NO_ACCOUNT)
+    }
+}
+
+/// Which of the items are listed, by whether they are still open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Open,
+    Closed,
+    All,
+}
+
+impl Which {
+    pub const ALL: [Which; 3] = [Which::Open, Which::Closed, Which::All];
+
+    /// As the core is asked for it, and its name in a test's ids.
+    pub fn key(self) -> &'static str {
+        match self {
+            Which::Open => "open",
+            Which::Closed => "closed",
+            Which::All => "all",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Which::Open => "Forge.stateOpen",
+            Which::Closed => "Forge.stateClosed",
+            Which::All => "Forge.stateAll",
+        }
+    }
+}
+
+const SORTS: [(ForgeSort, &str); 4] = [
+    (ForgeSort::Newest, "Forge.sortNewest"),
+    (ForgeSort::Oldest, "Forge.sortOldest"),
+    (ForgeSort::RecentlyUpdated, "Forge.sortRecentlyUpdated"),
+    (ForgeSort::LeastRecentlyUpdated, "Forge.sortLeastRecentlyUpdated"),
+];
+
+/// The catalog's name for the state an item is in: a draft that is open is
+/// a draft before it is anything else.
+pub fn state_label(row: &ForgeIssueRow) -> &'static str {
+    match (row.state.as_str(), row.draft) {
+        ("merged", _) => "Forge.stateMerged",
+        ("closed", _) => "Forge.stateClosed",
+        (_, true) => "Forge.stateDraft",
+        _ => "Forge.stateOpen",
+    }
+}
+
+/// A moment the forge gave (RFC 3339), to the minute on this machine's
+/// clock. What cannot be read as one is shown as it came.
+pub fn moment(stamp: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(stamp) {
+        Ok(at) => at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
+        Err(_) => stamp.to_string(),
+    }
+}
+
+/// A label's colour as the forge gave it (`#rrggbb`).
+fn label_colour(colour: Option<&str>) -> Option<Hsla> {
+    let hex = colour?.trim_start_matches('#');
+    let value = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6)?;
+    Some(rgb(value).into())
+}
+
+pub enum ForgeEvent {
+    Closed,
+    /// Show where accounts on git servers are added.
+    Accounts,
+}
+
+/// The item that is open beside the list.
+struct Opened {
+    row: ForgeIssueRow,
+    comments: Vec<ForgeComment>,
+    /// The page of comments that comes next, while there is one.
+    next: Option<u32>,
+    loading: bool,
+    failure: Option<SharedString>,
+}
+
+pub struct ForgeView {
+    core: Arc<Core>,
+    catalog: Rc<Catalog>,
+    /// The folders that are open, with the names they go by.
+    folders: Vec<(i32, SharedString)>,
+    folder: Option<i32>,
+    remote: Option<ForgeRemote>,
+    /// The folder's remote has been asked for, and the answer is in.
+    looked: bool,
+    tab: ForgeTab,
+    which: Which,
+    /// Only what is assigned to the account that asks.
+    mine: bool,
+    sort: ForgeSort,
+    page: u32,
+    search: Entity<InputState>,
+    list: Option<ForgeIssueList>,
+    /// How many the tab that is not shown holds, under the same filters.
+    other: Option<i64>,
+    loading: bool,
+    failure: Option<Failure>,
+    opened: Option<Opened>,
+    comment: Entity<TextareaState>,
+    /// A new issue is being written.
+    drafting: bool,
+    title: Entity<InputState>,
+    body: Entity<TextareaState>,
+    /// The open item asks whether it is really to be closed or reopened.
+    asking: bool,
+    busy: bool,
+    said: Option<(SharedString, bool)>,
+    /// Who comments are written as.
+    me: Option<String>,
+    window: AnyWindowHandle,
+    /// Each reading of the list, so that an older one that ends later does
+    /// not write over a newer.
+    loads: usize,
+    _search: Subscription,
+}
+
+impl EventEmitter<ForgeEvent> for ForgeView {}
+
+impl ForgeView {
+    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, folders: Vec<(i32, SharedString)>, folder: Option<i32>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.searchPlaceholder")));
+        let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder(catalog.t("Forge.commentPlaceholder")));
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.newIssueTitlePlaceholder")));
+        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 16).placeholder(catalog.t("Forge.newIssueBodyPlaceholder")));
+        // The search is asked for when Enter is pressed: every asking costs
+        // the forge's quota, a letter at a time would spend it.
+        let _search = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.page = 1;
+                this.reload(cx);
+            }
+        });
+        let folder = folder.filter(|id| folders.iter().any(|(known, _)| known == id)).or_else(|| folders.first().map(|(id, _)| *id));
+        let mut view = Self {
+            core,
+            catalog,
+            folders,
+            folder,
+            remote: None,
+            looked: false,
+            tab: ForgeTab::Issues,
+            which: Which::Open,
+            mine: false,
+            sort: ForgeSort::default(),
+            page: 1,
+            search,
+            list: None,
+            other: None,
+            loading: false,
+            failure: None,
+            opened: None,
+            comment,
+            drafting: false,
+            title,
+            body,
+            asking: false,
+            busy: false,
+            said: None,
+            me: None,
+            window: window.window_handle(),
+            loads: 0,
+            _search,
+        };
+        view.look(cx);
+        view
+    }
+
+    pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
+        self.catalog = catalog;
+        cx.notify();
+    }
+
+    // ---- what a test asks about -----------------------------------------------
+
+    pub fn folder(&self) -> Option<i32> {
+        self.folder
+    }
+
+    pub fn remote(&self) -> Option<&ForgeRemote> {
+        self.remote.as_ref()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.looked && !self.loading && !self.busy && self.opened.as_ref().is_none_or(|opened| !opened.loading)
+    }
+
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    pub fn said(&self) -> Option<(bool, String)> {
+        self.said.as_ref().map(|(said, failed)| (*failed, said.to_string()))
+    }
+
+    pub fn tab(&self) -> ForgeTab {
+        self.tab
+    }
+
+    pub fn page(&self) -> u32 {
+        self.page
+    }
+
+    pub fn rows(&self) -> &[ForgeIssueRow] {
+        self.list.as_ref().map_or(&[], |list| list.rows.as_slice())
+    }
+
+    /// How many the tab that is shown holds, and the other one, where the forge says.
+    pub fn counts(&self) -> (Option<i64>, Option<i64>) {
+        (self.list.as_ref().and_then(|list| list.total_count), self.other)
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.list.as_ref().is_some_and(|list| list.has_next)
+    }
+
+    /// The item that is open beside the list.
+    pub fn opened(&self) -> Option<&ForgeIssueRow> {
+        self.opened.as_ref().map(|opened| &opened.row)
+    }
+
+    pub fn comments(&self) -> &[ForgeComment] {
+        self.opened.as_ref().map_or(&[], |opened| opened.comments.as_slice())
+    }
+
+    pub fn more_comments_wait(&self) -> bool {
+        self.opened.as_ref().is_some_and(|opened| opened.next.is_some())
+    }
+
+    pub fn asks_about_state(&self) -> bool {
+        self.asking
+    }
+
+    pub fn is_drafting(&self) -> bool {
+        self.drafting
+    }
+
+    pub fn me(&self) -> Option<&str> {
+        self.me.as_deref()
+    }
+
+    // ---- the repository ---------------------------------------------------------
+
+    fn forget(&mut self) {
+        self.remote = None;
+        self.looked = false;
+        self.list = None;
+        self.other = None;
+        self.failure = None;
+        self.opened = None;
+        self.drafting = false;
+        self.asking = false;
+        self.said = None;
+        self.me = None;
+        self.page = 1;
+    }
+
+    /// Look at another of the open folders.
+    pub fn choose_folder(&mut self, folder: i32, cx: &mut Context<Self>) {
+        if self.folder == Some(folder) {
+            return;
+        }
+        self.folder = Some(folder);
+        self.forget();
+        self.look(cx);
+    }
+
+    /// Ask which repository the folder's remote is, and then for its items.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        self.loads += 1;
+        let load = self.loads;
+        let Some(folder) = self.folder else {
+            self.looked = true;
+            cx.notify();
+            return;
+        };
+        let core = self.core.clone();
+        let asked = self.core.spawn(async move { core.forge_remote(folder).await });
+        cx.spawn(async move |this, cx| {
+            let asked = asked.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                if this.loads != load {
+                    return;
+                }
+                this.looked = true;
+                match asked {
+                    Ok(remote) => {
+                        let supported = remote.as_ref().is_some_and(|remote| remote.supported);
+                        this.remote = remote;
+                        if supported {
+                            this.reload(cx);
+                        }
+                    }
+                    Err(failure) => this.failure = Some(failure),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn kind_of(row: &ForgeIssueRow) -> &'static str {
+        match row.is_pr {
+            true => "pr",
+            false => "issue",
+        }
+    }
+
+    /// Read the page of the list that is shown, and how many the other tab holds.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), true) = (self.folder, self.remote.as_ref().is_some_and(|remote| remote.supported)) else {
+            // Nothing was known of the repository yet: start from there.
+            self.forget();
+            self.look(cx);
+            return;
+        };
+        self.loads += 1;
+        let load = self.loads;
+        self.loading = true;
+        self.failure = None;
+        let search = Some(self.search.read(cx).value().trim().to_string()).filter(|search| !search.is_empty());
+        let (core, tab, which, mine, sort, page) = (self.core.clone(), self.tab, self.which.key().to_string(), self.mine, self.sort, self.page);
+        let read = self.core.spawn(async move {
+            let other = match tab {
+                ForgeTab::Issues => ForgeTab::Prs,
+                ForgeTab::Prs => ForgeTab::Issues,
+            };
+            let list = core.forge_items(folder, tab, which.clone(), mine, search.clone(), sort, page).await?;
+            Ok::<_, Failure>((list, core.forge_count(folder, other, which, mine, search).await))
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                if this.loads != load {
+                    return;
+                }
+                this.loading = false;
+                match read {
+                    Ok((list, other)) => {
+                        tracing::info!("[native] forge items={} page={} more={}", list.rows.len(), list.page, list.has_next);
+                        // The open item as the list has it now, where the list has it.
+                        if let Some(opened) = &mut this.opened {
+                            if let Some(row) = list.rows.iter().find(|row| row.number == opened.row.number && row.is_pr == opened.row.is_pr) {
+                                opened.row = row.clone();
+                            }
+                        }
+                        this.list = Some(list);
+                        this.other = other;
+                    }
+                    Err(failure) => {
+                        this.list = None;
+                        this.other = None;
+                        this.failure = Some(failure);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- what is listed ---------------------------------------------------------
+
+    fn narrowed(&mut self, cx: &mut Context<Self>) {
+        self.page = 1;
+        self.opened = None;
+        self.asking = false;
+        self.said = None;
+        self.reload(cx);
+    }
+
+    pub fn set_tab(&mut self, tab: ForgeTab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.list = None;
+            self.narrowed(cx);
+        }
+    }
+
+    pub fn set_which(&mut self, which: Which, cx: &mut Context<Self>) {
+        if self.which != which {
+            self.which = which;
+            self.narrowed(cx);
+        }
+    }
+
+    pub fn toggle_mine(&mut self, cx: &mut Context<Self>) {
+        self.mine = !self.mine;
+        self.narrowed(cx);
+    }
+
+    pub fn set_sort(&mut self, sort: ForgeSort, cx: &mut Context<Self>) {
+        if self.sort != sort {
+            self.sort = sort;
+            self.narrowed(cx);
+        }
+    }
+
+    /// The next page of the list, or the one before.
+    pub fn turn(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let to = match forward {
+            true if self.has_next() => self.page + 1,
+            false if self.page > 1 => self.page - 1,
+            _ => return,
+        };
+        self.page = to;
+        self.reload(cx);
+    }
+
+    // ---- one item ---------------------------------------------------------------
+
+    /// Open an item of the list beside it: its description is there already,
+    /// its comments are asked for.
+    pub fn open(&mut self, number: i64, cx: &mut Context<Self>) {
+        let Some(row) = self.rows().iter().find(|row| row.number == number).cloned() else { return };
+        self.opened = Some(Opened { row, comments: Vec::new(), next: Some(1), loading: false, failure: None });
+        self.drafting = false;
+        self.asking = false;
+        self.said = None;
+        self.read_comments(cx);
+        // Who a comment would be written as. Nothing is asked of the forge for it.
+        if let (Some(folder), None) = (self.folder, &self.me) {
+            let core = self.core.clone();
+            let asked = self.core.spawn(async move { core.forge_identity(folder).await });
+            cx.spawn(async move |this, cx| {
+                let me = asked.await.ok().flatten();
+                let _ = this.update(cx, |this, cx| {
+                    this.me = me;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn close_item(&mut self, cx: &mut Context<Self>) {
+        self.opened = None;
+        self.asking = false;
+        cx.notify();
+    }
+
+    /// Read the next page of the open item's comments.
+    pub fn read_comments(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), Some(opened)) = (self.folder, self.opened.as_mut()) else { return };
+        let (Some(page), false) = (opened.next, opened.loading) else { return };
+        opened.loading = true;
+        opened.failure = None;
+        let (core, kind, number) = (self.core.clone(), Self::kind_of(&opened.row), opened.row.number);
+        let read = self.core.spawn(async move { core.forge_comments(folder, kind, number, page).await });
+        cx.spawn(async move |this, cx| {
+            let read = read.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                let catalog = this.catalog.clone();
+                // Another item was opened while this one's were being read.
+                let Some(opened) = this.opened.as_mut().filter(|opened| opened.row.number == number && Self::kind_of(&opened.row) == kind) else { return };
+                opened.loading = false;
+                match read {
+                    Ok(page) => {
+                        opened.next = page.has_next.then_some(page.page + 1);
+                        for comment in page.comments {
+                            if !opened.comments.iter().any(|known| known.id == comment.id) {
+                                opened.comments.push(comment);
+                            }
+                        }
+                    }
+                    Err(failure) => opened.failure = Some(failure.words(&catalog).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Post what is in the box as a comment on the open item.
+    pub fn send_comment(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), Some(opened), false) = (self.folder, self.opened.as_ref(), self.busy) else { return };
+        let body = self.comment.read(cx).value().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        self.busy = true;
+        self.said = None;
+        let (core, kind, number, window) = (self.core.clone(), Self::kind_of(&opened.row), opened.row.number, self.window);
+        let posted = self.core.spawn(async move { core.forge_comment(folder, kind, number, body).await });
+        cx.spawn(async move |this, cx| {
+            let posted = posted.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.busy = false;
+                    match posted {
+                        Ok(comment) => {
+                            // What the forge stored is what is shown, not what was typed.
+                            if let Some(opened) = this.opened.as_mut().filter(|opened| opened.row.number == number) {
+                                opened.row.comments += 1;
+                                if !opened.comments.iter().any(|known| known.id == comment.id) {
+                                    opened.comments.push(comment);
+                                }
+                            }
+                            if let Some(row) = this.list.as_mut().and_then(|list| list.rows.iter_mut().find(|row| row.number == number)) {
+                                row.comments += 1;
+                            }
+                            this.comment.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
+                        Err(failure) => this.said = Some((failure.words(&this.catalog).into(), true)),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Ask whether the open item is really to be closed (or, closed, reopened).
+    pub fn ask_about_state(&mut self, cx: &mut Context<Self>) {
+        if self.opened.as_ref().is_some_and(|opened| opened.row.state != "merged") {
+            self.asking = true;
+            cx.notify();
+        }
+    }
+
+    pub fn leave_state(&mut self, cx: &mut Context<Self>) {
+        self.asking = false;
+        cx.notify();
+    }
+
+    /// Close the open item, or reopen it. It was asked about first.
+    pub fn change_state(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), Some(opened), true, false) = (self.folder, self.opened.as_ref(), self.asking, self.busy) else { return };
+        self.asking = false;
+        self.busy = true;
+        self.said = None;
+        let (core, kind, number, close) = (self.core.clone(), Self::kind_of(&opened.row), opened.row.number, opened.row.state == "open");
+        let changed = self.core.spawn(async move { core.forge_set_state(folder, kind, number, close).await });
+        cx.spawn(async move |this, cx| {
+            let changed = changed.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match changed {
+                    // The row the forge answers with is the one that is true.
+                    Ok(row) => {
+                        if let Some(opened) = this.opened.as_mut().filter(|opened| opened.row.number == number) {
+                            opened.row = row;
+                        }
+                        this.reload(cx);
+                    }
+                    Err(failure) => this.said = Some((failure.words(&this.catalog).into(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- a new issue ------------------------------------------------------------
+
+    pub fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.as_ref().is_none_or(|remote| !remote.supported) {
+            return;
+        }
+        self.title.update(cx, |state, cx| state.set_value("", window, cx));
+        self.body.update(cx, |state, cx| state.set_value("", window, cx));
+        self.drafting = true;
+        self.opened = None;
+        self.asking = false;
+        self.said = None;
+        cx.notify();
+    }
+
+    pub fn leave_draft(&mut self, cx: &mut Context<Self>) {
+        self.drafting = false;
+        self.said = None;
+        cx.notify();
+    }
+
+    /// Open the issue that was written, on the folder's repository.
+    pub fn create(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), true, false) = (self.folder, self.drafting, self.busy) else { return };
+        let title = self.title.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let body = Some(self.body.read(cx).value().trim().to_string()).filter(|body| !body.is_empty());
+        self.busy = true;
+        self.said = None;
+        let core = self.core.clone();
+        let made = self.core.spawn(async move { core.forge_new_issue(folder, title, body).await });
+        cx.spawn(async move |this, cx| {
+            let made = made.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match made {
+                    Ok(row) => {
+                        this.drafting = false;
+                        // It is shown where it is listed: among the issues that are open, from the first page.
+                        (this.tab, this.which, this.page) = (ForgeTab::Issues, Which::Open, 1);
+                        this.opened = Some(Opened { row, comments: Vec::new(), next: None, loading: false, failure: None });
+                        this.reload(cx);
+                    }
+                    Err(failure) => this.said = Some((failure.words(&this.catalog).into(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- drawing ------------------------------------------------------------------
+
+    fn state_chip(&self, row: &ForgeIssueRow, theme: &gpui_kit::component::Theme) -> Div {
+        let colour = match (row.state.as_str(), row.draft) {
+            ("merged", _) => theme.primary,
+            ("closed", _) => theme.danger,
+            (_, true) => theme.muted_foreground,
+            _ => theme.success,
+        };
+        div().flex_none().px_1().rounded_sm().border_1().border_color(colour).text_xs().text_color(colour).child(SharedString::from(self.catalog.t(state_label(row))))
+    }
+
+    fn render_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let rows = self.rows().iter().enumerate().map(|(index, row)| {
+            let number = row.number;
+            let chosen = self.opened.as_ref().is_some_and(|opened| opened.row.number == number && opened.row.is_pr == row.is_pr);
+            let labels = row.labels.iter().map(|label| {
+                let colour = label_colour(label.color.as_deref()).unwrap_or(muted);
+                div().flex_none().px_1().rounded_sm().border_1().border_color(colour).text_xs().text_color(colour).child(SharedString::from(label.name.clone()))
+            });
+            let mut below = vec![format!("#{number}")];
+            below.extend(row.author.clone());
+            below.extend(row.updated_at.as_deref().map(moment));
+            if row.comments > 0 {
+                below.push(self.catalog.tf("Forge.commentCount", &[("count", (row.comments.max(0) as usize).into())]));
+            }
+            v_flex()
+                .id(("forge-row", index))
+                .test_support()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(chosen, |row| row.bg(theme.accent))
+                .hover(|row| row.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, _, cx| this.open(number, cx)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(self.state_chip(row, theme))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().child(SharedString::from(row.title.clone())))
+                        .children(labels),
+                )
+                .child(div().w_full().truncate().text_xs().text_color(muted).child(SharedString::from(below.join(" · "))))
+        });
+        let nothing = self.rows().is_empty() && !self.loading && self.failure.is_none() && self.list.is_some();
+        let turning = h_flex()
+            .gap_2()
+            .items_center()
+            .text_xs()
+            .text_color(muted)
+            .child(div().id("forge-prev").test_support().child(
+                Button::new("forge-prev-button").ghost().xsmall().label(t("Forge.previousPage")).disabled(self.page <= 1 || self.loading).on_click(cx.listener(|this, _, _, cx| this.turn(false, cx))),
+            ))
+            .child(SharedString::from(self.page.to_string()))
+            .child(div().id("forge-next").test_support().child(
+                Button::new("forge-next-button").ghost().xsmall().label(t("Forge.nextPage")).disabled(!self.has_next() || self.loading).on_click(cx.listener(|this, _, _, cx| this.turn(true, cx))),
+            ))
+            .when(self.list.as_ref().is_some_and(|list| list.incomplete), |bar| bar.child(div().text_color(theme.warning).child(t("Forge.incompleteResults"))));
+        // The pages are turned from under the list, where they stay in sight however long it is.
+        let list = v_flex()
+            .id("forge-list")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_1()
+            .when(self.loading && self.list.is_none(), |list| list.child(div().text_xs().text_color(muted).child(t("Forge.commentsLoading"))))
+            .when(nothing, |list| list.child(div().text_xs().text_color(muted).child(t(if self.page > 1 { "Forge.emptyPage" } else { "Forge.empty" }))))
+            .children(rows);
+        v_flex().flex_1().min_w_0().h_full().gap_2().child(list).when(self.list.is_some(), |column| column.child(turning.flex_none()))
+    }
+
+    fn render_item(&self, opened: &Opened, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let row = &opened.row;
+        let (number, open, merged) = (row.number, row.state == "open", row.state == "merged");
+        let url = row.html_url.clone();
+        let head = h_flex()
+            .gap_2()
+            .items_center()
+            .child(self.state_chip(row, theme))
+            .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::BOLD).child(SharedString::from(format!("{} #{number}", row.title))))
+            .child(Button::new("forge-open-item").ghost().xsmall().label(t("Forge.openItem")).on_click(move |_, _, cx| cx.open_url(&url)))
+            .child(div().id("forge-item-close").test_support().child(Button::new("forge-item-close-button").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, cx| this.close_item(cx)))));
+        let mut by = Vec::new();
+        by.extend(row.author.clone());
+        by.extend(row.updated_at.as_deref().map(|at| self.catalog.tf("Forge.detailUpdated", &[("time", moment(at).into())])));
+        // Closing and reopening: asked about, because everyone watching the item sees it.
+        let state = match (self.asking, merged) {
+            (_, true) => None,
+            (false, _) => Some(
+                h_flex().child(div().id("forge-state-change").test_support().child(
+                    Button::new("forge-state-change-button")
+                        .outline()
+                        .xsmall()
+                        .label(t(if open { "Forge.closeItem" } else { "Forge.reopenItem" }))
+                        .tooltip(self.catalog.tf(if open { "Forge.closeItemHint" } else { "Forge.reopenItemHint" }, &[("number", (number.max(0) as usize).into())]))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.ask_about_state(cx))),
+                )),
+            ),
+            (true, _) => Some(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().text_xs().text_color(theme.danger).child(self.catalog.tf(if open { "Forge.closeConfirmBody" } else { "Forge.reopenConfirmBody" }, &[("title", row.title.as_str().into())])))
+                    .child(div().id("forge-state-confirm").test_support().child(
+                        Button::new("forge-state-confirm-button").danger().xsmall().label(t(if open { "Forge.closeItem" } else { "Forge.reopenItem" })).on_click(cx.listener(|this, _, _, cx| this.change_state(cx))),
+                    ))
+                    .child(Button::new("forge-state-leave").ghost().xsmall().label(t("Forge.cancel")).on_click(cx.listener(|this, _, _, cx| this.leave_state(cx)))),
+            ),
+        };
+        let body = match row.body.as_deref().map(str::trim).filter(|body| !body.is_empty()) {
+            Some(body) => div().w_full().text_sm().child(TextView::markdown("forge-item-body", body.to_string()).selectable(true)).into_any_element(),
+            None => div().text_xs().text_color(muted).child(t("Forge.detailNoBody")).into_any_element(),
+        };
+        let comments = opened.comments.iter().map(|comment| {
+            let mut by = vec![comment.author.clone().unwrap_or_else(|| self.catalog.t("Forge.commentUnknownAuthor"))];
+            by.extend(comment.created_at.as_deref().map(moment));
+            let text = match comment.body.trim().is_empty() {
+                true => div().text_xs().text_color(muted).child(t("Forge.commentEmptyBody")).into_any_element(),
+                false => div().w_full().text_sm().child(TextView::markdown(SharedString::from(format!("forge-comment-{}", comment.id)), comment.body.clone()).selectable(true)).into_any_element(),
+            };
+            v_flex().w_full().p_2().gap_1().rounded_md().border_1().border_color(theme.border).child(div().text_xs().text_color(muted).child(SharedString::from(by.join(" · ")))).child(text)
+        });
+        let nothing_said = opened.comments.is_empty() && !opened.loading && opened.failure.is_none();
+        let write = v_flex()
+            .gap_1()
+            .children(self.me.as_deref().map(|me| div().text_xs().text_color(muted).child(self.catalog.tf("Forge.commentAs", &[("name", me.into())]))))
+            .child(div().id("forge-comment").test_support().child(Textarea::new(&self.comment)))
+            .child(h_flex().child(div().id("forge-comment-send").test_support().child(
+                Button::new("forge-comment-send-button")
+                    .primary()
+                    .small()
+                    .label(t(if self.busy { "Forge.commentSubmitting" } else { "Forge.commentSubmit" }))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.send_comment(cx))),
+            )));
+        // What is said of the item scrolls; what it is, and the box to answer in, stay in sight.
+        let thread = v_flex()
+            .id("forge-thread")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_2()
+            .child(body)
+            .child(div().pt_2().text_xs().text_color(muted).child(t("Forge.comments")))
+            .when(nothing_said, |item| item.child(div().text_xs().text_color(muted).child(t("Forge.commentsEmpty"))))
+            .children(comments)
+            .when(opened.loading, |item| item.child(div().text_xs().text_color(muted).child(t("Forge.commentsLoading"))))
+            .children(opened.failure.clone().map(|why| div().text_xs().text_color(theme.danger).child(why)));
+        let more = (opened.next.is_some() && !opened.loading && !opened.comments.is_empty()).then(|| {
+            h_flex().flex_none().child(div().id("forge-comments-more").test_support().child(
+                Button::new("forge-comments-more-button").ghost().xsmall().label(t("Forge.commentsMore")).on_click(cx.listener(|this, _, _, cx| this.read_comments(cx))),
+            ))
+        });
+        v_flex()
+            .id("forge-item")
+            .test_support()
+            .flex_none()
+            .w(px(560.))
+            .h_full()
+            .pl_3()
+            .gap_2()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(head)
+            .child(div().text_xs().text_color(muted).child(SharedString::from(by.join(" · "))))
+            .children(state)
+            .child(thread)
+            .children(more)
+            .child(write.flex_none())
+    }
+
+    fn render_draft(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let repo = self.remote.as_ref().map(|remote| remote.owner_repo.clone()).unwrap_or_default();
+        v_flex()
+            .flex_none()
+            .w(px(560.))
+            .h_full()
+            .pl_3()
+            .gap_2()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("Forge.newIssueTitle")))
+            .child(div().text_xs().text_color(muted).child(self.catalog.tf("Forge.newIssueDescription", &[("repo", repo.as_str().into())])))
+            .child(div().text_xs().text_color(muted).child(t("Forge.newIssueTitleLabel")))
+            .child(div().id("forge-issue-title").test_support().child(Input::new(&self.title).small()))
+            .child(div().text_xs().text_color(muted).child(t("Forge.newIssueBodyLabel")))
+            .child(div().id("forge-issue-body").test_support().child(Textarea::new(&self.body)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().id("forge-issue-create").test_support().child(
+                        Button::new("forge-issue-create-button")
+                            .primary()
+                            .small()
+                            .label(t(if self.busy { "Forge.newIssueCreating" } else { "Forge.newIssueSubmit" }))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+                    ))
+                    .child(div().id("forge-issue-cancel").test_support().child(
+                        Button::new("forge-issue-cancel-button").ghost().small().label(t("Forge.cancel")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.leave_draft(cx))),
+                    )),
+            )
+    }
+}
+
+impl Render for ForgeView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let supported = self.remote.as_ref().is_some_and(|remote| remote.supported);
+        let folders = self.folders.iter().enumerate().map(|(index, (id, name))| {
+            let (id, chosen) = (*id, self.folder == Some(*id));
+            div().id(("forge-folder", index)).test_support().child(
+                Button::new(("forge-folder-button", index))
+                    .xsmall()
+                    .selected(chosen)
+                    .when(chosen, |button| button.outline())
+                    .when(!chosen, |button| button.ghost())
+                    .label(name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_folder(id, cx))),
+            )
+        });
+        let head = h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().flex_none().text_sm().font_weight(FontWeight::BOLD).child(t("Forge.title")))
+            .child(h_flex().flex_1().min_w_0().flex_wrap().gap_1().children(folders))
+            .when(supported, |head| {
+                head.child(div().id("forge-new").test_support().child(
+                    Button::new("forge-new-button").outline().xsmall().label(t("Forge.newIssue")).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.draft(window, cx))),
+                ))
+            })
+            .child(div().id("forge-refresh").test_support().child(
+                Button::new("forge-refresh-button").ghost().xsmall().label(t("Forge.refresh")).disabled(self.loading).on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+            ))
+            .child(div().id("forge-close").test_support().child(Button::new("forge-close-button").ghost().xsmall().label("✕").on_click(cx.listener(|_, _, _, cx| cx.emit(ForgeEvent::Closed)))));
+
+        // Which repository it is, or why there is none to show.
+        let about: AnyElement = match (&self.remote, self.looked, self.folder) {
+            (_, _, None) => div().text_sm().text_color(muted).child(t("Forge.pickFolder")).into_any_element(),
+            (_, false, _) => div().text_xs().text_color(muted).child(t("Forge.commentsLoading")).into_any_element(),
+            (None, true, _) if self.failure.is_none() => div().text_sm().text_color(muted).child(t("Forge.noRemote")).into_any_element(),
+            (None, true, _) => div().into_any_element(),
+            (Some(remote), true, _) if !remote.supported => {
+                div().text_sm().text_color(muted).child(self.catalog.tf("Forge.errors.unsupportedHost", &[("host", remote.server_host.as_str().into())])).into_any_element()
+            }
+            (Some(remote), true, _) => {
+                let url = remote.remote_url.trim_end_matches(".git").to_string();
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().font_family(cx.theme().mono_font_family.clone()).child(SharedString::from(remote.owner_repo.clone())))
+                    .child(SharedString::from(format!("{} · {}", remote.provider.display_name(), remote.server_host)))
+                    .when(url.starts_with("http"), |about| about.child(Button::new("forge-open-repo").ghost().xsmall().label(t("Forge.openRepo")).on_click(move |_, _, cx| cx.open_url(&url))))
+                    .into_any_element()
+            }
+        };
+
+        // The tabs, each with how many it holds where the forge says.
+        let changes = match self.remote.as_ref().map(|remote| remote.provider) {
+            Some(ForgeProvider::GitLab) => "Forge.tabMrs",
+            _ => "Forge.tabPrs",
+        };
+        let (here, there) = self.counts();
+        let tabs = [(ForgeTab::Issues, "Forge.tabIssues", "forge-tab-issues"), (ForgeTab::Prs, changes, "forge-tab-prs")].map(|(tab, label, id)| {
+            let chosen = self.tab == tab;
+            let count = if chosen { here } else { there };
+            let label: SharedString = match count {
+                Some(count) => format!("{} {count}", self.catalog.t(label)).into(),
+                None => t(label),
+            };
+            div().id(id).test_support().child(
+                Button::new(SharedString::from(format!("{id}-button")))
+                    .small()
+                    .selected(chosen)
+                    .when(chosen, |button| button.outline())
+                    .when(!chosen, |button| button.ghost())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx))),
+            )
+        });
+        let states = Which::ALL.map(|which| {
+            let chosen = self.which == which;
+            div().id(SharedString::from(format!("forge-state-{}", which.key()))).test_support().child(
+                Button::new(SharedString::from(format!("forge-state-button-{}", which.key())))
+                    .xsmall()
+                    .selected(chosen)
+                    .when(chosen, |button| button.outline())
+                    .when(!chosen, |button| button.ghost())
+                    .label(t(which.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_which(which, cx))),
+            )
+        });
+        let view = cx.entity().downgrade();
+        let sort_now = SORTS.iter().find(|(sort, _)| *sort == self.sort).map_or("Forge.sortBy", |(_, label)| label);
+        let (sorts, current): (Vec<(ForgeSort, SharedString)>, ForgeSort) = (SORTS.iter().map(|(sort, label)| (*sort, t(label))).collect(), self.sort);
+        let sort = Button::new("forge-sort-button").ghost().xsmall().label(format!("{}: {}", self.catalog.t("Forge.sortBy"), self.catalog.t(sort_now))).dropdown_menu(move |mut menu, _, _| {
+            for (sort, label) in &sorts {
+                let (view, sort) = (view.clone(), *sort);
+                menu = menu.item(PopupMenuItem::new(label.clone()).checked(sort == current).on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.set_sort(sort, cx));
+                }));
+            }
+            menu
+        });
+        let filters = h_flex()
+            .gap_2()
+            .items_center()
+            .children(tabs)
+            .child(div().w_2())
+            .children(states)
+            .child(div().id("forge-mine").test_support().child(
+                Button::new("forge-mine-button")
+                    .xsmall()
+                    .selected(self.mine)
+                    .when(self.mine, |button| button.outline())
+                    .when(!self.mine, |button| button.ghost())
+                    .label(t("Forge.assignedMe"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mine(cx))),
+            ))
+            .child(div().id("forge-search").test_support().flex_1().min_w_0().child(Input::new(&self.search).small()))
+            .child(sort);
+
+        // What went wrong, and for a host without an account, the way to add one.
+        let failure = self.failure.as_ref().map(|failure| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().id("forge-failure").test_support().flex_1().min_w_0().text_sm().text_color(danger).child(SharedString::from(failure.words(&self.catalog))))
+                .when(failure.wants_account(), |row| {
+                    row.child(div().id("forge-add-account").test_support().child(
+                        Button::new("forge-add-account-button").outline().small().label(t("Forge.addAccount")).on_click(cx.listener(|_, _, _, cx| cx.emit(ForgeEvent::Accounts))),
+                    ))
+                })
+        });
+        let said = self.said.clone().map(|(said, failed)| div().text_xs().text_color(if failed { danger } else { cx.theme().success }).child(said));
+        let beside: Option<AnyElement> = match (&self.opened, self.drafting) {
+            (_, true) => Some(self.render_draft(cx).into_any_element()),
+            (Some(opened), _) => Some(self.render_item(opened, cx).into_any_element()),
+            _ => None,
+        };
+        let list = supported.then(|| self.render_rows(cx).into_any_element());
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_3()
+            .child(head)
+            .child(about)
+            .when(supported, |page| page.child(filters))
+            .children(failure)
+            .children(said)
+            .child(h_flex().flex_1().min_h_0().w_full().items_stretch().gap_3().children(list).children(beside))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use codeg_lib::forge::ForgeIssueRow;
+
+    use super::{label_colour, moment, state_label, Failure, Which, NO_ACCOUNT, SORTS};
+
+    fn row(state: &str, draft: bool) -> ForgeIssueRow {
+        ForgeIssueRow {
+            number: 1,
+            title: "t".into(),
+            body: None,
+            state: state.into(),
+            draft,
+            labels: Vec::new(),
+            author: None,
+            author_avatar: None,
+            updated_at: None,
+            html_url: String::new(),
+            is_pr: true,
+            comments: 0,
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_said_in_the_pages_language_where_the_catalog_has_the_words() {
+        let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
+        let params: BTreeMap<String, String> = [("host", "git.example.com"), ("provider", "Gitea")].map(|(name, value)| (name.to_string(), value.to_string())).into();
+        let missing = Failure { said: "no account configured for git.example.com".into(), key: Some(NO_ACCOUNT.into()), params };
+        let words = missing.words(&catalog);
+        assert!(words.contains("git.example.com") && words.contains("Gitea") && words.contains("版本控制"), "{words}");
+        assert!(missing.wants_account());
+        // An entry the catalog does not have, or none named: the core's own words.
+        let other = Failure { said: "rate limited".into(), key: Some("Forge.errors.noSuchEntry".into()), params: BTreeMap::new() };
+        assert_eq!(other.words(&catalog), "rate limited");
+        assert_eq!(Failure::plainly("x").words(&catalog), "x");
+        assert!(!other.wants_account() && !Failure::plainly("x").wants_account());
+    }
+
+    #[test]
+    fn an_items_state_and_a_labels_colour() {
+        assert_eq!(state_label(&row("open", false)), "Forge.stateOpen");
+        assert_eq!(state_label(&row("open", true)), "Forge.stateDraft");
+        assert_eq!(state_label(&row("closed", true)), "Forge.stateClosed");
+        assert_eq!(state_label(&row("merged", false)), "Forge.stateMerged");
+        assert!(label_colour(Some("#d73a4a")).is_some() && label_colour(Some("d73a4a")).is_some());
+        for not_one in [None, Some(""), Some("#fff"), Some("#gggggg"), Some("red")] {
+            assert!(label_colour(not_one).is_none(), "{not_one:?}");
+        }
+        assert_eq!(moment("not a time"), "not a time");
+        assert_eq!(moment("2026-09-01T00:00:00Z").len(), "2026-09-01 00:00".len());
+    }
+
+    #[test]
+    fn the_words_for_the_filters_are_there() {
+        let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
+        for which in Which::ALL {
+            assert!(catalog.has(which.label()), "{which:?}");
+        }
+        for (_, label) in SORTS {
+            assert!(catalog.has(label), "{label}");
+        }
+        assert_eq!(Which::ALL.map(Which::key), ["open", "closed", "all"]);
+    }
+}

@@ -1,0 +1,493 @@
+//! The repository panel, in a whole window, against a forge of the test's
+//! own: a Gitea that keeps one repository (`acme/app`) in memory, knows one
+//! token, and remembers what it was asked.
+//!
+//! A folder whose host no stored account says anything about is not a forge
+//! the panel knows; a folder on a forge it knows by name, with no account
+//! for it, is told so in the catalog's words, offered the way to add one,
+//! and nothing is asked of that forge. With an account: the open issues are
+//! listed with how many there are and how many pull requests there are
+//! beside them; the list is narrowed by state, by a search, to what is
+//! assigned to the account, and turned a page at a time; an item is opened
+//! with its comments, a comment is posted as the forge stored it, the item
+//! is closed and reopened (asked about first) and shows what the forge
+//! answered; a new issue is opened and shown.
+
+mod common;
+
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use codeg_lib::db::service::folder_service;
+use codeg_lib::forge::{ForgeProvider, ForgeTab};
+use codeg_native::accounts::Kind as AccountKind;
+use codeg_native::core::Core;
+use codeg_native::forge::Which;
+use codeg_native::ui::{Booted, Launch, Section, Shell};
+use common::Sandbox;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
+
+fn until(cx: &mut TestAppContext, shell: &Entity<Shell>, what: &str, done: impl Fn(&Shell, &gpui_kit::App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        if shell.update(cx, |shell, cx| done(shell, cx)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "waiting for {what}: still not there after ten seconds");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn open_shell(cx: &mut TestAppContext, sandbox: &Sandbox, runtime: &tokio::runtime::Runtime, booted: &Booted) -> (AnyWindowHandle, Entity<Shell>) {
+    let launch = Launch { data_dir: sandbox.data.clone(), ..Default::default() };
+    let (runtime, slot) = (runtime.handle().clone(), booted.clone());
+    cx.update(|cx| {
+        let bounds = Bounds { origin: Point::default(), size: size(px(1400.), px(900.)) };
+        gpui_kit::open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            cx,
+            move |window, cx| cx.new(|cx| Shell::new(launch, runtime, slot, window, cx)),
+        )
+        .expect("open the test window")
+    })
+}
+
+/// An issue or a pull request, as the stand-in keeps it.
+#[derive(Clone)]
+struct Item {
+    number: i64,
+    title: String,
+    body: String,
+    open: bool,
+    /// For a pull request: whether it was merged, and whether it is a draft.
+    pull: Option<(bool, bool)>,
+    assignee: Option<&'static str>,
+    comments: Vec<(i64, String, String)>,
+}
+
+impl Item {
+    fn json(&self) -> serde_json::Value {
+        let mut json = serde_json::json!({
+            "number": self.number,
+            "title": self.title,
+            "body": self.body,
+            "state": if self.open { "open" } else { "closed" },
+            "comments": self.comments.len(),
+            "updated_at": "2026-09-01T08:30:00Z",
+            "html_url": format!("http://forge.invalid/acme/app/issues/{}", self.number),
+            "user": { "login": "alice" },
+            "labels": [{ "id": 3, "name": "bug", "color": "d73a4a" }],
+        });
+        if let Some((merged, draft)) = self.pull {
+            json["pull_request"] = serde_json::json!({ "merged": merged, "draft": draft });
+            // What `/pulls/{n}` answers with has these at the top.
+            json["merged"] = merged.into();
+            json["draft"] = draft.into();
+        }
+        json
+    }
+}
+
+fn comment_json(number: i64, (id, author, body): &(i64, String, String)) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "body": body,
+        "created_at": "2026-09-02T10:00:00Z",
+        "updated_at": "2026-09-02T10:00:00Z",
+        "html_url": format!("http://forge.invalid/acme/app/issues/{number}#issuecomment-{id}"),
+        "user": { "login": author },
+    })
+}
+
+#[derive(Default)]
+struct Kept {
+    items: Vec<Item>,
+    next_comment: i64,
+    /// Every request that came with the token, as its first line.
+    asked: Vec<String>,
+    /// Requests that came without it.
+    refused: usize,
+}
+
+/// A Gitea of the test's own. Returns its address.
+fn stand_in(kept: Arc<Mutex<Kept>>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut piece = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                match stream.read(&mut piece) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&piece[..read]),
+                    _ => break request.len(),
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..head_end.min(request.len())]).to_string();
+            let length: usize = head.lines().find_map(|line| line.to_lowercase().strip_prefix("content-length:").and_then(|length| length.trim().parse().ok())).unwrap_or(0);
+            while request.len() < head_end + length {
+                match stream.read(&mut piece) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&piece[..read]),
+                    _ => break,
+                }
+            }
+            let body: serde_json::Value = serde_json::from_slice(&request[head_end.min(request.len())..]).unwrap_or(serde_json::Value::Null);
+            let first = head.lines().next().unwrap_or_default().to_string();
+            let mut words = first.split_whitespace();
+            let (method, target) = (words.next().unwrap_or_default().to_string(), words.next().unwrap_or_default().to_string());
+            let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+            let query: HashMap<String, String> = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(name, value)| (name.to_string(), value.replace("%20", " ").replace('+', " "))).collect();
+            let mut kept = kept.lock().unwrap();
+            let (status, extra, answer): (&str, String, serde_json::Value) = if !head.to_lowercase().contains("authorization: token good-token") {
+                kept.refused += 1;
+                ("401 Unauthorized", String::new(), serde_json::json!({ "message": "token is required" }))
+            } else {
+                kept.asked.push(format!("{method} {target}"));
+                let rest = path.strip_prefix("/api/v1/").unwrap_or_default();
+                let parts: Vec<&str> = rest.split('/').collect();
+                match (method.as_str(), parts.as_slice()) {
+                    ("GET", ["user"]) => ("200 OK", String::new(), serde_json::json!({ "login": "tester", "avatar_url": null })),
+                    ("GET", ["repos", "acme", "app", "issues"]) => {
+                        let pulls = query.get("type").map(String::as_str) == Some("pulls");
+                        let state = query.get("state").map(String::as_str).unwrap_or("open");
+                        let found: Vec<&Item> = kept
+                            .items
+                            .iter()
+                            .filter(|item| item.pull.is_some() == pulls)
+                            .filter(|item| match state {
+                                "open" => item.open,
+                                "closed" => !item.open,
+                                _ => true,
+                            })
+                            .filter(|item| query.get("q").is_none_or(|text| item.title.contains(text.as_str())))
+                            .filter(|item| query.get("assigned_by").is_none_or(|who| item.assignee == Some(who.as_str())))
+                            .collect();
+                        let page: usize = query.get("page").and_then(|page| page.parse().ok()).unwrap_or(1);
+                        let limit: usize = query.get("limit").and_then(|limit| limit.parse().ok()).unwrap_or(20);
+                        let mut extra = format!("x-total-count: {}\r\n", found.len());
+                        if found.len() > page * limit {
+                            extra.push_str(&format!("link: </api/v1/repos/acme/app/issues?page={}>; rel=\"next\"\r\n", page + 1));
+                        }
+                        let rows: Vec<serde_json::Value> = found.into_iter().skip((page - 1) * limit).take(limit).map(Item::json).collect();
+                        ("200 OK", extra, rows.into())
+                    }
+                    ("POST", ["repos", "acme", "app", "issues"]) => {
+                        let number = kept.items.iter().map(|item| item.number).max().unwrap_or(0) + 1;
+                        let item = Item {
+                            number,
+                            title: body["title"].as_str().unwrap_or_default().to_string(),
+                            body: body["body"].as_str().unwrap_or_default().to_string(),
+                            open: true,
+                            pull: None,
+                            assignee: None,
+                            comments: Vec::new(),
+                        };
+                        kept.items.push(item.clone());
+                        ("201 Created", String::new(), item.json())
+                    }
+                    ("GET", ["repos", "acme", "app", "issues", number, "comments"]) => {
+                        let number: i64 = number.parse().unwrap_or(0);
+                        match kept.items.iter().find(|item| item.number == number) {
+                            Some(item) => ("200 OK", String::new(), item.comments.iter().map(|comment| comment_json(number, comment)).collect::<Vec<_>>().into()),
+                            None => ("404 Not Found", String::new(), serde_json::json!({ "message": "not found" })),
+                        }
+                    }
+                    ("POST", ["repos", "acme", "app", "issues", number, "comments"]) => {
+                        let number: i64 = number.parse().unwrap_or(0);
+                        kept.next_comment += 1;
+                        // What is stored is not quite what was sent: the forge trims it.
+                        let comment = (1000 + kept.next_comment, "tester".to_string(), body["body"].as_str().unwrap_or_default().trim().to_string());
+                        match kept.items.iter_mut().find(|item| item.number == number) {
+                            Some(item) => {
+                                item.comments.push(comment.clone());
+                                ("201 Created", String::new(), comment_json(number, &comment))
+                            }
+                            None => ("404 Not Found", String::new(), serde_json::json!({ "message": "not found" })),
+                        }
+                    }
+                    ("PATCH", ["repos", "acme", "app", "issues" | "pulls", number]) => {
+                        let number: i64 = number.parse().unwrap_or(0);
+                        match kept.items.iter_mut().find(|item| item.number == number) {
+                            Some(item) => {
+                                item.open = body["state"].as_str() == Some("open");
+                                ("200 OK", String::new(), item.json())
+                            }
+                            None => ("404 Not Found", String::new(), serde_json::json!({ "message": "not found" })),
+                        }
+                    }
+                    _ => ("404 Not Found", String::new(), serde_json::json!({ "message": "not found" })),
+                }
+            };
+            drop(kept);
+            let answer = answer.to_string();
+            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+        }
+    });
+    address
+}
+
+/// A repository in `at` whose `origin` is `remote`.
+fn repository(at: &std::path::Path, remote: &str) {
+    std::fs::create_dir_all(at).unwrap();
+    for args in [vec!["init", "-q"], vec!["remote", "add", "origin", remote]] {
+        let done = std::process::Command::new("git").arg("-C").arg(at).args(&args).output().unwrap();
+        assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+}
+
+#[gpui_kit::test]
+fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &mut TestAppContext) {
+    // SAFETY: the only test in this process, and nothing has started yet.
+    let sandbox = unsafe { Sandbox::enter() };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+
+    // The forge: twenty-three open issues (one of them the account's), one closed, and three pull requests.
+    let kept = Arc::new(Mutex::new(Kept::default()));
+    {
+        let mut kept = kept.lock().unwrap();
+        for number in 1..=24 {
+            let comments = if number == 7 { (1..=23).map(|at| (at, "alice".to_string(), format!("note {at}"))).collect() } else { Vec::new() };
+            kept.items.push(Item {
+                number,
+                title: if number == 7 { "Crash when the folder is empty".into() } else { format!("issue {number}") },
+                body: if number == 7 { "It **crashes**.\n\n- open an empty folder".into() } else { String::new() },
+                open: number != 24,
+                pull: None,
+                assignee: (number == 3).then_some("tester"),
+                comments,
+            });
+        }
+        for (number, open, merged, draft) in [(31, true, false, false), (32, true, false, true), (33, false, true, false)] {
+            kept.items.push(Item { number, title: format!("change {number}"), body: String::new(), open, pull: Some((merged, draft)), assignee: None, comments: Vec::new() });
+        }
+    }
+    let address = stand_in(kept.clone());
+    let asked = |what: &str| kept.lock().unwrap().asked.iter().filter(|line| line.contains(what)).count();
+
+    // Two folders: one on that forge, one on a forge known by its name.
+    let (own, named) = (sandbox.workspace.join("app"), sandbox.workspace.join("elsewhere"));
+    repository(&own, &format!("{address}/acme/app.git"));
+    repository(&named, "https://github.com/acme/elsewhere.git");
+
+    let booted = Booted::default();
+    let (window, shell) = open_shell(cx, &sandbox, &runtime, &booted);
+    until(cx, &shell, "the shell to start", |shell, _| shell.is_started());
+    let core: Arc<Core> = booted.lock().unwrap().clone().expect("the core is up");
+    let (own_id, named_id) = runtime.block_on(async {
+        let own = folder_service::add_folder(&core.state.db.conn, own.to_str().unwrap()).await.unwrap().id;
+        (own, folder_service::add_folder(&core.state.db.conn, named.to_str().unwrap()).await.unwrap().id)
+    });
+    shell.update(cx, |shell, cx| shell.open_folder(own.clone(), cx));
+    shell.update(cx, |shell, cx| shell.open_folder(named.clone(), cx));
+    until(cx, &shell, "the folders", |shell, _| shell.has_folder(own_id) && shell.has_folder(named_id));
+    // Opening a folder said so, over the foot of the sidebar; what is said
+    // slides in past the buttons there. They are pressed once it has gone.
+    let wait_out_what_was_said = |cx: &mut TestAppContext| {
+        for _ in 0..120 {
+            cx.executor().advance_clock(Duration::from_millis(60));
+            cx.run_until_parked();
+        }
+    };
+    wait_out_what_was_said(cx);
+
+    let press = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let click = |cx: &mut TestAppContext, id: (&'static str, usize)| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    let type_into = |cx: &mut TestAppContext, id: &'static str, text: &str, enter: bool| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.press("ctrl-a", cx);
+            match text.is_empty() {
+                true => window.press("backspace", cx),
+                false => window.input(text, cx),
+            }
+            if enter {
+                window.press("enter", cx);
+            }
+        })
+        .unwrap();
+    };
+
+    // Nothing is asked of any forge before the panel is shown.
+    assert_eq!((shell.update(cx, |shell, _| shell.page_name()), kept.lock().unwrap().asked.len()), ("conversations", 0));
+    press(cx, "forge-toggle");
+    until(cx, &shell, "the panel", |shell, _| shell.forge_page().is_some());
+    let forge = shell.update(cx, |shell, _| shell.forge_page()).unwrap();
+    until(cx, &shell, "the folder's remote", |_, cx| forge.read(cx).is_settled());
+    let folders: Vec<i32> = [own_id, named_id].into();
+    let at = |folder: i32| folders.iter().position(|id| *id == folder).unwrap();
+    assert_eq!(shell.update(cx, |shell, _| shell.page_name()), "forge");
+
+    // A host nothing is known of: no stored account says which forge it is.
+    forge.update(cx, |forge, cx| forge.choose_folder(own_id, cx));
+    until(cx, &shell, "the unknown host", |_, cx| forge.read(cx).is_settled() && forge.read(cx).remote().is_some());
+    forge.update(cx, |forge, _| {
+        let remote = forge.remote().unwrap();
+        assert_eq!((remote.server_host.as_str(), remote.owner_repo.as_str(), remote.supported), ("127.0.0.1", "acme/app", false));
+        assert!(forge.rows().is_empty() && forge.failure().is_none());
+    });
+    // A forge known by its name, with no account for it: said in the page's
+    // words, with the way to add one. Nothing was asked of it (there is nothing to ask it with).
+    click(cx, ("forge-folder", at(named_id)));
+    until(cx, &shell, "the refusal for want of an account", |_, cx| forge.read(cx).is_settled() && forge.read(cx).failure().is_some());
+    forge.update(cx, |forge, _| {
+        let remote = forge.remote().unwrap();
+        assert_eq!((remote.server_host.as_str(), remote.provider, remote.supported), ("github.com", ForgeProvider::GitHub, true));
+        let failure = forge.failure().unwrap();
+        assert!(failure.wants_account(), "{failure:?}");
+    });
+    press(cx, "forge-add-account");
+    until(cx, &shell, "the accounts' part of the settings", |shell, _| shell.page_name() == "settings" && shell.settings_section() == Section::VersionControl);
+
+    // An account on the test's forge: now the host is a Gitea, and its items are read.
+    runtime.block_on(core.add_account(AccountKind::Gitea, address.clone(), String::new(), "good-token".into())).unwrap();
+    press(cx, "forge-toggle");
+    until(cx, &shell, "the panel again", |shell, _| shell.forge_page().is_some());
+    let forge = shell.update(cx, |shell, _| shell.forge_page()).unwrap();
+    forge.update(cx, |forge, cx| forge.choose_folder(own_id, cx));
+    until(cx, &shell, "the issues", |_, cx| forge.read(cx).is_settled() && !forge.read(cx).rows().is_empty());
+    forge.update(cx, |forge, _| {
+        let remote = forge.remote().unwrap();
+        assert_eq!((remote.provider, remote.supported), (ForgeProvider::Gitea, true));
+        assert_eq!((forge.tab(), forge.page(), forge.rows().len(), forge.has_next()), (ForgeTab::Issues, 1, 20, true));
+        // How many open issues there are, and how many open pull requests beside them.
+        assert_eq!(forge.counts(), (Some(23), Some(2)));
+        let first = &forge.rows()[0];
+        assert_eq!((first.number, first.title.as_str(), first.state.as_str(), first.is_pr, first.author.as_deref()), (1, "issue 1", "open", false, Some("alice")));
+        assert_eq!(first.labels.iter().map(|label| label.name.as_str()).collect::<Vec<_>>(), ["bug"]);
+    });
+
+    // Turned a page, and back.
+    press(cx, "forge-next");
+    until(cx, &shell, "the second page", |_, cx| forge.read(cx).is_settled() && forge.read(cx).page() == 2 && forge.read(cx).rows().len() == 3);
+    assert!(!forge.update(cx, |forge, _| forge.has_next()));
+    press(cx, "forge-prev");
+    until(cx, &shell, "the first page again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).page() == 1 && forge.read(cx).rows().len() == 20);
+
+    // Narrowed: the closed ones, what is assigned to the account, a search (asked for on Enter).
+    press(cx, "forge-state-closed");
+    until(cx, &shell, "the closed issue", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 1);
+    assert_eq!(forge.update(cx, |forge, _| (forge.rows()[0].number, forge.rows()[0].state.clone(), forge.counts())), (24, "closed".to_string(), (Some(1), Some(1))));
+    press(cx, "forge-state-open");
+    press(cx, "forge-mine");
+    until(cx, &shell, "what is the account's", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 1);
+    assert_eq!(forge.update(cx, |forge, _| forge.rows()[0].number), 3);
+    assert!(asked("assigned_by=tester") >= 1, "the forge was asked by the account's own name");
+    press(cx, "forge-mine");
+    until(cx, &shell, "all of them again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 20);
+    let before = asked("q=");
+    type_into(cx, "forge-search", "Crash", false);
+    cx.run_until_parked();
+    assert_eq!(asked("q="), before, "typing asks nothing");
+    type_into(cx, "forge-search", "Crash", true);
+    until(cx, &shell, "what the search finds", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 1);
+    assert_eq!(forge.update(cx, |forge, _| (forge.rows()[0].number, forge.counts().0)), (7, Some(1)));
+
+    // Opened beside the list: its comments come a page at a time.
+    click(cx, ("forge-row", 0));
+    until(cx, &shell, "the item's comments", |_, cx| forge.read(cx).is_settled() && !forge.read(cx).comments().is_empty());
+    forge.update(cx, |forge, _| {
+        let opened = forge.opened().unwrap();
+        assert_eq!((opened.number, opened.comments, opened.body.as_deref().is_some_and(|body| body.contains("**crashes**"))), (7, 23, true));
+        assert_eq!((forge.comments().len(), forge.more_comments_wait(), forge.me()), (20, true, Some("tester")));
+        assert_eq!(forge.comments()[0].body, "note 1");
+    });
+    press(cx, "forge-comments-more");
+    until(cx, &shell, "the rest of the comments", |_, cx| forge.read(cx).is_settled() && forge.read(cx).comments().len() == 23);
+    assert!(!forge.update(cx, |forge, _| forge.more_comments_wait()));
+
+    // A comment: what is shown is what the forge stored (it trims), under the account's name.
+    type_into(cx, "forge-comment", "  I can reproduce it.  ", false);
+    press(cx, "forge-comment-send");
+    until(cx, &shell, "the comment", |_, cx| forge.read(cx).is_settled() && forge.read(cx).comments().len() == 24);
+    forge.update(cx, |forge, _| {
+        let last = forge.comments().last().unwrap();
+        assert_eq!((last.body.as_str(), last.author.as_deref()), ("I can reproduce it.", Some("tester")));
+        assert_eq!((forge.opened().unwrap().comments, forge.rows()[0].comments, forge.said()), (24, 24, None));
+    });
+    assert_eq!(kept.lock().unwrap().items.iter().find(|item| item.number == 7).unwrap().comments.len(), 24);
+    // Nothing in the box: nothing is posted.
+    let before = asked("POST ");
+    press(cx, "forge-comment-send");
+    cx.run_until_parked();
+    assert_eq!(asked("POST "), before);
+
+    // Closed: asked about first; then the row is what the forge answered, and the open ones no longer list it.
+    press(cx, "forge-state-change");
+    assert!(forge.update(cx, |forge, _| forge.asks_about_state()));
+    cx.run_until_parked();
+    assert_eq!(asked("PATCH "), 0, "asking changes nothing");
+    press(cx, "forge-state-confirm");
+    until(cx, &shell, "the item to be closed", |_, cx| forge.read(cx).is_settled() && forge.read(cx).opened().is_some_and(|opened| opened.state == "closed"));
+    until(cx, &shell, "the list without it", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().is_empty());
+    assert!(!kept.lock().unwrap().items.iter().find(|item| item.number == 7).unwrap().open);
+    // Reopened from where it still is, beside the list.
+    press(cx, "forge-state-change");
+    press(cx, "forge-state-confirm");
+    until(cx, &shell, "the item to be open again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).opened().is_some_and(|opened| opened.state == "open") && forge.read(cx).rows().len() == 1);
+    assert_eq!(asked("PATCH /api/v1/repos/acme/app/issues/7"), 2);
+    press(cx, "forge-item-close");
+    assert!(forge.update(cx, |forge, _| forge.opened().is_none()));
+    type_into(cx, "forge-search", "", true);
+    until(cx, &shell, "the whole list", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 20);
+
+    // The pull requests: open and draft; with the closed ones, the merged one says it was merged.
+    press(cx, "forge-tab-prs");
+    until(cx, &shell, "the pull requests", |_, cx| forge.read(cx).is_settled() && forge.read(cx).tab() == ForgeTab::Prs && forge.read(cx).rows().len() == 2);
+    forge.update(cx, |forge, _| {
+        assert_eq!(forge.rows().iter().map(|row| (row.number, row.is_pr, row.draft)).collect::<Vec<_>>(), [(31, true, false), (32, true, true)]);
+        assert_eq!(forge.counts(), (Some(2), Some(23)));
+    });
+    forge.update(cx, |forge, cx| forge.set_which(Which::All, cx));
+    until(cx, &shell, "all the pull requests", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 3);
+    assert_eq!(forge.update(cx, |forge, _| forge.rows()[2].state.clone()), "merged");
+    // A merged one is neither closed nor reopened from here.
+    click(cx, ("forge-row", 2));
+    until(cx, &shell, "the merged one", |_, cx| forge.read(cx).is_settled() && forge.read(cx).opened().is_some());
+    forge.update(cx, |forge, cx| forge.ask_about_state(cx));
+    assert!(!forge.update(cx, |forge, _| forge.asks_about_state()));
+
+    // A new issue: it needs a title; made, it is the one shown, among the open issues.
+    press(cx, "forge-new");
+    assert!(forge.update(cx, |forge, _| forge.is_drafting() && forge.opened().is_none()));
+    press(cx, "forge-issue-create");
+    cx.run_until_parked();
+    assert_eq!(asked("POST /api/v1/repos/acme/app/issues "), 0, "without a title nothing is opened");
+    type_into(cx, "forge-issue-title", "Empty state has no hint", false);
+    type_into(cx, "forge-issue-body", "Say what to do first.", false);
+    press(cx, "forge-issue-create");
+    until(cx, &shell, "the new issue", |_, cx| forge.read(cx).is_settled() && forge.read(cx).opened().is_some_and(|opened| opened.title == "Empty state has no hint"));
+    forge.update(cx, |forge, _| {
+        assert_eq!((forge.is_drafting(), forge.tab(), forge.opened().unwrap().number, forge.counts().0), (false, ForgeTab::Issues, 34, Some(24)));
+    });
+    let made = kept.lock().unwrap().items.last().cloned().unwrap();
+    assert_eq!((made.title.as_str(), made.body.as_str(), made.pull.is_none()), ("Empty state has no hint", "Say what to do first.", true));
+
+    // Everything that was asked carried the account's token; the panel goes away when it is closed.
+    assert_eq!(kept.lock().unwrap().refused, 0);
+    press(cx, "forge-close");
+    until(cx, &shell, "the conversations again", |shell, _| shell.page_name() == "conversations" && shell.forge_page().is_none());
+    runtime.block_on(core.shut_down());
+}

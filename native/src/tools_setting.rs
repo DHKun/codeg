@@ -192,7 +192,7 @@ impl Render for ToolsSettingView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("AgentToolsSettings.title")))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("AgentToolsSettings.title")))
                     // A session that is open keeps what it was launched with.
                     .child(div().text_xs().text_color(muted).child(t("AcpAgentSettings.toasts.configSavedHint"))),
             )

@@ -422,7 +422,7 @@ impl Render for McpView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("tabs.local")))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("tabs.local")))
                     .child(div().flex_1().text_xs().text_color(muted).child(t("local.description")))
                     .child(div().id("mcp-refresh").test_support().child(
                         Button::new("mcp-refresh-button").ghost().small().label(t("actions.refresh")).loading(self.busy).on_click(cx.listener(|this, _, _, cx| this.reload(cx))),

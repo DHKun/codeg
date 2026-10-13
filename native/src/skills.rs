@@ -545,7 +545,7 @@ impl SkillsView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
-        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
+        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::BOLD).child(text);
         let said = self.said.clone().map(|(said, failed)| div().text_xs().text_color(if failed { theme.danger } else { theme.success }).child(said));
         let detail = v_flex().flex_1().min_w_0().gap_2();
         let editor_buttons = h_flex()
@@ -661,7 +661,7 @@ impl Render for SkillsView {
         let page = v_flex()
             .w_full()
             .gap_3()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("title")))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("title")))
             .child(div().text_xs().text_color(muted).child(t("description")));
         if self.agents.is_empty() {
             return page.child(div().text_sm().text_color(muted).child(t("emptyNoManageableAgents")));

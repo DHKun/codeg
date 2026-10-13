@@ -199,7 +199,7 @@ impl Render for ProxyView {
         v_flex()
             .w_full()
             .gap_2()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("SystemSettings.proxyTitle")))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("SystemSettings.proxyTitle")))
             .child(div().text_xs().text_color(muted).child(t("SystemSettings.proxyDescription")))
             .child(
                 div().id("proxy-enabled").test_support().child(

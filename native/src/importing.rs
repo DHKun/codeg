@@ -373,7 +373,7 @@ impl Render for ImportView {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(t("title")))
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child(t("title")))
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(match self.state {
                 State::Ready => self
                     .catalog

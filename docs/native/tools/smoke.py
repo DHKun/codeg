@@ -1502,6 +1502,144 @@ def check_groups() -> dict:
     return result
 
 
+class Forge(http.server.BaseHTTPRequestHandler):
+    """A Gitea that keeps one repository (`acme/app`) in memory and knows
+    one token: enough of its API for the repository panel to read issues
+    and pull requests, their comments, and to be answered."""
+
+    TOKEN = "smoke-token"
+    items: list[dict] = []
+    asked: list[str] = []
+
+    @classmethod
+    def fill(cls) -> None:
+        said = lambda number, author, body: {"id": 100 * number + len(body), "body": body, "user": {"login": author},
+                                             "created_at": "2026-10-11T09:30:00Z", "updated_at": "2026-10-11T09:30:00Z"}
+        cls.asked = []
+        cls.items = [
+            {"number": 7, "title": "空文件夹打开后崩溃", "open": True, "labels": [("bug", "d73a4a"), ("桌面端", "0e8a16")],
+             "body": "打开一个**空文件夹**就崩。\n\n复现步骤：\n\n1. 新建一个空目录\n2. 在侧栏点「打开文件夹」\n3. 选它\n\n```\nthread 'main' panicked at files.rs:42\n```",
+             "comments": [said(7, "alice", "我这边也能复现，是读目录时没处理空的情况。"), said(7, "bob", "修的时候顺手加一条测试吧。")]},
+            {"number": 6, "title": "侧栏的文件夹希望能拖动排序", "open": True, "labels": [("enhancement", "a2eeef")], "body": "", "comments": []},
+            {"number": 5, "title": "导出的 HTML 里代码块没有着色", "open": True, "labels": [("bug", "d73a4a")], "body": "", "comments": [said(5, "alice", "确认。")]},
+            {"number": 4, "title": "终端里中文偶尔变成问号", "open": True, "labels": [], "body": "", "comments": []},
+            {"number": 3, "title": "README 里的安装步骤过时了", "open": False, "labels": [("docs", "0075ca")], "body": "", "comments": []},
+            {"number": 12, "title": "修复空文件夹崩溃", "open": True, "pull": (False, False), "labels": [("bug", "d73a4a")], "body": "关联 #7。", "comments": []},
+            {"number": 11, "title": "WIP：文件夹拖动排序", "open": True, "pull": (False, True), "labels": [], "body": "", "comments": []},
+            {"number": 10, "title": "文档：更新安装步骤", "open": False, "pull": (True, False), "labels": [("docs", "0075ca")], "body": "", "comments": []},
+        ]
+
+    @staticmethod
+    def row(item: dict) -> dict:
+        row = {"number": item["number"], "title": item["title"], "body": item["body"], "state": "open" if item["open"] else "closed",
+               "comments": len(item["comments"]), "updated_at": "2026-10-12T08:15:00Z", "user": {"login": "alice"},
+               "html_url": f"http://forge.invalid/acme/app/issues/{item['number']}",
+               "labels": [{"id": at, "name": name, "color": colour} for at, (name, colour) in enumerate(item["labels"], 1)]}
+        if "pull" in item:
+            merged, draft = item["pull"]
+            row.update(pull_request={"merged": merged, "draft": draft}, merged=merged, draft=draft)
+        return row
+
+    def answer(self, status: int, body, headers: dict | None = None) -> None:
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def handle_one(self, method: str) -> None:
+        if self.headers.get("Authorization") != f"token {self.TOKEN}":
+            return self.answer(401, {"message": "token is required"})
+        Forge.asked.append(f"{method} {self.path}")
+        url = urllib.parse.urlsplit(self.path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        parts = url.path.removeprefix("/api/v1/").split("/")
+        length = int(self.headers.get("Content-Length") or 0)
+        sent = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        by_number = lambda number: next((item for item in Forge.items if str(item["number"]) == number), None)
+        if (method, parts) == ("GET", ["user"]):
+            return self.answer(200, {"login": "smoke", "avatar_url": None})
+        if parts[:3] != ["repos", "acme", "app"]:
+            return self.answer(404, {"message": "not found"})
+        rest = parts[3:]
+        if (method, rest) == ("GET", ["issues"]):
+            pulls, state = query.get("type") == "pulls", query.get("state", "open")
+            found = [item for item in Forge.items if ("pull" in item) == pulls and (state == "all" or item["open"] == (state == "open"))
+                     and query.get("q", "") in item["title"]]
+            return self.answer(200, [self.row(item) for item in found], {"X-Total-Count": str(len(found))})
+        if method == "GET" and len(rest) == 3 and rest[0] == "issues" and rest[2] == "comments" and (item := by_number(rest[1])):
+            return self.answer(200, item["comments"])
+        if method == "POST" and len(rest) == 3 and rest[0] == "issues" and rest[2] == "comments" and (item := by_number(rest[1])):
+            comment = {"id": 9000 + len(Forge.asked), "body": sent.get("body", "").strip(), "user": {"login": "smoke"},
+                       "created_at": "2026-10-13T10:00:00Z", "updated_at": "2026-10-13T10:00:00Z"}
+            item["comments"].append(comment)
+            return self.answer(201, comment)
+        if method == "PATCH" and len(rest) == 2 and rest[0] in ("issues", "pulls") and (item := by_number(rest[1])):
+            item["open"] = sent.get("state") == "open"
+            return self.answer(200, self.row(item))
+        self.answer(404, {"message": "not found"})
+
+    def do_GET(self):
+        self.handle_one("GET")
+
+    def do_POST(self):
+        self.handle_one("POST")
+
+    def do_PATCH(self):
+        self.handle_one("PATCH")
+
+    def log_message(self, *args):
+        pass
+
+
+def check_forge() -> dict:
+    """The repository panel against a forge of this script's own: an
+    account is stored for it, the folder's issues are listed, one is
+    opened with its comments, and the pull requests are listed."""
+    data, repo = REPO / ".native-work" / "forge-data", REPO / ".native-work" / "forge-repo" / "app"
+    shots = EVIDENCE / "phase4"
+    for scratch in (data, repo.parent):
+        shutil.rmtree(scratch, ignore_errors=True)
+    repo.mkdir(parents=True)
+    Forge.fill()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Forge)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_address[1]}"
+    git = lambda *args: subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=30, check=True)
+    git("init", "-q")
+    git("remote", "add", "origin", f"{address}/acme/app.git")
+    subprocess.run([str(FAKE_AGENT_SETUP), str(data), str(repo)], capture_output=True, text=True, timeout=60, check=False)
+
+    run = Run("forge", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=45, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    link = lambda what, **fields: run.link(f"codeg://dev/{what}?" + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
+    # Nothing was asked of the forge by starting up.
+    result: dict = {"asked_before_the_panel": len(Forge.asked)}
+    link("account", kind="gitea", server=address, token=Forge.TOKEN)
+    result["account_stored"] = run.wait_for("[native] dev account stored=true", 10)
+    asked_by_the_account = len(Forge.asked)
+    run.link("codeg://dev/forge")
+    result["listed"] = run.wait_for("[native] forge items=4", 10)
+    link("forge", open=7)
+    time.sleep(1.5)
+    run.screenshot("8-forge.png", shots)
+    link("forge", tab="prs", state="all")
+    result["pull_requests"] = run.wait_for("[native] forge items=3", 10)
+    time.sleep(0.8)
+    run.screenshot("8-forge-prs.png", shots)
+    result["asked"] = sorted({line.split("?")[0] for line in Forge.asked[asked_by_the_account:]})
+    result["token_in_log"] = Forge.TOKEN in run.text()
+    result["panics"] = run.count("panicked")
+    result["errors_logged"] = run.count(" ERROR ")
+    run.stop()
+    server.shutdown()
+    return result
+
+
 def check_tasks() -> dict:
     """The board of tasks against the scripted agent and a repository of
     its own: two tasks are made, and one is started, done in a worktree
@@ -1629,7 +1767,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "groups": check_groups, "claude": check_claude,
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "groups": check_groups, "forge": check_forge, "claude": check_claude,
           "installed": check_installed}
 
 

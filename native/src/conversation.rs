@@ -2910,7 +2910,7 @@ impl ConversationView {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(self.title()))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(self.title()))
             .child(
                 div()
                     .flex_none()
@@ -2989,7 +2989,7 @@ impl ConversationView {
             .justify_center()
             .gap_4()
             .p_6()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(self.t("Folder.sidebar.newConversation")))
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child(self.t("Folder.sidebar.newConversation")))
             .child(h_flex().gap_2().flex_wrap().justify_center().max_w(px(720.)).children(agents))
             .into_any_element()
     }

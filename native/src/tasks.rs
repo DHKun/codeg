@@ -681,7 +681,7 @@ impl TasksView {
         v_flex()
             .gap_2()
             .p_3()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if form.of.is_some() { t("editorTitleEdit") } else { t("editorTitleNew") }))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(if form.of.is_some() { t("editorTitleEdit") } else { t("editorTitleNew") }))
             .child(label(t("titleLabel")))
             .child(div().id("task-title").test_support().child(Input::new(&self.title).small()))
             .child(label(t("promptLabel")))
@@ -818,7 +818,7 @@ impl TasksView {
         v_flex()
             .gap_3()
             .p_3()
-            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(task.title.clone()))
+            .child(div().text_base().font_weight(FontWeight::BOLD).child(task.title.clone()))
             .child(h_flex().gap_2().flex_wrap().children(deeds).children(open))
             .children(asking)
             .children(removing)
@@ -853,7 +853,7 @@ impl Render for TasksView {
             .items_center()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("title")))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("title")))
             .child(div().flex_1().truncate().text_xs().text_color(muted).child(t("emptyHint")))
             .child(
                 div().id("task-new").test_support().child(

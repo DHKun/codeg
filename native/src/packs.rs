@@ -613,7 +613,7 @@ impl PacksView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
-        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
+        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::BOLD).child(text);
         let said = self.said.clone().map(|(said, failed)| div().text_xs().text_color(if failed { theme.danger } else { theme.success }).child(said));
         let detail = v_flex().flex_1().min_w_0().gap_2();
         let buttons = |confirm: SharedString| {
@@ -776,7 +776,7 @@ impl Render for PacksView {
         v_flex()
             .w_full()
             .gap_3()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("SkillPacksSettings.title")))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("SkillPacksSettings.title")))
             .child(div().text_xs().text_color(muted).child(t("Native.packs.description")))
             .child(tools)
             .children(self.failure.clone().map(|why| div().text_xs().text_color(cx.theme().danger).child(why)))

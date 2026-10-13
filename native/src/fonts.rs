@@ -486,7 +486,7 @@ impl Render for FontsView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("AppearanceSettings.fonts.sectionTitle")))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("AppearanceSettings.fonts.sectionTitle")))
                     .when(current(cx) != Fonts::default(), |header| {
                         header.child(
                             div().id("fonts-reset").test_support().child(

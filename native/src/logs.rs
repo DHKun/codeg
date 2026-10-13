@@ -181,7 +181,7 @@ impl Render for LogsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("LogsSettings.{key}")).into() };
         let muted = cx.theme().muted_foreground;
-        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
+        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::BOLD).child(text);
         let levels = LEVELS.map(|level| {
             div().id(SharedString::from(format!("log-level-{}", level.directive()))).test_support().child(
                 Button::new(SharedString::from(format!("log-level-button-{}", level.directive())))

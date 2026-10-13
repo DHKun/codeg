@@ -435,7 +435,7 @@ impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("Native.browser.{key}")).into() };
         let muted = cx.theme().muted_foreground;
-        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
+        let heading = |text: SharedString| div().text_sm().font_weight(FontWeight::BOLD).child(text);
         let look_again = div().id("browser-look").test_support().flex_none().child(
             Button::new("browser-look-button").outline().xsmall().label(t("lookAgain")).disabled(self.is_busy()).on_click(cx.listener(|this, _, _, cx| this.look(cx))),
         );

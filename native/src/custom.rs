@@ -432,7 +432,7 @@ impl Render for CustomAgentsView {
             .w_full()
             .gap_3()
             .items_center()
-            .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("addCustomAgent")))
+            .child(div().flex_1().text_sm().font_weight(FontWeight::BOLD).child(t("addCustomAgent")))
             .when(self.form.is_none(), |header| {
                 header.child(
                     div().id("custom-add").test_support().child(

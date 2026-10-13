@@ -175,6 +175,8 @@ enum Page {
     Automations,
     /// The board of tasks.
     Tasks,
+    /// The issues and pull requests of a folder's repository.
+    Forge,
 }
 
 /// The least a conversation is given of the main area's width when they
@@ -232,6 +234,8 @@ pub enum Go {
     Usage,
     Automations,
     Tasks,
+    /// The repository panel.
+    Forge,
     /// A new conversation that belongs to no folder.
     Chat,
     Conversation(i32),
@@ -471,6 +475,7 @@ pub struct Shell {
     import_view: Option<Entity<crate::importing::ImportView>>,
     usage_view: Option<Entity<crate::usage::UsageView>>,
     automations_view: Option<Entity<crate::automations::AutomationsView>>,
+    forge_view: Option<Entity<crate::forge::ForgeView>>,
     tasks_view: Option<Entity<crate::tasks::TasksView>>,
     /// A task asked for out of a conversation, for the board's form to
     /// start with once the board is up: `(title, description, folder)`.
@@ -664,6 +669,7 @@ impl Shell {
             import_view: None,
             usage_view: None,
             automations_view: None,
+            forge_view: None,
             tasks_view: None,
             task_draft: None,
             tasks_waiting: 0,
@@ -1531,6 +1537,7 @@ impl Shell {
             line(self.t("TokenUsage.title"), None, Go::Usage),
             line(self.t("Automations.title"), None, Go::Automations),
             line(self.t("Tasks.title"), None, Go::Tasks),
+            line(self.t("Forge.title"), None, Go::Forge),
             line(self.t("Folder.sidebar.newChatAction"), None, Go::Chat),
         ]);
         let folders = self
@@ -1594,6 +1601,11 @@ impl Shell {
             Some(Go::Tasks) => {
                 if self.page != Page::Tasks {
                     self.toggle_tasks_page(cx);
+                }
+            }
+            Some(Go::Forge) => {
+                if self.page != Page::Forge {
+                    self.toggle_forge_page(cx);
                 }
             }
             Some(Go::Conversation(id)) => self.open_conversation(id, cx),
@@ -3576,6 +3588,8 @@ impl Shell {
             DevCommand::Skill { .. } => "skill",
             DevCommand::Pack { .. } => "pack",
             DevCommand::Provider { .. } => "provider",
+            DevCommand::Account { .. } => "account",
+            DevCommand::Forge { .. } => "forge",
             DevCommand::Group { .. } => "group",
             DevCommand::Automations { .. } => "automations",
             DevCommand::Tasks { .. } => "tasks",
@@ -3777,6 +3791,45 @@ impl Shell {
                         None => Ok(()),
                     }
                 });
+            }
+            DevCommand::Account { kind, server, token } => {
+                use crate::accounts::Kind;
+                let kind = match kind.as_str() {
+                    "github" => Kind::GitHub,
+                    "gitlab" => Kind::GitLab,
+                    "gitea" => Kind::Gitea,
+                    _ => Kind::Plain,
+                };
+                if let Some(core) = self.core.clone() {
+                    let adding = core.clone();
+                    drop(core.spawn(async move {
+                        // Whether it was taken, and nothing of what was given.
+                        tracing::info!("[native] dev account stored={}", adding.add_account(kind, server, String::new(), token).await.is_ok());
+                    }));
+                }
+            }
+            DevCommand::Forge { folder, tab, state, open } => {
+                if self.page != Page::Forge {
+                    self.toggle_forge_page(cx);
+                } else if let Some(view) = self.forge_view.clone() {
+                    let folder = folder.and_then(|name| self.sidebar.folders.iter().find(|detail| detail.name == name).map(|detail| detail.id));
+                    view.update(cx, |view, cx| {
+                        if let Some(folder) = folder {
+                            view.choose_folder(folder, cx);
+                        }
+                        match tab.as_deref() {
+                            Some("prs") => view.set_tab(codeg_lib::forge::ForgeTab::Prs, cx),
+                            Some("issues") => view.set_tab(codeg_lib::forge::ForgeTab::Issues, cx),
+                            _ => {}
+                        }
+                        if let Some(which) = state.and_then(|key| crate::forge::Which::ALL.into_iter().find(|which| which.key() == key)) {
+                            view.set_which(which, cx);
+                        }
+                        if let Some(number) = open {
+                            view.open(number, cx);
+                        }
+                    });
+                }
             }
             DevCommand::Provider { bind, edit } => {
                 if let Some(view) = self.providers_view.clone() {
@@ -4065,6 +4118,61 @@ impl Shell {
         open.map(|detail| (detail.id, detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into())).collect()
     }
 
+    /// The folders the repository panel offers: those that are open and are
+    /// folders on the disk (a conversation that belongs to no folder has no remote).
+    fn forge_folders(&self) -> Vec<(i32, SharedString)> {
+        let open = self.sidebar.folders.iter().filter(|detail| !self.sidebar.closed.contains(&detail.id) && detail.kind != FolderKind::Chat);
+        open.map(|detail| (detail.id, detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into())).collect()
+    }
+
+    /// Show the repository panel, or go back to the conversations. It
+    /// starts on the folder of the conversation in front, where there is one.
+    pub fn toggle_forge_page(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Forge {
+            self.page = Page::Conversations;
+            self.forge_view = None;
+            self.focus_front = true;
+            cx.notify();
+            return;
+        }
+        let Some(core) = self.core.clone() else { return };
+        self.page = Page::Forge;
+        // Making it takes the window (it has boxes to type in).
+        let (window, catalog, folders) = (self.window, self.catalog.clone(), self.forge_folders());
+        let front = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let view = cx.new(|cx| crate::forge::ForgeView::new(core, catalog, folders, front, window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    cx.subscribe(&view, |this, _, event: &crate::forge::ForgeEvent, cx| match event {
+                        crate::forge::ForgeEvent::Closed => {
+                            if this.page == Page::Forge {
+                                this.toggle_forge_page(cx);
+                            }
+                        }
+                        // Where accounts on git servers are added.
+                        crate::forge::ForgeEvent::Accounts => {
+                            this.forge_view = None;
+                            this.show_settings(Section::VersionControl, cx);
+                        }
+                    })
+                    .detach();
+                    // Gone back from meanwhile: not shown after all.
+                    if this.page == Page::Forge {
+                        this.forge_view = Some(view);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn forge_page(&self) -> Option<Entity<crate::forge::ForgeView>> {
+        self.forge_view.clone().filter(|_| self.page == Page::Forge)
+    }
+
     /// Show the page of automations, or go back to the conversations.
     pub fn toggle_automations_page(&mut self, cx: &mut Context<Self>) {
         if self.page == Page::Automations {
@@ -4119,6 +4227,7 @@ impl Shell {
             Page::Import => "import",
             Page::Usage => "usage",
             Page::Automations => "automations",
+            Page::Forge => "forge",
             Page::Tasks => "tasks",
         }
     }
@@ -4329,6 +4438,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.automations_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.forge_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -4778,7 +4891,7 @@ impl Shell {
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(tint.map(Into::into).unwrap_or(cx.theme().muted_foreground))
                     .child(SharedString::from(detail.name.clone())),
             )
@@ -4930,7 +5043,7 @@ impl Shell {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(self.t("Folder.sidebar.title")))
+            .child(div().flex_1().font_weight(FontWeight::BOLD).child(self.t("Folder.sidebar.title")))
             .child(
                 div().id("open-folder").test_support().child(
                     Button::new("open-folder")
@@ -5002,8 +5115,10 @@ impl Shell {
                 .flex_1()
                 .into_any_element()
         };
+        // The pages there are to go to: more of them than fit on one line.
         let footer = h_flex()
             .flex_none()
+            .flex_wrap()
             .p_2()
             .gap_1()
             .border_t_1()
@@ -5044,6 +5159,16 @@ impl Shell {
                         .selected(self.page == Page::Tasks)
                         .label(self.t("Tasks.title"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_tasks_page(cx))),
+                ),
+            )
+            .child(
+                div().id("forge-toggle").test_support().child(
+                    Button::new("forge-toggle-button")
+                        .ghost()
+                        .small()
+                        .selected(self.page == Page::Forge)
+                        .label(self.t("Forge.title"))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_forge_page(cx))),
                 ),
             );
         v_flex()
@@ -5270,7 +5395,7 @@ impl Shell {
             .justify_center()
             .gap_4()
             .p_6()
-            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(plain(&self.catalog.t("Folder.chat.welcomePanel.greeting"))))
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(plain(&self.catalog.t("Folder.chat.welcomePanel.greeting"))))
             .child(div().text_sm().text_color(muted).child(self.catalog.tf(
                 "Folder.sidebar.conversationCountUnit",
                 &[("count", self.listed_conversations().len().into())],
@@ -5379,7 +5504,7 @@ impl Shell {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let section = |title: SharedString| div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title);
+        let section = |title: SharedString| div().text_sm().font_weight(FontWeight::BOLD).child(title);
 
         let appearance = [
             (Appearance::System, "AppearanceSettings.system"),
@@ -5437,7 +5562,7 @@ impl Shell {
             .gap_1()
             .border_r_1()
             .border_color(cx.theme().border)
-            .child(div().px_2().pb_2().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("SettingsShell.title")))
+            .child(div().px_2().pb_2().text_lg().font_weight(FontWeight::BOLD).child(self.t("SettingsShell.title")))
             .children(nav);
         let page = v_flex().id("settings-page").flex_1().min_w_0().h_full().overflow_y_scroll().p_6().gap_4();
         let page = match self.section {
@@ -5791,6 +5916,10 @@ impl Render for Shell {
                 None => div().into_any_element(),
             },
             Page::Automations => match &self.automations_view {
+                Some(view) => div().size_full().child(view.clone()).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Page::Forge => match &self.forge_view {
                 Some(view) => div().size_full().child(view.clone()).into_any_element(),
                 None => div().into_any_element(),
             },

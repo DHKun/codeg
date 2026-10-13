@@ -273,7 +273,7 @@ impl Render for QuickView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("title")))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("title")))
                     .child(div().flex_1().text_xs().text_color(muted).child(t("description")))
                     .child(
                         div().id("quick-new").test_support().child(

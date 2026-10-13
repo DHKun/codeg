@@ -643,7 +643,7 @@ impl AutomationsView {
         v_flex()
             .gap_2()
             .p_4()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if form.of.is_some() { t("edit") } else { t("new") }))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(if form.of.is_some() { t("edit") } else { t("new") }))
             .child(label(t("name")))
             .child(div().id("automation-name").test_support().max_w(px(420.)).child(Input::new(&self.name).small()))
             .child(label(t("prompt")))
@@ -797,7 +797,7 @@ impl AutomationsView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(automation.name.clone()))
+                    .child(div().text_base().font_weight(FontWeight::BOLD).child(automation.name.clone()))
                     .when(!enabled, |line| line.child(div().text_xs().text_color(muted).child(t("statusDisabled")))),
             )
             .child(actions)
@@ -831,7 +831,7 @@ impl Render for AutomationsView {
             .items_center()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("title")))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("title")))
             .child(div().flex_1().text_xs().text_color(muted).child(t("headerSubtitle")))
             .child(
                 div().id("automation-new").test_support().child(

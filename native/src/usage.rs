@@ -213,7 +213,7 @@ impl Render for UsageView {
             .items_center()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(t("title")))
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child(t("title")))
             .children(ranges)
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(counted))
             .child(div().id("usage-count").test_support().child(
@@ -243,7 +243,7 @@ impl Render for UsageView {
                 .border_1()
                 .border_color(theme.border)
                 .child(div().text_xs().text_color(muted).child(label))
-                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(value))
+                .child(div().text_xl().font_weight(FontWeight::BOLD).child(value))
         };
         let tiles = h_flex()
             .gap_3()
@@ -300,7 +300,7 @@ impl Render for UsageView {
                 .child(div().flex_1())
                 .child(report.trend.last().map(|point| point.label.clone()).unwrap_or_default())
         });
-        let heading = |text: SharedString| div().pt_2().text_sm().font_weight(FontWeight::SEMIBOLD).child(text);
+        let heading = |text: SharedString| div().pt_2().text_sm().font_weight(FontWeight::BOLD).child(text);
         let breakdown = |title: SharedString, shares: &[Share]| {
             let most = shares.iter().map(|share| share.tokens).max().unwrap_or(0).max(1);
             v_flex()

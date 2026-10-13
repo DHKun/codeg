@@ -208,7 +208,7 @@ impl Render for ShellSettingView {
         v_flex()
             .w_full()
             .gap_2()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("GeneralSettings.terminalTitle")))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("GeneralSettings.terminalTitle")))
             .child(choices)
             .children(custom)
             .when(self.loaded, |section| section.child(div().text_xs().text_color(muted).child(current)))
