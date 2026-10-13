@@ -12,6 +12,10 @@
 //! a list too, narrowed by how they stand; and a task made of an issue of
 //! the folder's forge knows what it was made of and can be delivered, which
 //! the core refuses in its own words while the work is not committed.
+//! Before any of it: how tasks are run is set for every folder, and for a
+//! folder of its own in place of that, which it then follows again. A
+//! task names the branch it starts from; what the form holds is kept as a
+//! template, fills the form again later, and is done away with.
 //!
 //! The engine that runs them is one to a process, which is why this is a
 //! test of its own.
@@ -48,7 +52,8 @@ fn open_shell(cx: &mut TestAppContext, sandbox: &Sandbox, runtime: &tokio::runti
     let booted = Booted::default();
     let (runtime, slot) = (runtime.handle().clone(), booted.clone());
     let (window, shell) = cx.update(|cx| {
-        let bounds = Bounds { origin: Point::default(), size: size(px(1600.), px(1800.)) };
+        // Tall: the forms beside the board are long, and a test presses what it can see.
+        let bounds = Bounds { origin: Point::default(), size: size(px(1400.), px(1900.)) };
         gpui_kit::open_window(
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
             cx,
@@ -125,6 +130,74 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     assert!(page.update(cx, |page, _| page.listed().is_empty()));
     let told = |cx: &mut TestAppContext| page.update(cx, |page, _| page.said());
     let status = |cx: &mut TestAppContext, id: i32| page.update(cx, |page, _| page.task(id).map(|task| task.status));
+    let tap_at = |cx: &mut TestAppContext, id: (&'static str, usize)| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+
+    // ---- how tasks are run, unless a task says otherwise ---------------------------
+
+    let stored = |folder: Option<i32>| runtime.block_on(core.task_settings(folder)).unwrap();
+    let (before, _) = stored(None);
+    tap(cx, "tasks-settings");
+    until(cx, &shell, "the settings", |_, cx| page.read(cx).settings().is_some());
+    page.update(cx, |page, _| {
+        let form = page.settings().unwrap();
+        assert_eq!((form.folder, form.own, form.stage, form.values.merge_strategy.as_str(), form.values.auto_process), (None, false, "all", "squash", false));
+    });
+    // For every folder: one more at a time, and words that go with everything an agent is told.
+    tap(cx, "task-settings-concurrent-more");
+    write(cx, "task-settings-words", "始终用中文回复");
+    tap(cx, "task-settings-save");
+    until(cx, &shell, "the settings to be stored", |_, cx| page.read(cx).settings().is_none());
+    let (everywhere, _) = stored(None);
+    assert_eq!((everywhere.max_concurrent, everywhere.stage_prompts.get("all").map(String::as_str)), (before.max_concurrent + 1, Some("始终用中文回复")));
+
+    // The folder's own, in place of those: they start from what it followed.
+    tap(cx, "tasks-settings");
+    until(cx, &shell, "the settings again", |_, cx| page.read(cx).settings().is_some());
+    tap_at(cx, ("task-settings-scope", 1));
+    until(cx, &shell, "the folder's settings", |_, cx| page.read(cx).settings().is_some_and(|form| form.folder == Some(folder)));
+    assert!(!page.update(cx, |page, _| page.settings().unwrap().own));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("task-settings-squash").is_none(), "one that follows has nothing of its own to set");
+    })
+    .unwrap();
+    tap(cx, "task-settings-source-custom");
+    until(cx, &shell, "settings of its own", |_, cx| page.read(cx).settings().is_some_and(|form| form.own));
+    assert_eq!(page.update(cx, |page, _| page.settings().map(|form| (form.values.max_concurrent, form.values.stage_prompts.len()))), Some((everywhere.max_concurrent, 1)));
+    tap(cx, "task-settings-merge");
+    tap(cx, "task-settings-delete-worktree");
+    tap(cx, "task-settings-compact-more");
+    tap(cx, "task-settings-compact-more");
+    write(cx, "task-settings-init", "pnpm install");
+    write(cx, "task-settings-root", "~/codeg-worktrees");
+    // Another stage's words; gone back, the first's are as they were left.
+    tap_at(cx, ("task-settings-stage", 4));
+    write(cx, "task-settings-words", "提交信息用中文");
+    tap_at(cx, ("task-settings-stage", 0));
+    assert_eq!(page.update(cx, |page, _| page.settings().map(|form| (form.stage, form.values.stage_prompts.get("merge").cloned()))), Some(("all", Some("提交信息用中文".to_string()))));
+    tap(cx, "task-settings-save");
+    until(cx, &shell, "the folder's own to be stored", |_, cx| page.read(cx).settings().is_none());
+    let (still, own) = stored(Some(folder));
+    let own = own.expect("the folder has settings of its own");
+    assert_eq!((own.merge_strategy.as_str(), own.delete_worktree_default, own.auto_compact_percent, own.init_command.as_deref(), own.worktree_root.as_deref()), ("merge", false, 10, Some("pnpm install"), Some("~/codeg-worktrees")));
+    assert_eq!(own.stage_prompts.iter().map(|(stage, words)| (stage.as_str(), words.as_str())).collect::<Vec<_>>(), [("all", "始终用中文回复"), ("merge", "提交信息用中文")]);
+    assert_eq!((still.merge_strategy.as_str(), still.delete_worktree_default, still.init_command), ("squash", true, None), "those for every folder are as they were");
+    // Back to following: the folder has none of its own any more.
+    tap(cx, "tasks-settings");
+    until(cx, &shell, "the settings once more", |_, cx| page.read(cx).settings().is_some());
+    tap_at(cx, ("task-settings-scope", 1));
+    until(cx, &shell, "the folder's own settings", |_, cx| page.read(cx).settings().is_some_and(|form| form.folder == Some(folder) && form.own));
+    tap(cx, "task-settings-source-global");
+    until(cx, &shell, "the folder to follow", |_, cx| page.read(cx).settings().is_some_and(|form| !form.own));
+    tap(cx, "task-settings-save");
+    until(cx, &shell, "the folder's own to go", |_, cx| page.read(cx).settings().is_none());
+    assert!(stored(Some(folder)).1.is_none());
 
     // The form says what it is missing, a thing at a time.
     tap(cx, "task-new");
@@ -136,9 +209,17 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     assert_eq!(told(cx), Some((true, "请输入任务描述".to_string())));
     write(cx, "task-prompt", "落盘：把结果写进文件");
     page.update(cx, |page, cx| page.choose_agent(&agent.as_wire(), cx));
+    // The branch it starts from is named; and what the form holds is kept to make others from.
+    write(cx, "task-base", "main");
+    assert!(page.update(cx, |page, _| page.templates().is_empty()));
+    tap(cx, "task-template-keep");
+    until(cx, &shell, "the template", |_, cx| page.read(cx).templates().len() == 1);
+    let kept = page.update(cx, |page, _| page.templates()[0].clone());
+    assert_eq!((kept.name.as_str(), kept.title.as_str(), kept.prompt.as_str(), kept.agent.as_deref()), ("写个产出", "写个产出", "落盘：把结果写进文件", Some(agent.as_wire().as_ref())));
     tap(cx, "task-save");
     until(cx, &shell, "the task", |_, cx| page.read(cx).listed().len() == 1);
     let made = page.update(cx, |page, _| page.listed()[0].clone());
+    assert_eq!(made.wanted_base.as_deref(), Some("main"));
     assert_eq!((made.title.as_str(), made.prompt.as_str(), made.status, made.folder), ("写个产出", "落盘：把结果写进文件", Status::Todo, folder));
     assert_eq!((made.agent.as_deref(), made.conversation, made.changed), (Some(agent.as_wire().as_ref()), None, None));
     assert_eq!(page.update(cx, |page, _| (page.form_of(), page.selected())), (None, Some(made.id)));
@@ -336,6 +417,12 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     // just now is a folder of its own in the sidebar, and not one a task is made in: the form still
     // has the one project to offer, and takes it.)
     tap(cx, "task-new");
+    // From the template kept earlier: pressed, it fills the form. Then it is done away with.
+    until(cx, &shell, "the templates", |_, cx| page.read(cx).templates().len() == 1);
+    tap_at(cx, ("task-template", 0));
+    assert_eq!(page.update(cx, |page, cx| page.form_holds(cx)), Some(("写个产出".to_string(), "落盘：把结果写进文件".to_string(), Some(folder))));
+    tap_at(cx, ("task-template-drop", 0));
+    until(cx, &shell, "the template to go", |_, cx| page.read(cx).templates().is_empty());
     write(cx, "task-title", "不做了");
     write(cx, "task-prompt", "which model?");
     page.update(cx, |page, cx| page.choose_agent(&agent.as_wire(), cx));

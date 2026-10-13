@@ -226,6 +226,8 @@ pub struct Task {
     pub base_branch: Option<String>,
     /// Its merge waits for another of the same folder to land.
     pub merge_waits: bool,
+    /// The branch it is to start from, where one was named for it.
+    pub wanted_base: Option<String>,
     /// The item of a forge it was made of, when it was made of one.
     pub source: Option<Source>,
     /// When it starts by itself, in milliseconds since 1970.
@@ -250,6 +252,43 @@ pub struct Source {
     pub delivered: Option<String>,
     /// The forge says "merge request" for what the others call a pull request.
     pub gitlab: bool,
+}
+
+/// How tasks are run unless a task says otherwise, as the core keeps it.
+pub type TaskSettings = codeg_lib::models::WorkTaskFolderSettings;
+
+/// A title, a description and an agent kept under a name, to make tasks from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Template {
+    pub id: i32,
+    pub name: String,
+    pub title: String,
+    pub prompt: String,
+    pub agent: Option<String>,
+}
+
+/// The stages a task's agent is told something at, each with words of
+/// the user's own after the built-in ones: the core's name for the stage,
+/// the catalog's for its label, and for what is typed and what it means.
+pub const STAGES: [(&str, &str, &str, &str); 5] = [
+    (codeg_lib::models::STAGE_PROMPT_ALL, "Tasks.settingsPromptStageAll", "Tasks.settingsPromptPlaceholderAll", "Tasks.settingsPromptHintAll"),
+    ("work", "Tasks.statusRunning", "Tasks.settingsPromptPlaceholderWork", "Tasks.settingsPromptHintWork"),
+    ("retry", "Tasks.actionRetry", "Tasks.settingsPromptPlaceholderRetry", "Tasks.settingsPromptHintRetry"),
+    ("return", "Tasks.actionFollowUp", "Tasks.settingsPromptPlaceholderReturn", "Tasks.settingsPromptHintReturn"),
+    ("merge", "Tasks.actionMerge", "Tasks.settingsPromptPlaceholderMerge", "Tasks.settingsPromptHintMerge"),
+];
+
+/// The form the settings of tasks are changed in.
+#[derive(Debug, Clone)]
+pub struct SettingsForm {
+    /// For this folder, or with `None` for every folder.
+    pub folder: Option<i32>,
+    /// The folder has settings of its own, in place of those for every folder.
+    pub own: bool,
+    /// What is set. What the boxes hold is read from the boxes when it is stored.
+    pub values: TaskSettings,
+    /// Which stage's words are in the box: one of [`STAGES`].
+    pub stage: &'static str,
 }
 
 /// A step in what became of a task.
@@ -362,6 +401,18 @@ pub struct TasksView {
     /// Those put away are shown too.
     with_archived: bool,
     busy: bool,
+    /// The branch a task is to start from, as it is typed.
+    base: Entity<InputState>,
+    /// The tasks kept to make others from.
+    templates: Vec<Template>,
+    /// The form the settings of tasks are changed in, while it is shown.
+    settings: Option<SettingsForm>,
+    worktree_root: Entity<InputState>,
+    init_command: Entity<InputState>,
+    preflight: Entity<InputState>,
+    compact_command: Entity<InputState>,
+    stage_words: Entity<TextareaState>,
+    window: AnyWindowHandle,
 }
 
 impl TasksView {
@@ -377,6 +428,12 @@ impl TasksView {
         let prompt = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 14));
         let words = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8));
         let when = cx.new(|cx| InputState::new(window, cx).placeholder("2026-10-14 09:30"));
+        let base = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Tasks.baseBranchDefault")));
+        let worktree_root = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Tasks.settingsWorktreeRootPlaceholder")));
+        let init_command = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Tasks.settingsInitCommandPlaceholder")));
+        let preflight = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Tasks.settingsPreflightCustomPlaceholder")));
+        let compact_command = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Tasks.settingsCompactCommandPlaceholder")));
+        let stage_words = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
         let mut view = Self {
             core,
             catalog,
@@ -404,6 +461,15 @@ impl TasksView {
             only: None,
             with_archived: false,
             busy: false,
+            base,
+            templates: Vec::new(),
+            settings: None,
+            worktree_root,
+            init_command,
+            preflight,
+            compact_command,
+            stage_words,
+            window: window.window_handle(),
         };
         view.reload(cx);
         view
@@ -429,6 +495,16 @@ impl TasksView {
 
     pub fn task(&self, id: i32) -> Option<&Task> {
         self.listed.iter().find(|task| task.id == id)
+    }
+
+    /// The tasks kept to make others from.
+    pub fn templates(&self) -> &[Template] {
+        &self.templates
+    }
+
+    /// The form the settings of tasks are changed in, while it is shown.
+    pub fn settings(&self) -> Option<&SettingsForm> {
+        self.settings.as_ref()
     }
 
     /// What became of the selected task, step by step, oldest first.
@@ -620,6 +696,7 @@ impl TasksView {
             self.load_changed(cx);
             self.load_steps(cx);
         }
+        self.settings = None;
         self.form = None;
         cx.notify();
     }
@@ -653,8 +730,12 @@ impl TasksView {
     pub fn open_form(&mut self, of: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
         let stored = of.and_then(|id| self.task(id)).cloned();
         let (title, prompt) = stored.as_ref().map(|task| (task.title.clone(), task.prompt.clone())).unwrap_or_default();
+        let base = stored.as_ref().and_then(|task| task.wanted_base.clone()).unwrap_or_default();
         self.title.update(cx, |state, cx| state.set_value(title, window, cx));
         self.prompt.update(cx, |state, cx| state.set_value(prompt, window, cx));
+        self.base.update(cx, |state, cx| state.set_value(base, window, cx));
+        self.settings = None;
+        self.load_templates(cx);
         let first = self.agents.first().map(|(agent, _)| agent.clone()).unwrap_or_default();
         self.form = Some(match &stored {
             Some(task) => Form { of: Some(task.id), folder: Some(task.folder), agent: task.agent.clone().unwrap_or(first) },
@@ -733,12 +814,13 @@ impl TasksView {
             return;
         };
         let (of, agent) = (form.of, Some(form.agent.clone()).filter(|agent| !agent.is_empty()));
+        let base = Some(self.base.read(cx).value().trim().to_string()).filter(|base| !base.is_empty());
         let core = self.core.clone();
         self.said = None;
         cx.spawn(async move |this, cx| {
             let saved = core.in_order({
                 let core = core.clone();
-                async move { core.save_task(of, folder, title, prompt, agent).await }
+                async move { core.save_task(of, folder, title, prompt, agent, base).await }
             });
             let result = saved.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update(cx, |this, cx| {
@@ -750,6 +832,193 @@ impl TasksView {
                     Err(error) => this.said = Some((true, error.into())),
                 }
                 this.reload(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- templates ---------------------------------------------------------------
+
+    fn load_templates(&mut self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let core = core.clone();
+                async move { core.task_templates().await }
+            });
+            let Ok(templates) = read.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.templates = templates;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fill the form from a template: its title, its description, its agent where that is still offered.
+    pub fn use_template(&mut self, id: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(template) = self.templates.iter().find(|template| template.id == id).cloned() else { return };
+        self.title.update(cx, |state, cx| state.set_value(template.title, window, cx));
+        self.prompt.update(cx, |state, cx| state.set_value(template.prompt, window, cx));
+        if let (Some(form), Some(agent)) = (self.form.as_mut(), template.agent.filter(|agent| self.agents.iter().any(|(known, _)| known == agent))) {
+            form.agent = agent;
+        }
+        cx.notify();
+    }
+
+    /// Keep what the form holds as a template, under its title.
+    pub fn keep_template(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_ref() else { return };
+        let (title, prompt) = (self.title.read(cx).value().trim().to_string(), self.prompt.read(cx).value().trim().to_string());
+        let missing = match (title.is_empty(), prompt.is_empty()) {
+            (true, _) => Some("Tasks.errorTitle"),
+            (_, true) => Some("Tasks.errorPrompt"),
+            _ => None,
+        };
+        if let Some(missing) = missing {
+            self.said = Some((true, self.catalog.t(missing).into()));
+            cx.notify();
+            return;
+        }
+        let (core, agent) = (self.core.clone(), Some(form.agent.clone()).filter(|agent| !agent.is_empty()));
+        self.said = None;
+        cx.spawn(async move |this, cx| {
+            let kept = core.spawn({
+                let core = core.clone();
+                async move { core.save_task_template(title.clone(), title, prompt, agent).await }
+            });
+            let kept = kept.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = kept {
+                    this.said = Some((true, error.into()));
+                }
+                this.load_templates(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn drop_template(&mut self, id: i32, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let dropped = core.spawn({
+                let core = core.clone();
+                async move { core.delete_task_template(id).await }
+            });
+            let dropped = dropped.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = dropped {
+                    this.said = Some((true, error.into()));
+                }
+                this.load_templates(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- the settings of tasks -------------------------------------------------------
+
+    fn show_settings(&mut self, form: SettingsForm, window: &mut Window, cx: &mut Context<Self>) {
+        let mut set = |input: &Entity<InputState>, value: &Option<String>| input.update(cx, |state, cx| state.set_value(value.clone().unwrap_or_default(), window, cx));
+        set(&self.worktree_root, &form.values.worktree_root);
+        set(&self.init_command, &form.values.init_command);
+        set(&self.preflight, &form.values.preflight_command);
+        set(&self.compact_command, &form.values.compact_command);
+        let words = form.values.stage_prompts.get(form.stage).cloned().unwrap_or_default();
+        self.stage_words.update(cx, |state, cx| state.set_value(words, window, cx));
+        self.settings = Some(form);
+        self.form = None;
+        cx.notify();
+    }
+
+    /// Show the settings of tasks: those for every folder, or with a folder,
+    /// its own where it has any (else those it follows). With `own`, a
+    /// folder is given its own, or follows again, whatever is stored.
+    pub fn open_settings(&mut self, folder: Option<i32>, own: Option<bool>, cx: &mut Context<Self>) {
+        let (core, window) = (self.core.clone(), self.window);
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let core = core.clone();
+                async move { core.task_settings(folder).await }
+            });
+            let read = read.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| match read {
+                    Ok((everywhere, stored)) => {
+                        let has = own.unwrap_or(stored.is_some());
+                        let values = stored.filter(|_| has).unwrap_or(everywhere);
+                        this.said = None;
+                        this.show_settings(SettingsForm { folder, own: has, values, stage: STAGES[0].0 }, window, cx);
+                    }
+                    Err(error) => {
+                        this.said = Some((true, error.into()));
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn leave_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
+        cx.notify();
+    }
+
+    /// Change one of the settings that is not typed.
+    pub fn set_setting(&mut self, change: impl FnOnce(&mut TaskSettings), cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.settings {
+            change(&mut form.values);
+            form.values.max_concurrent = form.values.max_concurrent.clamp(0, 16);
+            form.values.auto_compact_percent = form.values.auto_compact_percent.clamp(0, 95);
+            cx.notify();
+        }
+    }
+
+    /// Put another stage's words into the box: those that were in it are kept as they were left.
+    pub fn show_stage(&mut self, stage: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.stage_words.read(cx).value().to_string();
+        let Some(form) = self.settings.as_mut().filter(|form| form.stage != stage && STAGES.iter().any(|(known, ..)| *known == stage)) else { return };
+        form.values.stage_prompts.insert(form.stage.to_string(), typed);
+        form.stage = stage;
+        let words = form.values.stage_prompts.get(stage).cloned().unwrap_or_default();
+        self.stage_words.update(cx, |state, cx| state.set_value(words, window, cx));
+        cx.notify();
+    }
+
+    /// Store what the form holds, for the scope it is for.
+    pub fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let (Some(form), false) = (self.settings.clone(), self.busy) else { return };
+        let typed = |input: &Entity<InputState>| Some(input.read(cx).value().trim().to_string()).filter(|typed| !typed.is_empty());
+        let mut values = form.values;
+        values.worktree_root = typed(&self.worktree_root);
+        values.init_command = typed(&self.init_command);
+        values.preflight_command = typed(&self.preflight);
+        values.compact_command = typed(&self.compact_command);
+        values.stage_prompts.insert(form.stage.to_string(), self.stage_words.read(cx).value().to_string());
+        // A stage with no words has no entry.
+        values.stage_prompts.retain(|_, words| !words.trim().is_empty());
+        // A folder that follows the settings for every folder has none of its own.
+        let settings = (form.folder.is_none() || form.own).then_some(values);
+        let (core, folder) = (self.core.clone(), form.folder);
+        self.busy = true;
+        self.said = None;
+        cx.spawn(async move |this, cx| {
+            let stored = core.spawn({
+                let core = core.clone();
+                async move { core.set_task_settings(folder, settings).await }
+            });
+            let stored = stored.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match stored {
+                    Ok(()) => this.settings = None,
+                    Err(error) => this.said = Some((true, error.into())),
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1030,6 +1299,17 @@ impl TasksView {
                 .disabled(form.of.is_some() && form.folder != Some(*folder))
                 .on_click(cx.listener(move |this, _, _, cx| this.choose_folder(to, cx)))
         });
+        let templates = self.templates.iter().enumerate().map(|(index, template)| {
+            let id = template.id;
+            h_flex()
+                .gap_0p5()
+                .child(div().id(("task-template", index)).test_support().child(
+                    Button::new(("task-template-button", index)).outline().xsmall().label(SharedString::from(template.name.clone())).on_click(cx.listener(move |this, _, window, cx| this.use_template(id, window, cx))),
+                ))
+                .child(div().id(("task-template-drop", index)).test_support().child(
+                    Button::new(("task-template-drop-button", index)).ghost().xsmall().label("✕").tooltip(t("templateDelete")).on_click(cx.listener(move |this, _, _, cx| this.drop_template(id, cx))),
+                ))
+        });
         v_flex()
             .gap_2()
             .p_3()
@@ -1042,6 +1322,16 @@ impl TasksView {
             .child(h_flex().gap_1().flex_wrap().children(agents))
             .child(label(self.catalog.t("Automations.folder").into()))
             .child(h_flex().gap_1().flex_wrap().children(folders))
+            .child(label(t("baseBranch")))
+            .child(div().id("task-base").test_support().child(Input::new(&self.base).small()))
+            .child(div().text_xs().text_color(muted).child(t("baseBranchHint")))
+            // Kept to make others from: pressed, one fills the form; what the form holds can be kept as another.
+            .child(label(t("templates")))
+            .when(self.templates.is_empty(), |form| form.child(div().text_xs().text_color(muted).child(t("templatesEmpty"))))
+            .child(h_flex().gap_1().flex_wrap().children(templates))
+            .child(h_flex().child(div().id("task-template-keep").test_support().child(
+                Button::new("task-template-keep-button").ghost().xsmall().label(t("templateSaveCurrent")).on_click(cx.listener(|this, _, _, cx| this.keep_template(cx))),
+            )))
             .child(
                 h_flex()
                     .gap_2()
@@ -1053,6 +1343,161 @@ impl TasksView {
                             .child(Button::new("task-save-button").primary().small().label(t("save")).on_click(cx.listener(|this, _, _, cx| this.save_form(cx)))),
                     )
                     .child(Button::new("task-form-cancel").ghost().small().label(t("cancel")).on_click(cx.listener(|this, _, _, cx| this.close_form(cx)))),
+            )
+            .into_any_element()
+    }
+
+    /// The form the settings of tasks are changed in: what is set scrolls,
+    /// and storing it or leaving it stays in sight below.
+    fn render_settings(&self, form: &SettingsForm, cx: &mut Context<Self>) -> AnyElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(&format!("Tasks.{key}")).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let label = |text: SharedString| div().text_xs().text_color(muted).child(text);
+        let hint = |text: SharedString| div().text_xs().text_color(muted).child(text);
+        let chip = |id: SharedString, on: bool, name: SharedString| Button::new(id).xsmall().selected(on).when(on, |button| button.outline()).when(!on, |button| button.ghost()).label(name);
+        let tick = |id: &'static str, on: bool, words: SharedString| h_flex().id(id).test_support().gap_2().items_center().cursor_pointer().text_xs().child(div().flex_none().child(if on { "☑" } else { "☐" })).child(words);
+        let values = &form.values;
+        // Whose settings: every folder's, or one project's.
+        let scopes = std::iter::once((None, t("settingsScopeGlobal"))).chain(self.folders.iter().map(|(folder, name)| (Some(*folder), name.clone()))).enumerate().map(|(index, (folder, name))| {
+            div().id(("task-settings-scope", index)).test_support().child(
+                chip(SharedString::from(format!("task-settings-scope-button-{index}")), form.folder == folder, name).on_click(cx.listener(move |this, _, _, cx| this.open_settings(folder, None, cx))),
+            )
+        });
+        let folder = form.folder;
+        let sources = folder.map(|_| {
+            v_flex()
+                .gap_1()
+                .child(label(t("settingsSource")))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().id("task-settings-source-global").test_support().child(
+                            chip("task-settings-source-global-button".into(), !form.own, t("settingsSourceGlobal")).on_click(cx.listener(move |this, _, _, cx| this.open_settings(folder, Some(false), cx))),
+                        ))
+                        .child(div().id("task-settings-source-custom").test_support().child(
+                            chip("task-settings-source-custom-button".into(), form.own, t("settingsSourceCustom")).on_click(cx.listener(move |this, _, _, cx| this.open_settings(folder, Some(true), cx))),
+                        )),
+                )
+                .child(hint(t(if form.own { "settingsSourceCustomHint" } else { "settingsSourceGlobalFollow" })))
+        });
+        let fields = (form.folder.is_none() || form.own).then(|| {
+            let agents = std::iter::once((None, SharedString::from("—"))).chain(self.agents.iter().map(|(agent, name)| (Some(agent.clone()), name.clone()))).enumerate().map(|(index, (agent, name))| {
+                let on = values.default_agent_type == agent;
+                div().id(("task-settings-agent", index)).test_support().child(
+                    chip(SharedString::from(format!("task-settings-agent-button-{index}")), on, name).on_click(cx.listener(move |this, _, _, cx| {
+                        let agent = agent.clone();
+                        this.set_setting(move |values| values.default_agent_type = agent, cx);
+                    })),
+                )
+            });
+            let step = |id: &'static str, sign: &'static str| div().id(id).test_support().child(Button::new(SharedString::from(format!("{id}-button"))).outline().xsmall().label(sign));
+            let squash = values.merge_strategy != "merge";
+            let stage = STAGES.iter().find(|(stage, ..)| *stage == form.stage).unwrap_or(&STAGES[0]);
+            let stages = STAGES.iter().enumerate().map(|(index, (stage, name, ..))| {
+                let stage = *stage;
+                // One that has words says so, whichever is in the box.
+                let has = values.stage_prompts.get(stage).is_some_and(|words| !words.trim().is_empty()) && form.stage != stage;
+                let name: SharedString = if has { format!("{} •", self.catalog.t(name)).into() } else { self.catalog.t(name).into() };
+                div().id(("task-settings-stage", index)).test_support().child(
+                    chip(SharedString::from(format!("task-settings-stage-button-{index}")), form.stage == stage, name).on_click(cx.listener(move |this, _, window, cx| this.show_stage(stage, window, cx))),
+                )
+            });
+            v_flex()
+                .gap_2()
+                .child(div().pt_1().text_xs().font_weight(FontWeight::MEDIUM).child(t("settingsTabGeneral")))
+                .child(label(t("settingsAgent")))
+                .child(h_flex().gap_1().flex_wrap().children(agents))
+                .child(tick("task-settings-auto-process", values.auto_process, t("settingsAutoProcess")).on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.auto_process = !values.auto_process, cx))))
+                .child(hint(t("settingsAutoProcessHint")))
+                .child(label(t("settingsMaxConcurrent")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(step("task-settings-concurrent-less", "−").on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.max_concurrent -= 1, cx))))
+                        .child(div().w_8().text_center().text_sm().child(values.max_concurrent.to_string()))
+                        .child(step("task-settings-concurrent-more", "+").on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.max_concurrent += 1, cx))))
+                        .child(hint(t("settingsMaxConcurrentHint"))),
+                )
+                .child(label(t("settingsAutoCompact")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(step("task-settings-compact-less", "−").on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.auto_compact_percent -= 5, cx))))
+                        .child(div().w_12().text_center().text_sm().child(format!("{}%", values.auto_compact_percent)))
+                        .child(step("task-settings-compact-more", "+").on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.auto_compact_percent += 5, cx)))),
+                )
+                .child(hint(t("settingsAutoCompactHint")))
+                .child(label(t("settingsCompactCommand")))
+                .child(div().id("task-settings-compact-command").test_support().child(Input::new(&self.compact_command).small()))
+                .child(hint(t("settingsCompactCommandHint")))
+                .child(div().pt_1().text_xs().font_weight(FontWeight::MEDIUM).child(t("settingsTabMerge")))
+                .child(label(t("settingsMergeStrategy")))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().id("task-settings-squash").test_support().child(
+                            chip("task-settings-squash-button".into(), squash, t("strategySquash")).on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.merge_strategy = "squash".into(), cx))),
+                        ))
+                        .child(div().id("task-settings-merge").test_support().child(
+                            chip("task-settings-merge-button".into(), !squash, t("strategyMerge")).on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.merge_strategy = "merge".into(), cx))),
+                        )),
+                )
+                .child(hint(t(if squash { "strategySquashHint" } else { "strategyMergeHint" })))
+                .child(tick("task-settings-auto-merge", values.auto_merge, t("settingsAutoMerge")).on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.auto_merge = !values.auto_merge, cx))))
+                .child(hint(t("settingsAutoMergeHint")))
+                .child(tick("task-settings-delete-worktree", values.delete_worktree_default, t("settingsDeleteWorktree")).on_click(cx.listener(|this, _, _, cx| this.set_setting(|values| values.delete_worktree_default = !values.delete_worktree_default, cx))))
+                .child(label(t("settingsPreflight")))
+                .child(div().id("task-settings-preflight").test_support().child(Input::new(&self.preflight).small()))
+                .child(hint(t("settingsPreflightHint")))
+                .child(div().pt_1().text_xs().font_weight(FontWeight::MEDIUM).child(t("settingsTabWorktree")))
+                .child(label(t("settingsWorktreeRoot")))
+                .child(div().id("task-settings-root").test_support().child(Input::new(&self.worktree_root).small()))
+                .child(hint(t("settingsWorktreeRootHint")))
+                .child(label(t("settingsInitCommand")))
+                .child(div().id("task-settings-init").test_support().child(Input::new(&self.init_command).small()))
+                .child(hint(t("settingsInitCommandHint")))
+                .child(div().pt_1().text_xs().font_weight(FontWeight::MEDIUM).child(t("settingsTabPrompts")))
+                .child(hint(t("settingsPromptsIntro")))
+                .child(h_flex().gap_1().flex_wrap().children(stages))
+                .child(div().id("task-settings-words").test_support().child(Textarea::new(&self.stage_words)))
+                .child(hint(self.catalog.t(stage.3).into()))
+        });
+        let whose: SharedString = form.folder.map_or_else(|| t("settingsScopeGlobal"), |folder| self.folder_name(folder));
+        let set = v_flex()
+            .id("task-settings-fields")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_2()
+            .child(label(t("settingsScope")))
+            .child(h_flex().gap_1().flex_wrap().children(scopes))
+            .when(form.folder.is_none(), |set| set.child(hint(t("settingsScopeGlobalHint"))))
+            .children(sources)
+            .children(fields);
+        v_flex()
+            .id("task-settings")
+            .test_support()
+            .size_full()
+            .p_3()
+            .gap_2()
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("settingsTitle")))
+            .child(hint(self.catalog.tf("Tasks.settingsDescription", &[("folder", whose.to_string().into())]).into()))
+            .child(set)
+            .children(self.said.clone().map(|(failed, words)| div().flex_none().text_xs().text_color(if failed { theme.danger } else { theme.success }).child(words)))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(div().id("task-settings-save").test_support().child(
+                        Button::new("task-settings-save-button").primary().small().label(t("save")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                    ))
+                    .child(div().id("task-settings-cancel").test_support().child(
+                        Button::new("task-settings-cancel-button").ghost().small().label(t("cancel")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.leave_settings(cx))),
+                    )),
             )
             .into_any_element()
     }
@@ -1313,6 +1758,9 @@ impl Render for TasksView {
                         .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
                 ),
             )
+            .child(div().id("tasks-settings").test_support().child(
+                Button::new("tasks-settings-button").ghost().small().label(t("settingsTitle")).on_click(cx.listener(|this, _, _, cx| this.open_settings(None, None, cx))),
+            ))
             .child(div().id("tasks-view").test_support().child(
                 Button::new("tasks-view-button").ghost().small().label(t(if self.as_list { "viewSwitchToBoard" } else { "viewSwitchToList" })).on_click(cx.listener(|this, _, _, cx| {
                     let as_list = !this.as_list;
@@ -1481,7 +1929,10 @@ impl Render for TasksView {
             None => h_flex().id("tasks-board").flex_1().min_w_0().h_full().items_start().overflow_y_scroll().children(columns).into_any_element(),
         };
         let said = self.said.clone().map(|(failed, words)| div().px_3().pb_2().text_xs().text_color(if failed { cx.theme().danger } else { cx.theme().success }).child(words));
+        // The settings stand by themselves: they fill their side and keep their own buttons in sight.
+        let settings = self.settings.clone().map(|form| self.render_settings(&form, cx));
         let detail: Option<AnyElement> = match (&self.form, self.selected.and_then(|id| self.task(id)).cloned()) {
+            _ if settings.is_some() => None,
             (Some(form), _) => Some(self.render_form(form, cx)),
             (None, Some(task)) => Some(self.render_detail(&task, cx)),
             (None, None) => None,
@@ -1492,6 +1943,7 @@ impl Render for TasksView {
                 .min_h_0()
                 .items_start()
                 .child(board)
+                .children(settings.map(|settings| div().w(px(460.)).flex_none().h_full().child(settings)))
                 .children(detail.map(|detail| v_flex().id("task-detail").w(px(420.)).flex_none().h_full().overflow_y_scroll().child(detail).children(said))),
         )
     }

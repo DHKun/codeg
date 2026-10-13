@@ -3889,6 +3889,11 @@ impl Shell {
                     view.update(cx, |view, cx| view.start_first(cx));
                 }
             }
+            DevCommand::Tasks { settings: true, .. } => {
+                if let Some(view) = self.tasks_page() {
+                    view.update(cx, |view, cx| view.open_settings(None, None, cx));
+                }
+            }
             DevCommand::Tasks { list: true, .. } => {
                 if let Some(view) = self.tasks_page() {
                     view.update(cx, |view, cx| {
@@ -3904,7 +3909,7 @@ impl Shell {
                     drop(core.spawn({
                         let core = core.clone();
                         async move {
-                            if let Err(error) = core.save_task(None, folder, title, prompt, agent).await {
+                            if let Err(error) = core.save_task(None, folder, title, prompt, agent, None).await {
                                 tracing::warn!("[native] the task was not made: {error}");
                             }
                         }

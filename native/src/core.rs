@@ -31,6 +31,7 @@ use codeg_lib::native_api::{self, ConversationFilter};
 use crate::credentials::{Credentials, Refused};
 use crate::forge::Failure;
 use crate::packs::{Link, Pack, PackLink, PackSkill};
+use crate::tasks::TaskSettings;
 use crate::providers::{InUse, Provider};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEvent, WebEventBroadcaster};
 use tokio::sync::broadcast;
@@ -426,6 +427,7 @@ fn task_of(info: codeg_lib::models::WorkTaskInfo) -> crate::tasks::Task {
                 gitlab: text("provider").as_deref() == Some("gitlab"),
             })
         }),
+        wanted_base: info.config.get("base_branch").and_then(|base| base.as_str()).filter(|base| !base.is_empty()).map(str::to_string),
         scheduled: info.scheduled_at.map(|at| at.timestamp_millis()),
         updated: info.updated_at.timestamp_millis(),
         archived: info.archived_at.is_some(),
@@ -2859,7 +2861,7 @@ impl Core {
     /// with another title, description or agent. Its other settings (the
     /// mode and options its agent runs with, pictures in its description,
     /// the branch it starts from) are kept. Returns its id.
-    pub async fn save_task(&self, id: Option<i32>, folder: i32, title: String, prompt: String, agent: Option<String>) -> Result<i32, String> {
+    pub async fn save_task(&self, id: Option<i32>, folder: i32, title: String, prompt: String, agent: Option<String>, base: Option<String>) -> Result<i32, String> {
         use codeg_lib::commands::work_task::{work_task_create_core, work_task_get_core, work_task_update_core};
         use serde_json::json;
         let state = &self.state;
@@ -2873,12 +2875,65 @@ impl Core {
             config["display_text"] = json!(prompt);
         }
         config["agent_type"] = json!(agent);
+        // The branch it starts from and lands on; none means whichever the folder has out when it starts.
+        config["base_branch"] = json!(base);
         let draft = serde_json::from_value(json!({ "folder_id": folder, "title": title, "config": config })).map_err(|error| error.to_string())?;
         let saved = match id {
             Some(id) => work_task_update_core(&state.emitter, &state.db, &state.chat_channel_manager, id, draft).await,
             None => work_task_create_core(&state.emitter, &state.db, draft).await,
         };
         saved.map(|info| info.id).map_err(|error| error.to_string())
+    }
+
+    /// How tasks are run unless a task says otherwise: the settings for
+    /// every folder, and with a folder, that folder's own where it has any.
+    pub async fn task_settings(&self, folder: Option<i32>) -> Result<(TaskSettings, Option<TaskSettings>), String> {
+        use codeg_lib::commands::work_task::{work_task_settings_get_core, work_task_settings_get_own_core};
+        let everywhere = work_task_settings_get_core(&self.state.db, codeg_lib::db::service::work_task_service::GLOBAL_SETTINGS_FOLDER_ID).await.map_err(task_words)?;
+        let own = match folder {
+            Some(folder) => work_task_settings_get_own_core(&self.state.db, folder).await.map_err(task_words)?,
+            None => None,
+        };
+        Ok((everywhere, own))
+    }
+
+    /// Store the settings for every folder (`folder` of `None`), or a
+    /// folder's own; a folder given none follows those for every folder again.
+    pub async fn set_task_settings(&self, folder: Option<i32>, settings: Option<TaskSettings>) -> Result<(), String> {
+        use codeg_lib::commands::work_task::{work_task_settings_delete_core, work_task_settings_set_core};
+        let state = &self.state;
+        let everywhere = codeg_lib::db::service::work_task_service::GLOBAL_SETTINGS_FOLDER_ID;
+        match (folder, settings) {
+            (folder, Some(settings)) => work_task_settings_set_core(&state.emitter, &state.db, folder.unwrap_or(everywhere), settings).await.map_err(task_words),
+            (Some(folder), None) => work_task_settings_delete_core(&state.emitter, &state.db, folder).await.map_err(task_words),
+            (None, None) => Err("the settings for every folder have nothing to fall back to".into()),
+        }
+    }
+
+    /// The tasks kept to make others from.
+    pub async fn task_templates(&self) -> Vec<crate::tasks::Template> {
+        let kept = codeg_lib::commands::work_task::work_task_template_list_core(&self.state.db).await.unwrap_or_default();
+        kept.into_iter()
+            .map(|kept| crate::tasks::Template {
+                id: kept.id,
+                name: kept.name,
+                title: kept.title,
+                prompt: automation_prompt(&kept.config),
+                agent: kept.config.get("agent_type").and_then(|agent| agent.as_str()).map(str::to_string),
+            })
+            .collect()
+    }
+
+    /// Keep a title, a description and an agent under a name, to make tasks from.
+    pub async fn save_task_template(&self, name: String, title: String, prompt: String, agent: Option<String>) -> Result<i32, String> {
+        use serde_json::json;
+        let config = json!({ "prompt_blocks": [{ "type": "text", "text": prompt }], "display_text": prompt, "agent_type": agent });
+        let draft = serde_json::from_value(json!({ "name": name, "title": title, "config": config })).map_err(|error| error.to_string())?;
+        codeg_lib::commands::work_task::work_task_template_save_core(&self.state.db, draft).await.map(|kept| kept.id).map_err(task_words)
+    }
+
+    pub async fn delete_task_template(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::work_task::work_task_template_delete_core(&self.state.db, id).await.map_err(task_words)
     }
 
     /// Have a task done: it waits its turn, gets a worktree of its own,
