@@ -34,6 +34,15 @@
       "rebased": "已变基到 {branchName}",
       "rebaseContinued": "变基完成",
       "rebaseAborted": "变基已中止"
+    },
+    "packs": {
+      "description": "由 Codeg 集中存放（~/.codeg/skills）、再链接给各个智能体的成套技能：自带的编码专家和科学研究两类，以及你自己写的。按智能体分别开关。",
+      "importHint": "要导入的技能所在的文件夹（里面要有 SKILL.md），也可以直接指向 SKILL.md 文件。",
+      "pathPlaceholder": "/path/to/skill",
+      "browse": "选择文件夹…",
+      "notWritten": "自带的技能还没有写入共享库：安装版启动时会写入。在此之前可以查看，不能启用。",
+      "choose": "从左侧选一个技能，查看它的内容，并按智能体开关。",
+      "noneOfYourOwn": "还没有你自己的技能：点「新建」写一个，或者「导入」一个文件夹。"
     }
   }
 }

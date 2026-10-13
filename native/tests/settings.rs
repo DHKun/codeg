@@ -30,6 +30,13 @@
 //! narrows the list, removing asks first, and a folder's own are shown
 //! apart from the agent's.
 //!
+//! The packs of skills: what the application carries is listed before it
+//! is in the store and cannot be given until it is; written there, a skill
+//! is given to an agent as a link into the store and taken away again; the
+//! user's own are made, changed, copied, removed (asked about first) and
+//! brought in from a directory; and a skill the agent has under the same
+//! name is never written over.
+//!
 //! The browser the agents borrow: no `bsk` of the machine's is looked for,
 //! a stand-in that is named is asked what it knows, its skill is installed
 //! and updated for an agent in this run's home, a refusal is shown in its
@@ -56,6 +63,7 @@ use codeg_native::browser::{Asked, Outcome, Tool};
 use codeg_native::core::Core;
 use codeg_native::custom::Kind as Custom;
 use codeg_native::fonts::{Fonts, Slot, TerminalFont};
+use codeg_native::packs::{Doing as PackDoing, Link as PackLink, Pack};
 use codeg_native::proxy::Proxy;
 use codeg_native::skills::Mode as SkillMode;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
@@ -658,6 +666,158 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     press(cx, "skills-scope-global");
     until(cx, &shell, "the agent's own again", |_, cx| skills.read(cx).is_settled() && skills.read(cx).listed(cx).len() == 1);
     assert_eq!(names(cx), ["review"]);
+
+    // ---- the packs of skills --------------------------------------------------
+
+    // The store is under the home directory, and nothing has written it yet.
+    let store = home.join(".codeg/skills");
+    assert!(!store.exists());
+    shell.update(cx, |shell, cx| shell.show_settings(Section::SkillPacks, cx));
+    until(cx, &shell, "the packs part of the page", |shell, _| shell.packs_view().is_some());
+    let packs = shell.update(cx, |shell, _| shell.packs_view()).unwrap();
+    until(cx, &shell, "the experts", |_, cx| packs.read(cx).is_settled());
+    let in_pack = |cx: &mut TestAppContext| packs.update(cx, |packs, cx| packs.listed(cx).into_iter().cloned().collect::<Vec<_>>());
+    let pack_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| packs.read(cx).is_settled() && packs.read(cx).said().is_some());
+        packs.update(cx, |packs, _| packs.said()).unwrap()
+    };
+    // What the application carries is listed, in the language of the page,
+    // before any of it is in the store.
+    let experts = in_pack(cx);
+    assert_eq!((packs.update(cx, |packs, _| packs.pack()), experts.len(), packs.update(cx, |packs, _| packs.failure())), (Pack::Experts, 14, None));
+    assert!(experts.iter().all(|skill| !skill.stored && !skill.changed), "{experts:?}");
+    let first = experts[0].clone();
+    assert_eq!((first.id.as_str(), first.name.as_str(), first.category.as_deref()), ("brainstorming", "头脑风暴", Some("discovery")));
+    let offered = packs.update(cx, |packs, _| packs.agents());
+    assert!(offered.contains(&AgentType::ClaudeCode) && !offered.contains(&fake), "{offered:?}");
+    let claude = offered.iter().position(|agent| *agent == AgentType::ClaudeCode).unwrap();
+    // Chosen, it is read from the application's own copy; it cannot be given
+    // to an agent while there is nothing in the store to link to.
+    click(cx, ("pack-row", 0));
+    until(cx, &shell, "the expert's text", |_, cx| packs.read(cx).text().is_some());
+    assert!(packs.update(cx, |packs, _| packs.text().is_some_and(|text| text.starts_with("---\nname: brainstorming"))));
+    assert_eq!(packs.update(cx, |packs, _| packs.link("brainstorming", AgentType::ClaudeCode)), Some(PackLink::Off));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pack-not-written").is_some(), "it is said that the store does not hold it yet");
+    })
+    .unwrap();
+    packs.update(cx, |packs, cx| packs.toggle(AgentType::ClaudeCode, cx));
+    cx.run_until_parked();
+    assert!(packs.update(cx, |packs, _| packs.is_settled() && packs.said().is_none()) && !own.join("brainstorming").exists() && !store.exists());
+
+    // Written into the store (the installed program does it when it starts): all of both packs, none twice.
+    assert_eq!(runtime.block_on(core.install_bundled_packs()), Ok((27, 0, 0)));
+    assert_eq!(runtime.block_on(core.install_bundled_packs()), Ok((0, 0, 0)));
+    assert!(store.join("brainstorming/SKILL.md").is_file());
+    press(cx, "pack-refresh");
+    until(cx, &shell, "the experts in the store", |_, cx| packs.read(cx).is_settled() && packs.read(cx).listed(cx).iter().all(|skill| skill.stored));
+
+    // Given to Claude Code: a link in its skills that leads into the store. Taken away, the link is gone and the store is as it was.
+    click(cx, ("pack-agent", claude));
+    assert_eq!(pack_told(cx, "the expert to be given"), (false, "已启用 1 个链接".to_string()));
+    until(cx, &shell, "the link to be seen", |_, cx| packs.read(cx).is_settled() && packs.read(cx).link("brainstorming", AgentType::ClaudeCode) == Some(PackLink::On));
+    assert!(own.join("brainstorming").is_symlink());
+    assert_eq!(std::fs::canonicalize(own.join("brainstorming")).unwrap(), std::fs::canonicalize(store.join("brainstorming")).unwrap());
+    click(cx, ("pack-agent", claude));
+    assert_eq!(pack_told(cx, "the expert to be taken away"), (false, "已禁用 1 个链接".to_string()));
+    until(cx, &shell, "the link to be gone", |_, cx| packs.read(cx).is_settled() && packs.read(cx).link("brainstorming", AgentType::ClaudeCode) == Some(PackLink::Off));
+    assert!(!own.join("brainstorming").exists() && !own.join("brainstorming").is_symlink() && store.join("brainstorming/SKILL.md").is_file());
+
+    // The science skills are another pack of the same store; the search narrows either.
+    press(cx, "pack-science");
+    until(cx, &shell, "the science skills", |_, cx| packs.read(cx).is_settled() && packs.read(cx).listed(cx).len() == 13);
+    assert!(packs.update(cx, |packs, _| packs.pack() == Pack::Science && packs.selected().is_none()));
+    let wanted = in_pack(cx)[3].id.clone();
+    type_into(cx, "pack-search", &wanted);
+    assert!(in_pack(cx).iter().any(|skill| skill.id == wanted) && in_pack(cx).len() < 13);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("pack-search", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    assert_eq!(in_pack(cx).len(), 13);
+
+    // The user's own: none yet. A new one needs an id, and one that no pack of the application's has.
+    press(cx, "pack-custom");
+    until(cx, &shell, "the user's own skills", |_, cx| packs.read(cx).is_settled() && packs.read(cx).pack() == Pack::Custom);
+    assert!(in_pack(cx).is_empty());
+    press(cx, "pack-new");
+    assert_eq!(packs.update(cx, |packs, _| packs.doing()), PackDoing::Drafting);
+    press(cx, "pack-confirm");
+    assert_eq!(packs.update(cx, |packs, _| packs.said()), Some((true, "请输入技能 ID".to_string())));
+    type_into(cx, "pack-name", "brainstorming");
+    press(cx, "pack-confirm");
+    let refused = pack_told(cx, "the refusal of an id that is taken");
+    assert!(refused.0 && refused.1.starts_with("保存技能失败") && refused.1.contains("built-in"), "{refused:?}");
+    assert_eq!(packs.update(cx, |packs, _| packs.doing()), PackDoing::Drafting, "what was typed is still there to be put right");
+    type_into(cx, "pack-name", "house-style");
+    press(cx, "pack-confirm");
+    until(cx, &shell, "the new skill", |_, cx| packs.read(cx).is_settled() && packs.read(cx).listed(cx).len() == 1 && packs.read(cx).text().is_some());
+    assert_eq!(packs.update(cx, |packs, _| (packs.said(), packs.doing(), packs.selected().map(str::to_string))), (Some((false, "已创建自定义技能".to_string())), PackDoing::Reading, Some("house-style".to_string())));
+    assert!(std::fs::read_to_string(store.join("house-style/SKILL.md")).unwrap().starts_with("---\nname: my-skill\n"));
+    assert_eq!(in_pack(cx)[0].name, "my-skill", "it goes by the name its head gives it");
+
+    // Changed and stored.
+    press(cx, "pack-edit");
+    assert_eq!(packs.update(cx, |packs, _| packs.doing()), PackDoing::Editing);
+    let house = "---\nname: house-style\ndescription: How this house writes.\n---\n\n# House style\n\nShort sentences.\n";
+    type_into(cx, "pack-text", house);
+    press(cx, "pack-confirm");
+    until(cx, &shell, "the change to be stored", |_, cx| packs.read(cx).is_settled() && packs.read(cx).text() == Some(house));
+    assert_eq!(packs.update(cx, |packs, _| packs.said()), Some((false, "已更新自定义技能".to_string())));
+    assert_eq!(std::fs::read_to_string(store.join("house-style/SKILL.md")).unwrap(), house);
+    until(cx, &shell, "its new name", |_, cx| packs.read(cx).is_settled() && packs.read(cx).listed(cx)[0].name == "house-style");
+
+    // Copied under another id: the copy is the one shown.
+    press(cx, "pack-copy");
+    assert_eq!(packs.update(cx, |packs, _| packs.doing()), PackDoing::Copying);
+    press(cx, "pack-confirm");
+    until(cx, &shell, "the copy", |_, cx| packs.read(cx).is_settled() && packs.read(cx).listed(cx).len() == 2 && packs.read(cx).text().is_some());
+    assert_eq!(packs.update(cx, |packs, _| (packs.said(), packs.selected().map(str::to_string))), (Some((false, "已复制技能".to_string())), Some("house-style-copy".to_string())));
+    assert_eq!(std::fs::read_to_string(store.join("house-style-copy/SKILL.md")).unwrap(), house);
+
+    // Given to an agent and then removed: asked about first, and then gone from the store and from the agent.
+    click(cx, ("pack-agent", claude));
+    until(cx, &shell, "the copy to be given", |_, cx| packs.read(cx).is_settled() && packs.read(cx).link("house-style-copy", AgentType::ClaudeCode) == Some(PackLink::On));
+    assert!(own.join("house-style-copy").is_symlink());
+    press(cx, "pack-remove");
+    assert!(packs.update(cx, |packs, _| packs.asks_to_remove()));
+    cx.run_until_parked();
+    assert!(store.join("house-style-copy").exists(), "asking removes nothing");
+    press(cx, "pack-remove-confirm");
+    until(cx, &shell, "the copy to go", |_, cx| packs.read(cx).is_settled() && packs.read(cx).listed(cx).len() == 1);
+    assert_eq!(packs.update(cx, |packs, _| (packs.said(), packs.selected().map(str::to_string))), (Some((false, "已删除 1 个技能".to_string())), None));
+    assert!(!store.join("house-style-copy").exists() && !own.join("house-style-copy").is_symlink() && store.join("house-style/SKILL.md").is_file());
+
+    // Brought in from a directory: it keeps the directory's name. Claude Code
+    // has a skill of its own by that name (a real directory, from above):
+    // that is said, the skill is not given, and Claude Code's own is as it was.
+    let elsewhere = sandbox.workspace.join("review");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("SKILL.md"), "---\nname: review\ndescription: The shared way to review.\n---\n\n# Review\n").unwrap();
+    std::fs::write(elsewhere.join("checklist.md"), "- read it\n").unwrap();
+    press(cx, "pack-import");
+    assert_eq!(packs.update(cx, |packs, _| packs.doing()), PackDoing::Importing);
+    press(cx, "pack-confirm");
+    assert_eq!(packs.update(cx, |packs, _| packs.said()), Some((true, "请输入技能 ID".to_string())));
+    type_into(cx, "pack-path", "/no/such/place");
+    press(cx, "pack-confirm");
+    let refused = pack_told(cx, "the refusal of a place that is not there");
+    assert!(refused.0 && refused.1.starts_with("导入技能失败"), "{refused:?}");
+    type_into(cx, "pack-path", elsewhere.to_str().unwrap());
+    press(cx, "pack-confirm");
+    until(cx, &shell, "the skill brought in", |_, cx| packs.read(cx).is_settled() && packs.read(cx).listed(cx).len() == 2 && packs.read(cx).text().is_some());
+    assert_eq!(packs.update(cx, |packs, _| (packs.said(), packs.selected().map(str::to_string))), (Some((false, "已导入技能".to_string())), Some("review".to_string())));
+    assert!(store.join("review/SKILL.md").is_file() && store.join("review/checklist.md").is_file());
+    assert_eq!(packs.update(cx, |packs, _| packs.link("review", AgentType::ClaudeCode)), Some(PackLink::Blocked));
+    click(cx, ("pack-agent", claude));
+    let refused = pack_told(cx, "the refusal to write over the agent's own");
+    assert!(refused.0 && refused.1.starts_with("应用更改失败") && refused.1.contains("real directory"), "{refused:?}");
+    assert!(!own.join("review").is_symlink());
+    assert_eq!(std::fs::read_to_string(own.join("review/SKILL.md")).unwrap(), rewritten);
 
     // ---- MCP servers --------------------------------------------------------
 

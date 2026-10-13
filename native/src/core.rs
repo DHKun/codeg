@@ -6,10 +6,10 @@
 //! runtime of its own; the UI reaches it through [`Core::spawn`].
 //!
 //! Background tasks are started here as the features that need them are
-//! built, not all at once (see docs/native/ARCHITECTURE.md). In particular
-//! the bundled-skills installer is not started yet: it writes to
-//! `~/.codeg/skills` whatever `CODEG_HOME` says, which would touch the
-//! Tauri build's files during development.
+//! built, not all at once (see docs/native/ARCHITECTURE.md). The
+//! bundled-skills installer is not among them: it writes to
+//! `~/.codeg/skills` whatever `CODEG_HOME` says, so the window starts it,
+//! and only in a run whose home that is (`packs::owns_the_store`).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -28,6 +28,7 @@ use codeg_lib::models::{AgentType, DbConversationSummary, FolderDetail};
 use codeg_lib::native_api::{self, ConversationFilter};
 
 use crate::credentials::{Credentials, Refused};
+use crate::packs::{Link, Pack, PackLink, PackSkill};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEvent, WebEventBroadcaster};
 use tokio::sync::broadcast;
 
@@ -2288,6 +2289,153 @@ impl Core {
     pub async fn delete_agent_skill(&self, agent: AgentType, scope: SkillScope, id: String, workspace: Option<String>) -> Result<(), String> {
         self.may_touch_agent_files()?;
         codeg_lib::commands::acp::acp_delete_agent_skill(agent, scope, id, workspace).await.map_err(skill_words)
+    }
+
+    // ---- the packs of skills ---------------------------------------------------
+
+    /// Put the packs the application comes with (the experts, the science
+    /// skills) into the store they are kept in, under the home directory:
+    /// what is not there is written, what the application has a newer
+    /// copy of is renewed, and what the user changed is left. Returns how
+    /// many were written, how many renewed, and how many failed.
+    pub async fn install_bundled_packs(&self) -> Result<(usize, usize, usize), String> {
+        self.may_touch_agent_files()?;
+        let experts = codeg_lib::commands::experts::ensure_central_experts_installed().await;
+        let science = codeg_lib::commands::science::ensure_central_science_installed().await;
+        Ok((
+            experts.installed_count + science.installed_count,
+            experts.updated_count + science.updated_count,
+            experts.errors.len() + science.errors.len(),
+        ))
+    }
+
+    /// The skills of a pack, named in `language` (the core's tag for it)
+    /// where the pack has names in several.
+    pub async fn pack_skills(&self, pack: Pack, language: &str) -> Result<Vec<PackSkill>, String> {
+        self.may_touch_agent_files()?;
+        let said = |names: &BTreeMap<String, String>| names.get(language).or_else(|| names.get("en")).cloned();
+        Ok(match pack {
+            Pack::Experts => codeg_lib::commands::experts::experts_list()
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|item| PackSkill {
+                    name: said(&item.metadata.display_name).unwrap_or_else(|| item.metadata.id.clone()),
+                    description: said(&item.metadata.description),
+                    category: Some(item.metadata.category),
+                    id: item.metadata.id,
+                    stored: item.installed_centrally,
+                    changed: item.user_modified,
+                })
+                .collect(),
+            Pack::Science => codeg_lib::commands::science::science_list()
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|item| PackSkill {
+                    name: said(&item.metadata.display_name).unwrap_or_else(|| item.metadata.id.clone()),
+                    description: said(&item.metadata.description),
+                    category: Some(item.metadata.category),
+                    id: item.metadata.id,
+                    stored: item.installed_centrally,
+                    changed: item.user_modified,
+                })
+                .collect(),
+            Pack::Custom => codeg_lib::commands::custom_skills::custom_list()
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|item| PackSkill { id: item.id, name: item.name, description: item.description, category: None, stored: true, changed: false })
+                .collect(),
+        })
+    }
+
+    /// For every skill of a pack and every agent that takes skills: whether
+    /// the agent has it, and if not, what stands in the way.
+    pub async fn pack_links(&self, pack: Pack) -> Result<Vec<PackLink>, String> {
+        use codeg_lib::commands::experts::ExpertLinkState as State;
+        self.may_touch_agent_files()?;
+        let all = match pack {
+            Pack::Experts => codeg_lib::commands::experts::experts_list_all_install_statuses().await.map_err(|error| error.to_string())?,
+            Pack::Science => codeg_lib::commands::science::science_list_all_install_statuses().await.map_err(|error| error.to_string())?,
+            Pack::Custom => codeg_lib::commands::custom_skills::custom_list_all_install_statuses().await.map_err(|error| error.to_string())?,
+        };
+        Ok(all
+            .into_iter()
+            .map(|status| PackLink {
+                skill: status.expert_id,
+                agent: status.agent_type,
+                link: match status.state {
+                    State::NotLinked => Link::Off,
+                    State::LinkedToCodeg => Link::On,
+                    State::LinkedElsewhere => Link::Elsewhere,
+                    State::BlockedByRealDirectory => Link::Blocked,
+                    State::Broken => Link::Broken,
+                },
+            })
+            .collect())
+    }
+
+    /// A pack's skill, as its `SKILL.md` reads.
+    pub async fn pack_skill_text(&self, pack: Pack, id: String) -> Result<String, String> {
+        self.may_touch_agent_files()?;
+        match pack {
+            Pack::Experts => codeg_lib::commands::experts::experts_read_content(id).await.map_err(|error| error.to_string()),
+            Pack::Science => codeg_lib::commands::science::science_read_content(id).await.map_err(|error| error.to_string()),
+            Pack::Custom => codeg_lib::commands::custom_skills::custom_read_skill(id).await.map_err(|error| error.to_string()),
+        }
+    }
+
+    /// Give an agent a pack's skill (a link from the agent's skills into
+    /// the store), or take it away again.
+    pub async fn set_pack_link(&self, pack: Pack, id: String, agent: AgentType, on: bool) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        let asked = vec![codeg_lib::commands::experts::LinkOp { expert_id: id, agent_type: agent, enable: on }];
+        let done = match pack {
+            Pack::Experts => codeg_lib::commands::experts::experts_apply_links(asked).await.map_err(|error| error.to_string())?,
+            Pack::Science => codeg_lib::commands::science::science_apply_links(asked).await.map_err(|error| error.to_string())?,
+            Pack::Custom => codeg_lib::commands::custom_skills::custom_apply_links(asked).await.map_err(|error| error.to_string())?,
+        };
+        match done.into_iter().next() {
+            Some(one) if one.ok => Ok(()),
+            Some(one) => Err(one.error.unwrap_or_else(|| "the link was not made".to_string())),
+            None => Err("nothing was done".to_string()),
+        }
+    }
+
+    /// Write a skill of the user's own into the store: a new one, or with
+    /// `over` the one there is.
+    pub async fn write_custom_skill(&self, id: String, content: String, over: bool) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        let written = match over {
+            true => codeg_lib::commands::custom_skills::custom_save_skill(id, content).await,
+            false => codeg_lib::commands::custom_skills::custom_create_skill(id, content).await,
+        };
+        written.map(drop).map_err(|error| error.to_string())
+    }
+
+    /// A copy of one of the user's skills, under another id.
+    pub async fn duplicate_custom_skill(&self, from: String, to: String) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        codeg_lib::commands::custom_skills::custom_duplicate_skill(from, to).await.map(drop).map_err(|error| error.to_string())
+    }
+
+    /// Take a skill from a directory that holds a `SKILL.md` (or from the
+    /// file itself) into the store. Returns the id it was given.
+    pub async fn import_custom_skill(&self, path: String) -> Result<String, String> {
+        self.may_touch_agent_files()?;
+        codeg_lib::commands::custom_skills::custom_import_skill(path, None).await.map(|item| item.id).map_err(|error| error.to_string())
+    }
+
+    /// Remove one of the user's skills from the store, and from every agent that had it.
+    pub async fn delete_custom_skill(&self, id: String) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        let done = codeg_lib::commands::custom_skills::custom_delete_skills(vec![id]).await.map_err(|error| error.to_string())?;
+        match done.into_iter().next() {
+            Some(one) if one.ok => Ok(()),
+            Some(one) => Err(one.error.unwrap_or_else(|| "the skill was not removed".to_string())),
+            None => Err("nothing was done".to_string()),
+        }
     }
 
     // ---- the browser the agents borrow -----------------------------------------

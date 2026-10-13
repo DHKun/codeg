@@ -57,6 +57,23 @@ impl Locale {
         }
     }
 
+    /// The language's tag, as the web UI's files and the core's data name
+    /// it: `en`, `zh-CN`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Locale::En => "en",
+            Locale::ZhCn => "zh-CN",
+            Locale::ZhTw => "zh-TW",
+            Locale::Ja => "ja",
+            Locale::Ko => "ko",
+            Locale::Es => "es",
+            Locale::De => "de",
+            Locale::Fr => "fr",
+            Locale::Pt => "pt",
+            Locale::Ar => "ar",
+        }
+    }
+
     /// This shell's own messages for the language: Chinese for the two
     /// Chinese ones, English for the rest.
     fn own_source(self) -> &'static str {

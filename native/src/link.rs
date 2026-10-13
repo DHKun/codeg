@@ -112,6 +112,10 @@ pub enum DevCommand {
     /// On the settings page's list of skills: choose the agent that goes by
     /// this name, and the skill at this place in its list.
     Skill { agent: Option<String>, pick: Option<usize> },
+    /// On the settings page's packs of skills: show the pack of this name,
+    /// choose the skill at this place in its list, and give the chosen
+    /// skill to the agent that goes by this name (or take it away again).
+    Pack { pack: Option<String>, pick: Option<usize>, give: Option<String> },
     /// The board of tasks: shown or hidden; with a title and a description,
     /// a task is made first (for the first agent offered unless one is
     /// named, in this folder); with `start`, the first still to do is started.
@@ -212,6 +216,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "tile" => Some(DevCommand::Tile),
         "group" => value("name").map(|name| DevCommand::Group { name, folder: value("folder"), colour: value("colour") }),
         "skill" => Some(DevCommand::Skill { agent: value("agent"), pick: value("pick").and_then(|pick| pick.parse().ok()) }),
+        "pack" => Some(DevCommand::Pack { pack: value("pack"), pick: value("pick").and_then(|pick| pick.parse().ok()), give: value("give") }),
         "tasks" => Some(DevCommand::Tasks {
             make: value("title").zip(value("prompt")),
             folder: value("folder").and_then(|folder| folder.parse().ok()),
@@ -367,6 +372,8 @@ mod tests {
             Some(DevCommand::Group { name: "工作".into(), folder: Some("api".into()), colour: Some("blue".into()) })
         );
         assert_eq!(dev_command("codeg://dev/skill?agent=claude_code&pick=1"), Some(DevCommand::Skill { agent: Some("claude_code".into()), pick: Some(1) }));
+        assert_eq!(dev_command("codeg://dev/pack?pack=science&pick=2"), Some(DevCommand::Pack { pack: Some("science".into()), pick: Some(2), give: None }));
+        assert_eq!(dev_command("codeg://dev/pack?give=claude_code"), Some(DevCommand::Pack { pack: None, pick: None, give: Some("claude_code".into()) }));
         assert_eq!(dev_command("codeg://dev/tasks"), Some(DevCommand::Tasks { make: None, folder: None, agent: None, start: false }));
         assert_eq!(
             dev_command("codeg://dev/tasks?title=t&prompt=do%20it&folder=2"),

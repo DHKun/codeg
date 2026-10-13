@@ -74,7 +74,7 @@
 | B9 | 把库里的委托、反馈、提问、会话信息、对话内创建、浏览器工具、computer use 开关推进运行时 | 各 `apply_persisted_*_config` |
 | B10 | 终端设置同步到连接管理器 | `apply_persisted_terminal_settings` |
 | B11 | 委托监听服务（`codeg-mcp` 伴生进程连它） | `DelegationListener`、`DelegationService` |
-| B12 | 安装内置的专家技能和科研技能到 `~/.codeg/skills/` | `ensure_central_experts_installed`、`ensure_central_science_installed` |
+| B12 | 安装内置的专家技能和科研技能到 `~/.codeg/skills/`（原生端：只有装好的那一份启动时做，见 `ARCHITECTURE.md`「技能包」） | `ensure_central_experts_installed`、`ensure_central_science_installed` |
 | B13 | 聊天渠道的后台任务 | `ChatChannelManager::start_background` |
 | B14 | 生命周期订阅者：把跨连接的状态写库，结算委托 | `lifecycle_subscriber_task` |
 | B15 | 桌宠状态映射 | `pet_state_subscriber_task` |
@@ -216,8 +216,8 @@
 | 6.3 | 自定义 ACP agent 与注册表 | `settings/add-custom-agent-dialog` | `acp_list_custom_agents`、`acp_save_custom_agent`、`acp_fetch_registry_catalog`、`acp_add_registry_agent` | — | 进行中。设置页「智能体」下面的「添加自定义智能体」：手动填写（ID、名称、版本、启动方式 npx / uvx / binary、分发信息 JSON、版本查询命令、MCP 支持），编辑、移除（先确认）。从公开 ACP 注册表里挑选、图标、技能目录的声明没做 |
 | 6.4 | 模型供应商 | `settings/model-provider-settings` | `list_model_providers` 等 4 个 | — | 未开始 |
 | 6.5 | MCP：本地扫描、市场、安装、按 agent 开关 | `settings/mcp-settings` | `mcp_*` 8 个 | — | 进行中。设置页「MCP」一栏：扫描各 agent 配置里的服务器、按 agent 开关、新建、改 JSON、卸载（先确认）、读不了的配置给出警告。市场（搜索、安装）没做 |
-| 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 进行中。设置页「Skills」：选智能体（内置的、已启用的），看它自己的技能或某个打开的文件夹里的技能；搜索；点开一个看元信息和 Markdown 预览；编辑保存；新建（按该智能体的模板起头，名字由核心校验）；删除（先确认）；智能体自带的技能标「系统」、只读。Codeg 自己管理的自定义技能、技能与智能体的矩阵、从智能体导入没做 |
-| 6.7 | 技能包 | `settings/skill-packs-settings` | 同 6.6 及第 12 组 | — | 未开始 |
+| 6.6 | 技能：各 agent 的技能、自定义技能、技能与 agent 的矩阵 | `settings/skills-settings`、`custom-skills-settings`、`skill-agent-matrix` | `acp_*_agent_skill`、`custom_*` 10 个 | — | 进行中。设置页「Skills」：选智能体（内置的、已启用的），看它自己的技能或某个打开的文件夹里的技能；搜索；点开一个看元信息和 Markdown 预览；编辑保存；新建（按该智能体的模板起头，名字由核心校验）；删除（先确认）；智能体自带的技能标「系统」、只读。Codeg 自己管理的自定义技能在「技能包」页（6.7）。技能与智能体的整张矩阵（批量开关）、从智能体导入没做 |
+| 6.7 | 技能包 | `settings/skill-packs-settings` | 同 6.6 及第 12 组 | — | 进行中。设置页「技能包」，三个标签：专家（14 个）、科学研究（13 个）、自定义。左边搜索和列表（名字按界面语言），右边是选中的技能：每个智能体一个开关（开 = 在它的技能目录里放一个指向共享库的链接），同名目录或别处的链接挡着时照核心的说法标出来、不覆盖；下面是 SKILL.md 预览。自定义的可以新建、编辑、复制为新技能、删除（先确认）、从文件夹导入。办公工具那一页、批量开关、从智能体导入、打开中央目录没做 |
 | 6.8 | 外观：主题、字体、自定义 CSS、背景 | `settings/appearance-settings`、`font-settings-section`、`custom-css-dialog` | `update_appearance_mode`、`background_*` | 自定义 CSS 在原生端没有对应物，需要替代方案 | 进行中。明暗主题已做；字体已做（界面、代码、终端各选字体和字号，只用系统已装的字体）。连字和换行开关、内置字体预设、自定义 CSS、背景没做 |
 | 6.9 | 通用：语言、关闭行为、通知与提示音 | `settings/general-settings`、`close-behavior-settings`、`desktop-notification-settings`、`notification-sound-settings` | `*_system_language_settings`、`*_system_close_behavior_settings`、`send_notification`、`notification_identity` | 播放提示音 | 进行中。语言（十种，立即生效并保存）、关闭按钮行为（退出或最小化到托盘）、桌面通知开关和测试通知已做。「每次询问」的关闭方式、按事件细分的通知、提示音没做 |
 | 6.10 | 快捷键 | `settings/shortcut-settings` | — | — | 完成。设置页「快捷键」一栏列出全部键位；十七个动作可以改键（点按钮后按下新的组合键，Esc 放弃）、单个恢复默认、全部恢复默认；和别的动作冲突或不像快捷键的会被拒绝并说明；改动立即生效并保存。切换到第 N 个标签等几样固定的只列出不给改。发送消息和换行的键没有做成可改的 |
@@ -303,8 +303,8 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 状态 |
 |---|---|---|---|---|
-| 12.1 | 专家技能：列表、查看、挂到各 agent | `settings/experts-settings` | `experts_*` 8 个 | 未开始 |
-| 12.2 | 科研技能 | `settings/science-settings` | `science_*` 8 个 | 未开始 |
+| 12.1 | 专家技能：列表、查看、挂到各 agent | `settings/experts-settings` | `experts_*` 8 个 | 已做（在「技能包」页，见 6.7）。按类别分组显示、对话里的专家命令菜单（1.4）没做 |
+| 12.2 | 科研技能 | `settings/science-settings` | `science_*` 8 个 | 已做（同上） |
 | 12.3 | office 工具：检测、安装、技能同步 | `settings/office-tools-settings` | `officecli_*` 12 个 | 未开始 |
 | 12.4 | office 文档实时预览 | `files/office-preview` | `start_office_watch`、`stop_office_watch`、`officecli_render_html` | 未开始 |
 

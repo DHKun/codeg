@@ -34,6 +34,15 @@
       "rebased": "Rebased onto {branchName}",
       "rebaseContinued": "The rebase is done",
       "rebaseAborted": "The rebase was given up"
+    },
+    "packs": {
+      "description": "Sets of skills kept in one place by Codeg (~/.codeg/skills) and linked into each agent: the coding experts and the science skills it comes with, and your own. Switched on per agent.",
+      "importHint": "The folder the skill is in (it must hold a SKILL.md), or the SKILL.md file itself.",
+      "pathPlaceholder": "/path/to/skill",
+      "browse": "Choose a folder…",
+      "notWritten": "The skills Codeg comes with are not in the shared store yet: the installed program writes them when it starts. Until then they can be read here, not switched on.",
+      "choose": "Choose a skill on the left to read it and switch it on per agent.",
+      "noneOfYourOwn": "None of your own yet: write one with New, or bring a folder in with Import."
     }
   }
 }

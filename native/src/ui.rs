@@ -108,6 +108,8 @@ pub enum Section {
     Mcp,
     /// What each agent has been taught.
     Skills,
+    /// The skills kept in one store and handed to the agents.
+    SkillPacks,
     QuickMessages,
     Shortcuts,
     /// Git, and the accounts git servers are signed in to.
@@ -117,12 +119,13 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 12] = [
+    pub const ALL: [Section; 13] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
         Section::Mcp,
         Section::Skills,
+        Section::SkillPacks,
         Section::Collaboration,
         Section::Browser,
         Section::QuickMessages,
@@ -140,6 +143,7 @@ impl Section {
             Section::Agents => "agents",
             Section::Mcp => "mcp",
             Section::Skills => "skills",
+            Section::SkillPacks => "skill_packs",
             Section::Collaboration => "collaboration",
             Section::Browser => "browser",
             Section::QuickMessages => "quick_messages",
@@ -485,6 +489,7 @@ pub struct Shell {
     logs_view: Option<Entity<crate::logs::LogsView>>,
     browser_view: Option<Entity<crate::browser::BrowserView>>,
     skills_view: Option<Entity<crate::skills::SkillsView>>,
+    packs_view: Option<Entity<crate::packs::PacksView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
@@ -666,6 +671,7 @@ impl Shell {
             logs_view: None,
             browser_view: None,
             skills_view: None,
+            packs_view: None,
             mcp_view: None,
             side: None,
             terminals: Vec::new(),
@@ -711,6 +717,18 @@ impl Shell {
         tracing::info!("[native] core ready after {:.0} ms", ms_since_process_start());
         if self.launch.real_agents {
             core.allow_built_in_agents();
+            // The packs of skills the application comes with go into the
+            // store under the home directory, when that store is this run's.
+            let own = std::env::var_os("CODEG_HOME").map(std::path::PathBuf::from);
+            if crate::packs::owns_the_store(own.as_deref(), dirs::home_dir().as_deref()) {
+                let packs = core.clone();
+                drop(core.spawn(async move {
+                    match packs.install_bundled_packs().await {
+                        Ok((written, renewed, failed)) => tracing::info!("[native] bundled skills written={written} renewed={renewed} failed={failed}"),
+                        Err(error) => tracing::warn!("[native] bundled skills were not written: {error}"),
+                    }
+                }));
+            }
         }
         self.status = Status::Ready;
         self.start_event_pump(&core, cx);
@@ -1240,6 +1258,7 @@ impl Shell {
                 let Some(core) = core else { return };
                 let _ = window.update(cx, |_, window, cx| {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
+                    let packs_view = cx.new(|cx| crate::packs::PacksView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
                     let skills_view = cx.new(|cx| crate::skills::SkillsView::new(core.clone(), catalog.clone(), skilled, folders, window, cx));
                     let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
                     let custom_view = cx.new(|cx| crate::custom::CustomAgentsView::new(core.clone(), catalog.clone(), window, cx));
@@ -1269,6 +1288,10 @@ impl Shell {
                             skills_view.update(cx, |view, cx| view.show(cx));
                         }
                         this.skills_view = Some(skills_view);
+                        if this.section == Section::SkillPacks {
+                            packs_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.packs_view = Some(packs_view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
@@ -3540,6 +3563,7 @@ impl Shell {
             DevCommand::DiffLayout => "diff-layout",
             DevCommand::Tile => "tile",
             DevCommand::Skill { .. } => "skill",
+            DevCommand::Pack { .. } => "pack",
             DevCommand::Group { .. } => "group",
             DevCommand::Automations { .. } => "automations",
             DevCommand::Tasks { .. } => "tasks",
@@ -3741,6 +3765,21 @@ impl Shell {
                         None => Ok(()),
                     }
                 });
+            }
+            DevCommand::Pack { pack, pick, give } => {
+                if let Some(view) = &self.packs_view {
+                    view.update(cx, |view, cx| {
+                        if let Some(pack) = pack.and_then(|key| crate::packs::Pack::ALL.into_iter().find(|pack| pack.key() == key)) {
+                            view.choose_pack(pack, cx);
+                        }
+                        if let Some(id) = pick.and_then(|at| view.listed(cx).get(at).map(|skill| skill.id.clone())) {
+                            view.select(id, cx);
+                        }
+                        if let Some(agent) = give.and_then(|wire| view.agents().into_iter().find(|agent| agent.as_wire() == wire.as_str())) {
+                            view.toggle(agent, cx);
+                        }
+                    });
+                }
             }
             DevCommand::Skill { agent, pick } => {
                 if let Some(view) = &self.skills_view {
@@ -4288,6 +4327,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.skills_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.packs_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -5239,6 +5282,13 @@ impl Shell {
                 view.show(cx);
             });
         }
+        if let (Section::SkillPacks, Some(view)) = (section, &self.packs_view) {
+            let skilled = self.skilled_agents();
+            view.update(cx, |view, cx| {
+                view.set_agents(skilled, cx);
+                view.show(cx);
+            });
+        }
         if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -5264,6 +5314,10 @@ impl Shell {
 
     pub fn skills_view(&self) -> Option<Entity<crate::skills::SkillsView>> {
         self.skills_view.clone()
+    }
+
+    pub fn packs_view(&self) -> Option<Entity<crate::packs::PacksView>> {
+        self.packs_view.clone()
     }
 
     /// The agents whose skills the settings page offers: the ones switched
@@ -5361,6 +5415,7 @@ impl Shell {
             Section::VersionControl => page.children(self.accounts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Browser => page.children(self.browser_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Skills => page.children(self.skills_view.clone().map(|view| div().max_w(px(1080.)).child(view))),
+            Section::SkillPacks => page.children(self.packs_view.clone().map(|view| div().max_w(px(1080.)).child(view))),
             Section::System => {
                 let (on, can) = self.autostart();
                 page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))
