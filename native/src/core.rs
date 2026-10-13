@@ -2469,14 +2469,14 @@ impl Core {
     /// A page of the issues, or of the pull requests, of a folder's
     /// repository, read with the account stored for its host.
     #[allow(clippy::too_many_arguments)]
-    pub async fn forge_items(&self, folder: i32, tab: ForgeTab, state: String, mine: bool, search: Option<String>, sort: ForgeSort, page: u32) -> Result<ForgeIssueList, Failure> {
-        let filters = codeg_lib::forge::ListFilters { tab, state, assigned_me: mine, labels: Vec::new(), search, sort, page, per_page: codeg_lib::forge::DEFAULT_PER_PAGE, account_id: None };
+    pub async fn forge_items(&self, folder: i32, tab: ForgeTab, state: String, mine: bool, labels: Vec<String>, search: Option<String>, sort: ForgeSort, page: u32) -> Result<ForgeIssueList, Failure> {
+        let filters = codeg_lib::forge::ListFilters { tab, state, assigned_me: mine, labels, search, sort, page, per_page: codeg_lib::forge::DEFAULT_PER_PAGE, account_id: None };
         codeg_lib::commands::forge::forge_list_issues_core(&self.state.db, folder, filters).await.map_err(failure!())
     }
 
     /// How many items a tab holds under the same narrowing, where the forge says.
-    pub async fn forge_count(&self, folder: i32, tab: ForgeTab, state: String, mine: bool, search: Option<String>) -> Option<i64> {
-        let filters = codeg_lib::forge::CountFilters { state, assigned_me: mine, labels: Vec::new(), search, account_id: None };
+    pub async fn forge_count(&self, folder: i32, tab: ForgeTab, state: String, mine: bool, labels: Vec<String>, search: Option<String>) -> Option<i64> {
+        let filters = codeg_lib::forge::CountFilters { state, assigned_me: mine, labels, search, account_id: None };
         codeg_lib::commands::forge::forge_tab_count_core(&self.state.db, folder, tab, filters).await.ok().flatten()
     }
 
@@ -2506,6 +2506,38 @@ impl Core {
     pub async fn forge_new_issue(&self, folder: i32, title: String, body: Option<String>) -> Result<ForgeIssueRow, Failure> {
         let draft = codeg_lib::forge::NewIssueDraft { title, body, labels: Vec::new(), account_id: None };
         codeg_lib::commands::forge::forge_create_issue_core(&self.state.db, folder, draft).await.map_err(failure!())
+    }
+
+    /// The labels a folder's repository has, for narrowing the list by them.
+    pub async fn forge_labels(&self, folder: i32) -> Result<Vec<codeg_lib::forge::ForgeLabel>, Failure> {
+        codeg_lib::commands::forge::forge_list_labels_core(&self.state.db, folder, None).await.map(|list| list.labels).map_err(failure!())
+    }
+
+    /// A pull request's branches, its size, whether it can be merged, and
+    /// what its checks say.
+    pub async fn forge_change(&self, folder: i32, number: i64) -> Result<codeg_lib::forge::ForgeChangeDetail, Failure> {
+        let query = codeg_lib::forge::ChangeQuery { number, account_id: None };
+        codeg_lib::commands::forge::forge_change_detail_core(&self.state.db, folder, query).await.map_err(failure!())
+    }
+
+    /// A page of the files a pull request changes, each with its changes
+    /// where the forge gives them.
+    pub async fn forge_change_files(&self, folder: i32, number: i64, page: u32) -> Result<codeg_lib::forge::ForgeChangedFileList, Failure> {
+        let query = codeg_lib::forge::ChangeFilesQuery { number, page, per_page: codeg_lib::forge::DEFAULT_FILES_PER_PAGE, account_id: None };
+        codeg_lib::commands::forge::forge_change_files_core(&self.state.db, folder, query).await.map_err(failure!())
+    }
+
+    /// The ways the folder's repository lets a pull request be merged.
+    pub async fn forge_merge_options(&self, folder: i32) -> Result<codeg_lib::forge::ForgeMergeOptions, Failure> {
+        codeg_lib::commands::forge::forge_merge_options_core(&self.state.db, folder, None).await.map_err(failure!())
+    }
+
+    /// Merge a pull request, as long as its head is still the commit that
+    /// was looked at. What comes back is the row the forge now serves,
+    /// where it could be read again.
+    pub async fn forge_merge(&self, folder: i32, number: i64, method: codeg_lib::forge::ForgeMergeMethod, head: Option<String>) -> Result<Option<ForgeIssueRow>, Failure> {
+        let request = codeg_lib::forge::ChangeMergeRequest { number, method, head_sha: head, account_id: None };
+        codeg_lib::commands::forge::forge_merge_change_core(&self.state.db, folder, request).await.map_err(failure!())
     }
 
     /// The name the account for a folder's forge goes by there: who a

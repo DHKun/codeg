@@ -11,7 +11,12 @@
 //! assigned to the account, and turned a page at a time; an item is opened
 //! with its comments, a comment is posted as the forge stored it, the item
 //! is closed and reopened (asked about first) and shows what the forge
-//! answered; a new issue is opened and shown.
+//! answered; a new issue is opened and shown. The list is narrowed by the
+//! repository's own labels. A pull request says where it lands, how large
+//! it is and what its checks say; its files are asked for when they are
+//! shown, each with its own changes; a merged one and a draft are not
+//! merged; an open one is, once that was asked about, in the way that is
+//! chosen and naming the commit that was looked at.
 
 mod common;
 
@@ -21,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codeg_lib::db::service::folder_service;
-use codeg_lib::forge::{ForgeProvider, ForgeTab};
+use codeg_lib::forge::{ForgeFileStatus, ForgeMergeMethod, ForgeProvider, ForgeTab};
 use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::core::Core;
 use codeg_native::forge::Which;
@@ -67,8 +72,15 @@ struct Item {
     /// For a pull request: whether it was merged, and whether it is a draft.
     pull: Option<(bool, bool)>,
     assignee: Option<&'static str>,
+    labels: Vec<&'static str>,
     comments: Vec<(i64, String, String)>,
 }
+
+/// The labels the stand-in's repository has.
+const LABELS: [(i64, &str, &str); 2] = [(3, "bug", "d73a4a"), (4, "docs", "0075ca")];
+
+/// What the stand-in's pull requests change, as one diff of two files.
+const DIFF: &str = "diff --git a/src/files.rs b/src/files.rs\nindex 1..2 100644\n--- a/src/files.rs\n+++ b/src/files.rs\n@@ -40,4 +40,6 @@ fn read(dir: &Path) {\n     let entries = list(dir);\n-    let first = entries[0];\n+    let Some(first) = entries.first() else {\n+        return;\n+    };\n     show(first);\ndiff --git a/tests/empty.rs b/tests/empty.rs\nnew file mode 100644\n--- /dev/null\n+++ b/tests/empty.rs\n@@ -0,0 +1,5 @@\n+#[test]\n+fn an_empty_folder_opens() {\n+    let dir = tempdir();\n+    open(dir.path());\n+}\n";
 
 impl Item {
     fn json(&self) -> serde_json::Value {
@@ -81,13 +93,19 @@ impl Item {
             "updated_at": "2026-09-01T08:30:00Z",
             "html_url": format!("http://forge.invalid/acme/app/issues/{}", self.number),
             "user": { "login": "alice" },
-            "labels": [{ "id": 3, "name": "bug", "color": "d73a4a" }],
+            "labels": LABELS.iter().filter(|(_, name, _)| self.labels.contains(name)).map(|(id, name, colour)| serde_json::json!({ "id": id, "name": name, "color": colour })).collect::<Vec<_>>(),
         });
         if let Some((merged, draft)) = self.pull {
             json["pull_request"] = serde_json::json!({ "merged": merged, "draft": draft });
-            // What `/pulls/{n}` answers with has these at the top.
+            // What `/pulls/{n}` answers with has these at the top, with the branches and the size.
             json["merged"] = merged.into();
             json["draft"] = draft.into();
+            json["mergeable"] = true.into();
+            json["additions"] = 8.into();
+            json["deletions"] = 1.into();
+            json["changed_files"] = 2.into();
+            json["head"] = serde_json::json!({ "ref": "fix-empty", "sha": "deadbee", "repo": { "full_name": "acme/app" } });
+            json["base"] = serde_json::json!({ "ref": "main", "sha": "cafe", "repo": { "full_name": "acme/app" } });
         }
         json
     }
@@ -112,6 +130,8 @@ struct Kept {
     asked: Vec<String>,
     /// Requests that came without it.
     refused: usize,
+    /// What each merge was asked for with.
+    merges: Vec<serde_json::Value>,
 }
 
 /// A Gitea of the test's own. Returns its address.
@@ -146,6 +166,8 @@ fn stand_in(kept: Arc<Mutex<Kept>>) -> String {
             let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
             let query: HashMap<String, String> = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(name, value)| (name.to_string(), value.replace("%20", " ").replace('+', " "))).collect();
             let mut kept = kept.lock().unwrap();
+            // A diff is the one thing that is not answered in JSON.
+            let mut plain: Option<&str> = None;
             let (status, extra, answer): (&str, String, serde_json::Value) = if !head.to_lowercase().contains("authorization: token good-token") {
                 kept.refused += 1;
                 ("401 Unauthorized", String::new(), serde_json::json!({ "message": "token is required" }))
@@ -168,6 +190,7 @@ fn stand_in(kept: Arc<Mutex<Kept>>) -> String {
                                 _ => true,
                             })
                             .filter(|item| query.get("q").is_none_or(|text| item.title.contains(text.as_str())))
+                            .filter(|item| query.get("labels").is_none_or(|wanted| wanted.split(',').all(|label| item.labels.contains(&label))))
                             .filter(|item| query.get("assigned_by").is_none_or(|who| item.assignee == Some(who.as_str())))
                             .collect();
                         let page: usize = query.get("page").and_then(|page| page.parse().ok()).unwrap_or(1);
@@ -188,10 +211,53 @@ fn stand_in(kept: Arc<Mutex<Kept>>) -> String {
                             open: true,
                             pull: None,
                             assignee: None,
+                            labels: Vec::new(),
                             comments: Vec::new(),
                         };
                         kept.items.push(item.clone());
                         ("201 Created", String::new(), item.json())
+                    }
+                    // The repository itself: how it lets pull requests be merged.
+                    ("GET", ["repos", "acme", "app"]) => {
+                        ("200 OK", String::new(), serde_json::json!({ "allow_merge_commits": true, "allow_squash_merge": true, "allow_rebase": false, "default_merge_style": "squash" }))
+                    }
+                    ("GET", ["repos", "acme", "app", "labels"]) => {
+                        let labels: Vec<serde_json::Value> = LABELS.iter().map(|(id, name, colour)| serde_json::json!({ "id": id, "name": name, "color": colour })).collect();
+                        ("200 OK", format!("x-total-count: {}\r\n", LABELS.len()), labels.into())
+                    }
+                    ("GET", ["repos", "acme", "app", "commits", "deadbee", "status"]) => (
+                        "200 OK",
+                        String::new(),
+                        serde_json::json!({ "statuses": [
+                            { "id": 1, "status": "success", "context": "ci/build", "description": "built in 41s", "target_url": "http://forge.invalid/ci/1" },
+                            { "id": 2, "status": "pending", "context": "ci/test" },
+                        ] }),
+                    ),
+                    ("GET", ["repos", "acme", "app", "pulls", number, "files"]) if kept.items.iter().any(|item| item.pull.is_some() && item.number.to_string() == *number) => (
+                        "200 OK",
+                        String::new(),
+                        serde_json::json!([
+                            { "filename": "src/files.rs", "status": "modified", "additions": 3, "deletions": 1 },
+                            { "filename": "tests/empty.rs", "status": "added", "additions": 5, "deletions": 0 },
+                        ]),
+                    ),
+                    ("GET", ["repos", "acme", "app", "pulls", number]) if number.ends_with(".diff") => {
+                        plain = Some(DIFF);
+                        ("200 OK", String::new(), serde_json::Value::Null)
+                    }
+                    ("GET", ["repos", "acme", "app", "pulls", number]) => match kept.items.iter().find(|item| item.pull.is_some() && item.number.to_string() == *number) {
+                        Some(item) => ("200 OK", String::new(), item.json()),
+                        None => ("404 Not Found", String::new(), serde_json::json!({ "message": "not found" })),
+                    },
+                    ("POST", ["repos", "acme", "app", "pulls", number, "merge"]) => {
+                        kept.merges.push(body.clone());
+                        match kept.items.iter_mut().find(|item| item.pull.is_some() && item.number.to_string() == *number) {
+                            Some(item) => {
+                                (item.open, item.pull) = (false, Some((true, false)));
+                                ("200 OK", String::new(), serde_json::json!({}))
+                            }
+                            None => ("404 Not Found", String::new(), serde_json::json!({ "message": "not found" })),
+                        }
                     }
                     ("GET", ["repos", "acme", "app", "issues", number, "comments"]) => {
                         let number: i64 = number.parse().unwrap_or(0);
@@ -227,8 +293,11 @@ fn stand_in(kept: Arc<Mutex<Kept>>) -> String {
                 }
             };
             drop(kept);
-            let answer = answer.to_string();
-            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+            let (kind, answer) = match plain {
+                Some(text) => ("text/plain", text.to_string()),
+                None => ("application/json", answer.to_string()),
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
         }
     });
     address
@@ -264,11 +333,12 @@ fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &
                 open: number != 24,
                 pull: None,
                 assignee: (number == 3).then_some("tester"),
+                labels: if number == 5 { vec!["bug", "docs"] } else { vec!["bug"] },
                 comments,
             });
         }
         for (number, open, merged, draft) in [(31, true, false, false), (32, true, false, true), (33, false, true, false)] {
-            kept.items.push(Item { number, title: format!("change {number}"), body: String::new(), open, pull: Some((merged, draft)), assignee: None, comments: Vec::new() });
+            kept.items.push(Item { number, title: format!("change {number}"), body: String::new(), open, pull: Some((merged, draft)), assignee: None, labels: Vec::new(), comments: Vec::new() });
         }
     }
     let address = stand_in(kept.clone());
@@ -397,6 +467,16 @@ fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &
     assert!(asked("assigned_by=tester") >= 1, "the forge was asked by the account's own name");
     press(cx, "forge-mine");
     until(cx, &shell, "all of them again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 20);
+    // By label: the repository's own labels are known once the first page is in.
+    assert_eq!(forge.update(cx, |forge, _| forge.labels().1.map(|known| known.iter().map(|label| label.name.clone()).collect::<Vec<_>>())), Some(vec!["bug".to_string(), "docs".to_string()]));
+    forge.update(cx, |forge, cx| forge.toggle_label("docs".into(), cx));
+    until(cx, &shell, "what carries the label", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 1);
+    assert_eq!(forge.update(cx, |forge, _| (forge.rows()[0].number, forge.labels().0.to_vec(), forge.counts())), (5, vec!["docs".to_string()], (Some(1), Some(0))));
+    assert!(asked("labels=docs") >= 2, "the list and the other tab's count are both narrowed by it");
+    forge.update(cx, |forge, cx| forge.clear_labels(cx));
+    until(cx, &shell, "all of them once more", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 20);
+    assert_eq!(asked("/repos/acme/app/labels"), 1, "the labels were asked for once");
+
     let before = asked("q=");
     type_into(cx, "forge-search", "Crash", false);
     cx.run_until_parked();
@@ -463,11 +543,78 @@ fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &
     forge.update(cx, |forge, cx| forge.set_which(Which::All, cx));
     until(cx, &shell, "all the pull requests", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 3);
     assert_eq!(forge.update(cx, |forge, _| forge.rows()[2].state.clone()), "merged");
-    // A merged one is neither closed nor reopened from here.
+    // A merged one is neither closed nor reopened from here, and there is nothing left of it to merge:
+    // how its repository merges is not even asked.
     click(cx, ("forge-row", 2));
-    until(cx, &shell, "the merged one", |_, cx| forge.read(cx).is_settled() && forge.read(cx).opened().is_some());
+    until(cx, &shell, "the merged one", |_, cx| forge.read(cx).is_settled() && forge.read(cx).change().is_some());
     forge.update(cx, |forge, cx| forge.ask_about_state(cx));
     assert!(!forge.update(cx, |forge, _| forge.asks_about_state()));
+    forge.update(cx, |forge, cx| {
+        assert_eq!((forge.change().unwrap().state.as_str(), forge.merge_methods(), forge.can_merge()), ("merged", (Vec::new(), None), false));
+        forge.ask_to_merge(cx);
+        assert!(!forge.asks_to_merge());
+    });
+    let asked_exactly = |line: &str| kept.lock().unwrap().asked.iter().filter(|asked| asked.as_str() == line).count();
+    assert_eq!(asked_exactly("GET /api/v1/repos/acme/app"), 0);
+
+    // A draft says it is one, and is not merged while it is.
+    click(cx, ("forge-row", 1));
+    until(cx, &shell, "the draft", |_, cx| forge.read(cx).is_settled() && forge.read(cx).change().is_some_and(|change| change.number == 32) && forge.read(cx).merge_methods().1.is_some());
+    forge.update(cx, |forge, cx| {
+        assert_eq!((forge.change().unwrap().draft, codeg_native::forge::merge_blocked(forge.change().unwrap()), forge.can_merge()), (true, Some("Forge.mergeBlockedDraft"), false));
+        forge.ask_to_merge(cx);
+        assert!(!forge.asks_to_merge());
+    });
+
+    // The open one: where it lands and from where, its size, its checks, and the ways its repository merges
+    // (a merge commit or a squash, and a squash unless told otherwise).
+    click(cx, ("forge-row", 0));
+    until(cx, &shell, "the pull request", |_, cx| forge.read(cx).is_settled() && forge.read(cx).change().is_some_and(|change| change.number == 31) && forge.read(cx).merge_methods().1.is_some());
+    forge.update(cx, |forge, _| {
+        let change = forge.change().unwrap();
+        assert_eq!((change.head_ref.as_str(), change.base_ref.as_str(), change.head_repo.as_deref(), change.head_sha.as_deref()), ("fix-empty", "main", None, Some("deadbee")));
+        assert_eq!((change.additions, change.deletions, change.changed_files, change.mergeable, change.state.as_str()), (Some(8), Some(1), Some(2), Some(true), "open"));
+        assert_eq!(codeg_native::forge::check_counts(change), (1, 0, 1));
+        assert_eq!(change.checks.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>(), ["ci/build", "ci/test"]);
+        assert_eq!(forge.merge_methods(), (vec![ForgeMergeMethod::Merge, ForgeMergeMethod::Squash], Some(ForgeMergeMethod::Squash)));
+        assert!(forge.can_merge());
+    });
+
+    // Its files are asked for when they are first shown; a file's changes unfold when it is pressed.
+    assert_eq!(asked("/pulls/31/files"), 0);
+    press(cx, "forge-tab-files");
+    until(cx, &shell, "the files", |_, cx| forge.read(cx).is_settled() && forge.read(cx).shows_files() && forge.read(cx).files().len() == 2);
+    forge.update(cx, |forge, _| {
+        let files = forge.files();
+        assert_eq!(files.iter().map(|file| (file.path.as_str(), file.status, file.additions, file.deletions, file.binary)).collect::<Vec<_>>(), [
+            ("src/files.rs", ForgeFileStatus::Modified, Some(3), Some(1), false),
+            ("tests/empty.rs", ForgeFileStatus::Added, Some(5), Some(0), false),
+        ]);
+        assert!(files[0].patch.as_deref().is_some_and(|patch| patch.contains("entries.first()") && !patch.contains("an_empty_folder_opens")), "each file has its own part of the diff");
+        assert!(!forge.is_unfolded("src/files.rs"));
+    });
+    click(cx, ("forge-file", 0));
+    assert!(forge.update(cx, |forge, _| forge.is_unfolded("src/files.rs") && !forge.is_unfolded("tests/empty.rs")));
+    cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    click(cx, ("forge-file", 0));
+    assert!(!forge.update(cx, |forge, _| forge.is_unfolded("src/files.rs")));
+    press(cx, "forge-tab-conversation");
+    assert!(!forge.update(cx, |forge, _| forge.shows_files()));
+    assert_eq!(asked("/pulls/31/files"), 1);
+
+    // Merged: asked about first; in the way that is chosen (one the repository does not allow cannot be),
+    // and naming the commit that was looked at.
+    forge.update(cx, |forge, cx| forge.set_method(ForgeMergeMethod::Rebase, cx));
+    assert_eq!(forge.update(cx, |forge, _| forge.merge_methods().1), Some(ForgeMergeMethod::Squash));
+    press(cx, "forge-merge");
+    assert!(forge.update(cx, |forge, _| forge.asks_to_merge()));
+    cx.run_until_parked();
+    assert!(kept.lock().unwrap().merges.is_empty(), "asking merges nothing");
+    press(cx, "forge-merge-confirm");
+    until(cx, &shell, "the merge", |_, cx| forge.read(cx).is_settled() && forge.read(cx).opened().is_some_and(|opened| opened.state == "merged") && forge.read(cx).change().is_some_and(|change| change.state == "merged"));
+    assert_eq!(kept.lock().unwrap().merges, [serde_json::json!({ "do": "squash", "head_commit_id": "deadbee" })]);
+    assert_eq!(forge.update(cx, |forge, _| (forge.said(), forge.can_merge())), (Some((false, "已合并".to_string())), false));
+    until(cx, &shell, "the list to say so too", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().first().is_some_and(|row| row.number == 31 && row.state == "merged"));
 
     // A new issue: it needs a title; made, it is the one shown, among the open issues.
     press(cx, "forge-new");

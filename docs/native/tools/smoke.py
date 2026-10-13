@@ -1508,6 +1508,28 @@ class Forge(http.server.BaseHTTPRequestHandler):
     and pull requests, their comments, and to be answered."""
 
     TOKEN = "smoke-token"
+    DIFF = """diff --git a/src/files.rs b/src/files.rs
+index 1..2 100644
+--- a/src/files.rs
++++ b/src/files.rs
+@@ -40,4 +40,6 @@ fn read(dir: &Path) {
+     let entries = list(dir);
+-    let first = entries[0];
++    let Some(first) = entries.first() else {
++        return;
++    };
+     show(first);
+diff --git a/tests/empty.rs b/tests/empty.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/empty.rs
+@@ -0,0 +1,5 @@
++#[test]
++fn an_empty_folder_opens() {
++    let dir = tempdir();
++    open(dir.path());
++}
+"""
     items: list[dict] = []
     asked: list[str] = []
 
@@ -1565,6 +1587,31 @@ class Forge(http.server.BaseHTTPRequestHandler):
         if parts[:3] != ["repos", "acme", "app"]:
             return self.answer(404, {"message": "not found"})
         rest = parts[3:]
+        if (method, rest) == ("GET", []):
+            return self.answer(200, {"allow_merge_commits": True, "allow_squash_merge": True, "allow_rebase": True, "default_merge_style": "squash"})
+        if (method, rest) == ("GET", ["labels"]):
+            names = sorted({label for item in Forge.items for label in item["labels"]})
+            return self.answer(200, [{"id": at, "name": name, "color": colour} for at, (name, colour) in enumerate(names, 1)], {"X-Total-Count": str(len(names))})
+        if method == "GET" and rest[:1] == ["commits"] and rest[2:] == ["status"]:
+            return self.answer(200, {"statuses": [
+                {"id": 1, "status": "success", "context": "ci/build", "description": "41 秒"},
+                {"id": 2, "status": "success", "context": "ci/clippy"},
+                {"id": 3, "status": "pending", "context": "ci/test", "description": "正在跑"}]})
+        if method == "GET" and len(rest) == 2 and rest[0] == "pulls" and rest[1].endswith(".diff"):
+            raw = self.DIFF.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            return self.wfile.write(raw)
+        if method == "GET" and len(rest) == 3 and rest[0] == "pulls" and rest[2] == "files":
+            return self.answer(200, [{"filename": "src/files.rs", "status": "modified", "additions": 3, "deletions": 1},
+                                     {"filename": "tests/empty.rs", "status": "added", "additions": 5, "deletions": 0}])
+        if method == "GET" and len(rest) == 2 and rest[0] == "pulls" and (item := by_number(rest[1])) and "pull" in item:
+            return self.answer(200, self.row(item) | {
+                "mergeable": True, "additions": 8, "deletions": 1, "changed_files": 2,
+                "head": {"ref": "fix-empty-folder", "sha": "deadbee", "repo": {"full_name": "acme/app"}},
+                "base": {"ref": "main", "sha": "cafe", "repo": {"full_name": "acme/app"}}})
         if (method, rest) == ("GET", ["issues"]):
             pulls, state = query.get("type") == "pulls", query.get("state", "open")
             found = [item for item in Forge.items if ("pull" in item) == pulls and (state == "all" or item["open"] == (state == "open"))
@@ -1631,6 +1678,16 @@ def check_forge() -> dict:
     result["pull_requests"] = run.wait_for("[native] forge items=3", 10)
     time.sleep(0.8)
     run.screenshot("8-forge-prs.png", shots)
+    # A pull request: its branches, checks and ways to merge; then its files, one unfolded.
+    link("forge", open=12)
+    time.sleep(1.5)
+    run.screenshot("8-forge-pr.png", shots)
+    link("forge", files=0)
+    time.sleep(1.5)
+    link("forge", files=0)
+    time.sleep(0.8)
+    run.screenshot("8-forge-pr-files.png", shots)
+    result["merged_by_looking"] = any(line.startswith("POST") for line in Forge.asked)
     result["asked"] = sorted({line.split("?")[0] for line in Forge.asked[asked_by_the_account:]})
     result["token_in_log"] = Forge.TOKEN in run.text()
     result["panics"] = run.count("panicked")

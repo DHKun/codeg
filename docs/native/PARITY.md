@@ -248,9 +248,9 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 原生能力 | 状态 |
 |---|---|---|---|---|---|
-| 8.1 | Issue 和 PR 列表、筛选、标签 | `forge/forge-page`、`forge-issue-row` | `folder_forge_remote`、`forge_list_issues`、`forge_tab_count`、`forge_list_labels` | 虚拟列表 | 进行中。主区的「仓库面板」页（侧栏底部、命令面板都能进）：选一个打开的文件夹，按它 `origin` 远程找到仓库（GitHub / GitLab / Gitea）；议题和拉取请求两个标签，各带数量；按状态（开启中 / 已关闭 / 全部）、「指派给我」、搜索（回车才发请求）筛选，排序，翻页；每行有状态、标签（带颜色）、作者、更新时间、评论数。没有账号时用上游的话提示并给出「添加账号」。按标签筛选、每页条数没做 |
+| 8.1 | Issue 和 PR 列表、筛选、标签 | `forge/forge-page`、`forge-issue-row` | `folder_forge_remote`、`forge_list_issues`、`forge_tab_count`、`forge_list_labels` | 虚拟列表 | 进行中。主区的「仓库面板」页（侧栏底部、命令面板都能进）：选一个打开的文件夹，按它 `origin` 远程找到仓库（GitHub / GitLab / Gitea）；议题和拉取请求两个标签，各带数量；按状态（开启中 / 已关闭 / 全部）、「指派给我」、标签（仓库自己的标签，可多选）、搜索（回车才发请求）筛选，排序，翻页；每行有状态、标签（带颜色）、作者、更新时间、评论数。没有账号时用上游的话提示并给出「添加账号」。每页条数、头像没做 |
 | 8.2 | 详情、评论、改状态、新建 Issue | `forge/forge-issue-detail-sheet`、`forge-new-issue-dialog` | `forge_list_comments`、`forge_create_comment`、`forge_set_item_state`、`forge_create_issue` | Markdown | 进行中。点一行在列表旁边打开：描述（Markdown）、评论（一次二十条，可加载更多）、以谁的身份评论、发表评论（显示的是服务器存下的那条）、关闭和重新打开（先确认；显示的是服务器返回的状态）、在浏览器中打开；新建议题（标题必填，建好后直接显示它）。新建议题时选标签没做 |
-| 8.3 | PR 的改动文件与合并 | `forge/forge-issue-detail-sheet` | `forge_change_detail`、`forge_change_files`、`forge_merge_options`、`forge_merge_change` | diff 视图 | 未开始 |
+| 8.3 | PR 的改动文件与合并 | `forge/forge-issue-detail-sheet` | `forge_change_detail`、`forge_change_files`、`forge_merge_options`、`forge_merge_change` | diff 视图 | 完成。打开一条拉取请求时，详情里多一块：从哪个分支合并到哪个分支（来自 fork 的会写明）、文件数和增删行数、能否合并（可以 / 有冲突 / 还在检查）、检查项（几项通过、失败、进行中，逐项列出）；「对话 / 文件更改」两个标签，文件列表第一次点开才去取，每个文件点一下展开它的改动（按增删着色）；合并按钮旁可选仓库允许的合并方式，点了先确认，合并请求带上当时看到的那个提交。草稿、有冲突的、已合并的不给合并 |
 | 8.4 | 从 Issue 起任务 | `forge/forge-start-dialog` | `work_task_create_from_forge`、`work_task_lookup_by_source` | — | 未开始 |
 | 8.5 | Forge 账号与面板设置 | `forge/forge-settings-dialog`、`settings/add-forge-account-dialog` | `forge_identity`、`forge_settings_get`、`forge_settings_set` | S11 | 进行中。账号用的就是「设置 → 版本控制」里存的那些（6.12 已做），面板缺账号时直接带过去。面板自己的设置（默认处理方式、常驻提示词）随 8.4 一起做 |
 

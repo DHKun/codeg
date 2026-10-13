@@ -3808,7 +3808,7 @@ impl Shell {
                     }));
                 }
             }
-            DevCommand::Forge { folder, tab, state, open } => {
+            DevCommand::Forge { folder, tab, state, open, files } => {
                 if self.page != Page::Forge {
                     self.toggle_forge_page(cx);
                 } else if let Some(view) = self.forge_view.clone() {
@@ -3827,6 +3827,12 @@ impl Shell {
                         }
                         if let Some(number) = open {
                             view.open(number, cx);
+                        }
+                        if let Some(at) = files {
+                            match view.files().get(at).map(|file| file.path.clone()) {
+                                Some(path) => view.toggle_file(path, cx),
+                                None => view.show_files(true, cx),
+                            }
                         }
                     });
                 }

@@ -121,8 +121,10 @@ pub enum DevCommand {
     Account { kind: String, server: String, token: String },
     /// The repository panel: shown if it is not; else the folder of this
     /// name is looked at, this tab (`issues`, `prs`) and these items
-    /// (`open`, `closed`, `all`) are listed, and the item of this number is opened.
-    Forge { folder: Option<String>, tab: Option<String>, state: Option<String>, open: Option<i64> },
+    /// (`open`, `closed`, `all`) are listed, and the item of this number is
+    /// opened; of the pull request that is open, the files are shown and
+    /// the changes of the file at this place are unfolded.
+    Forge { folder: Option<String>, tab: Option<String>, state: Option<String>, open: Option<i64>, files: Option<usize> },
     /// On the settings page's model providers: bind the provider of this id
     /// to its agent (or take the agent off it), and open the form on the
     /// provider of this id.
@@ -228,7 +230,13 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         "group" => value("name").map(|name| DevCommand::Group { name, folder: value("folder"), colour: value("colour") }),
         "skill" => Some(DevCommand::Skill { agent: value("agent"), pick: value("pick").and_then(|pick| pick.parse().ok()) }),
         "account" => Some(DevCommand::Account { kind: value("kind")?, server: value("server")?, token: value("token")? }),
-        "forge" => Some(DevCommand::Forge { folder: value("folder"), tab: value("tab"), state: value("state"), open: value("open").and_then(|number| number.parse().ok()) }),
+        "forge" => Some(DevCommand::Forge {
+            folder: value("folder"),
+            tab: value("tab"),
+            state: value("state"),
+            open: value("open").and_then(|number| number.parse().ok()),
+            files: value("files").and_then(|at| at.parse().ok()),
+        }),
         "provider" => Some(DevCommand::Provider { bind: value("bind").and_then(|id| id.parse().ok()), edit: value("edit").and_then(|id| id.parse().ok()) }),
         "pack" => Some(DevCommand::Pack { pack: value("pack"), pick: value("pick").and_then(|pick| pick.parse().ok()), give: value("give") }),
         "tasks" => Some(DevCommand::Tasks {
@@ -387,7 +395,7 @@ mod tests {
         );
         assert_eq!(dev_command("codeg://dev/skill?agent=claude_code&pick=1"), Some(DevCommand::Skill { agent: Some("claude_code".into()), pick: Some(1) }));
         assert_eq!(dev_command("codeg://dev/pack?pack=science&pick=2"), Some(DevCommand::Pack { pack: Some("science".into()), pick: Some(2), give: None }));
-        assert_eq!(dev_command("codeg://dev/forge?folder=app&tab=prs&open=7"), Some(DevCommand::Forge { folder: Some("app".into()), tab: Some("prs".into()), state: None, open: Some(7) }));
+        assert_eq!(dev_command("codeg://dev/forge?folder=app&tab=prs&open=7"), Some(DevCommand::Forge { folder: Some("app".into()), tab: Some("prs".into()), state: None, open: Some(7), files: None }));
         assert_eq!(dev_command("codeg://dev/account?kind=gitea&server=http%3A%2F%2F127.0.0.1%3A9&token=t"), Some(DevCommand::Account { kind: "gitea".into(), server: "http://127.0.0.1:9".into(), token: "t".into() }));
         assert_eq!(dev_command("codeg://dev/account?kind=gitea"), None);
         assert_eq!(dev_command("codeg://dev/provider?bind=2"), Some(DevCommand::Provider { bind: Some(2), edit: None }));

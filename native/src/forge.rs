@@ -18,14 +18,25 @@
 //! it. After a change the row is the forge's answer, never a guess made
 //! here.
 //!
+//! A pull request opened beside the list also says where it would land
+//! and from where, how large it is, whether it can be merged and what its
+//! checks say; the files it changes are listed, each with its changes
+//! folded away until asked for; and it is merged from here, in one of the
+//! ways its repository allows, once that has been asked about. The merge
+//! names the commit that was looked at, so that what is merged is what was
+//! shown.
+//!
 //! Nothing is asked of a forge until this page is shown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use codeg_lib::commands::forge::ForgeRemote;
-use codeg_lib::forge::{ForgeComment, ForgeIssueList, ForgeIssueRow, ForgeProvider, ForgeSort, ForgeTab};
+use codeg_lib::forge::{
+    ForgeChangeDetail, ForgeChangedFile, ForgeCheckState, ForgeComment, ForgeFileStatus, ForgeIssueList, ForgeIssueRow, ForgeLabel, ForgeMergeMethod, ForgeMergeOptions, ForgeProvider,
+    ForgeSort, ForgeTab,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -141,6 +152,38 @@ pub enum ForgeEvent {
     Accounts,
 }
 
+const METHODS: [(ForgeMergeMethod, &str, &str); 3] = [
+    (ForgeMergeMethod::Merge, "Forge.mergeMethodMerge", "merge"),
+    (ForgeMergeMethod::Squash, "Forge.mergeMethodSquash", "squash"),
+    (ForgeMergeMethod::Rebase, "Forge.mergeMethodRebase", "rebase"),
+];
+
+/// The catalog's name for what a file of a pull request had done to it.
+fn file_status(status: ForgeFileStatus) -> &'static str {
+    match status {
+        ForgeFileStatus::Added => "Forge.fileAdded",
+        ForgeFileStatus::Removed => "Forge.fileRemoved",
+        ForgeFileStatus::Renamed => "Forge.fileRenamed",
+        ForgeFileStatus::Modified => "Forge.fileModified",
+    }
+}
+
+/// How many of a pull request's checks passed, failed, and are still to end.
+pub fn check_counts(change: &ForgeChangeDetail) -> (usize, usize, usize) {
+    let count = |wanted: fn(ForgeCheckState) -> bool| change.checks.checks.iter().filter(|check| wanted(check.state)).count();
+    (count(|state| state == ForgeCheckState::Success), count(|state| state == ForgeCheckState::Failure), count(ForgeCheckState::is_pending))
+}
+
+/// Why a pull request is not to be merged from here, as the catalog's name
+/// for the reason; `None` when nothing stands in the way that is known of.
+pub fn merge_blocked(change: &ForgeChangeDetail) -> Option<&'static str> {
+    match (change.draft, change.mergeable) {
+        (true, _) => Some("Forge.mergeBlockedDraft"),
+        (_, Some(false)) => Some("Forge.mergeBlockedConflicts"),
+        _ => None,
+    }
+}
+
 /// The item that is open beside the list.
 struct Opened {
     row: ForgeIssueRow,
@@ -149,6 +192,44 @@ struct Opened {
     next: Option<u32>,
     loading: bool,
     failure: Option<SharedString>,
+    /// For a pull request: its branches, its size, its checks.
+    change: Option<ForgeChangeDetail>,
+    change_failure: Option<SharedString>,
+    /// The files it changes are shown in place of what is said of it.
+    showing_files: bool,
+    files: Vec<ForgeChangedFile>,
+    /// The page of files that comes next, while there is one. They are
+    /// asked for when they are first shown.
+    files_next: Option<u32>,
+    files_loading: bool,
+    files_failure: Option<SharedString>,
+    /// The files whose changes are unfolded.
+    unfolded: HashSet<String>,
+    /// The ways its repository lets it be merged, and the one chosen.
+    merge: Option<ForgeMergeOptions>,
+    method: Option<ForgeMergeMethod>,
+}
+
+impl Opened {
+    fn of(row: ForgeIssueRow, next: Option<u32>) -> Self {
+        Opened {
+            row,
+            comments: Vec::new(),
+            next,
+            loading: false,
+            failure: None,
+            change: None,
+            change_failure: None,
+            showing_files: false,
+            files: Vec::new(),
+            files_next: Some(1),
+            files_loading: false,
+            files_failure: None,
+            unfolded: HashSet::new(),
+            merge: None,
+            method: None,
+        }
+    }
 }
 
 pub struct ForgeView {
@@ -164,6 +245,10 @@ pub struct ForgeView {
     which: Which,
     /// Only what is assigned to the account that asks.
     mine: bool,
+    /// Only what carries every one of these labels.
+    labels: Vec<String>,
+    /// The labels the repository has, once they have been asked for.
+    known: Option<Vec<ForgeLabel>>,
     sort: ForgeSort,
     page: u32,
     search: Entity<InputState>,
@@ -180,6 +265,8 @@ pub struct ForgeView {
     body: Entity<TextareaState>,
     /// The open item asks whether it is really to be closed or reopened.
     asking: bool,
+    /// The open pull request asks whether it is really to be merged.
+    asking_merge: bool,
     busy: bool,
     said: Option<(SharedString, bool)>,
     /// Who comments are written as.
@@ -218,6 +305,8 @@ impl ForgeView {
             tab: ForgeTab::Issues,
             which: Which::Open,
             mine: false,
+            labels: Vec::new(),
+            known: None,
             sort: ForgeSort::default(),
             page: 1,
             search,
@@ -231,6 +320,7 @@ impl ForgeView {
             title,
             body,
             asking: false,
+            asking_merge: false,
             busy: false,
             said: None,
             me: None,
@@ -258,7 +348,38 @@ impl ForgeView {
     }
 
     pub fn is_settled(&self) -> bool {
-        self.looked && !self.loading && !self.busy && self.opened.as_ref().is_none_or(|opened| !opened.loading)
+        self.looked && !self.loading && !self.busy && self.opened.as_ref().is_none_or(|opened| !opened.loading && !opened.files_loading)
+    }
+
+    /// The labels the list is narrowed to, and those the repository has.
+    pub fn labels(&self) -> (&[String], Option<&[ForgeLabel]>) {
+        (&self.labels, self.known.as_deref())
+    }
+
+    /// The open pull request's branches, size and checks, once they are in.
+    pub fn change(&self) -> Option<&ForgeChangeDetail> {
+        self.opened.as_ref().and_then(|opened| opened.change.as_ref())
+    }
+
+    pub fn shows_files(&self) -> bool {
+        self.opened.as_ref().is_some_and(|opened| opened.showing_files)
+    }
+
+    pub fn files(&self) -> &[ForgeChangedFile] {
+        self.opened.as_ref().map_or(&[], |opened| opened.files.as_slice())
+    }
+
+    pub fn is_unfolded(&self, path: &str) -> bool {
+        self.opened.as_ref().is_some_and(|opened| opened.unfolded.contains(path))
+    }
+
+    /// The ways the open pull request may be merged, and the one chosen.
+    pub fn merge_methods(&self) -> (Vec<ForgeMergeMethod>, Option<ForgeMergeMethod>) {
+        self.opened.as_ref().map_or((Vec::new(), None), |opened| (opened.merge.as_ref().map(|merge| merge.methods.clone()).unwrap_or_default(), opened.method))
+    }
+
+    pub fn asks_to_merge(&self) -> bool {
+        self.asking_merge
     }
 
     pub fn failure(&self) -> Option<&Failure> {
@@ -326,9 +447,12 @@ impl ForgeView {
         self.opened = None;
         self.drafting = false;
         self.asking = false;
+        self.asking_merge = false;
         self.said = None;
         self.me = None;
         self.page = 1;
+        self.labels.clear();
+        self.known = None;
     }
 
     /// Look at another of the open folders.
@@ -397,13 +521,19 @@ impl ForgeView {
         self.failure = None;
         let search = Some(self.search.read(cx).value().trim().to_string()).filter(|search| !search.is_empty());
         let (core, tab, which, mine, sort, page) = (self.core.clone(), self.tab, self.which.key().to_string(), self.mine, self.sort, self.page);
+        // The repository's labels are asked for once, with the first page.
+        let (labels, wants_labels) = (self.labels.clone(), self.known.is_none());
         let read = self.core.spawn(async move {
             let other = match tab {
                 ForgeTab::Issues => ForgeTab::Prs,
                 ForgeTab::Prs => ForgeTab::Issues,
             };
-            let list = core.forge_items(folder, tab, which.clone(), mine, search.clone(), sort, page).await?;
-            Ok::<_, Failure>((list, core.forge_count(folder, other, which, mine, search).await))
+            let list = core.forge_items(folder, tab, which.clone(), mine, labels.clone(), search.clone(), sort, page).await?;
+            let known = match wants_labels {
+                true => core.forge_labels(folder).await.ok(),
+                false => None,
+            };
+            Ok::<_, Failure>((list, core.forge_count(folder, other, which, mine, labels, search).await, known))
         });
         cx.spawn(async move |this, cx| {
             let read = read.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
@@ -413,8 +543,11 @@ impl ForgeView {
                 }
                 this.loading = false;
                 match read {
-                    Ok((list, other)) => {
+                    Ok((list, other, known)) => {
                         tracing::info!("[native] forge items={} page={} more={}", list.rows.len(), list.page, list.has_next);
+                        if known.is_some() {
+                            this.known = known;
+                        }
                         // The open item as the list has it now, where the list has it.
                         if let Some(opened) = &mut this.opened {
                             if let Some(row) = list.rows.iter().find(|row| row.number == opened.row.number && row.is_pr == opened.row.is_pr) {
@@ -443,8 +576,25 @@ impl ForgeView {
         self.page = 1;
         self.opened = None;
         self.asking = false;
+        self.asking_merge = false;
         self.said = None;
         self.reload(cx);
+    }
+
+    /// Narrow the list to what carries a label as well, or stop narrowing by it.
+    pub fn toggle_label(&mut self, label: String, cx: &mut Context<Self>) {
+        match self.labels.iter().position(|chosen| *chosen == label) {
+            Some(at) => drop(self.labels.remove(at)),
+            None => self.labels.push(label),
+        }
+        self.narrowed(cx);
+    }
+
+    pub fn clear_labels(&mut self, cx: &mut Context<Self>) {
+        if !self.labels.is_empty() {
+            self.labels.clear();
+            self.narrowed(cx);
+        }
     }
 
     pub fn set_tab(&mut self, tab: ForgeTab, cx: &mut Context<Self>) {
@@ -491,11 +641,16 @@ impl ForgeView {
     /// its comments are asked for.
     pub fn open(&mut self, number: i64, cx: &mut Context<Self>) {
         let Some(row) = self.rows().iter().find(|row| row.number == number).cloned() else { return };
-        self.opened = Some(Opened { row, comments: Vec::new(), next: Some(1), loading: false, failure: None });
+        let is_pr = row.is_pr;
+        self.opened = Some(Opened::of(row, Some(1)));
         self.drafting = false;
         self.asking = false;
+        self.asking_merge = false;
         self.said = None;
         self.read_comments(cx);
+        if is_pr {
+            self.read_change(cx);
+        }
         // Who a comment would be written as. Nothing is asked of the forge for it.
         if let (Some(folder), None) = (self.folder, &self.me) {
             let core = self.core.clone();
@@ -515,6 +670,160 @@ impl ForgeView {
     pub fn close_item(&mut self, cx: &mut Context<Self>) {
         self.opened = None;
         self.asking = false;
+        self.asking_merge = false;
+        cx.notify();
+    }
+
+    // ---- a pull request -----------------------------------------------------------
+
+    /// Read the open pull request's branches, size and checks, and while it
+    /// is open, the ways its repository lets it be merged.
+    pub fn read_change(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), Some(opened)) = (self.folder, self.opened.as_mut().filter(|opened| opened.row.is_pr)) else { return };
+        opened.change_failure = None;
+        let (core, number, wants_options) = (self.core.clone(), opened.row.number, opened.merge.is_none());
+        let read = self.core.spawn(async move {
+            let change = core.forge_change(folder, number).await?;
+            // A repository's fact, asked for only when there is something to merge.
+            let options = match wants_options && change.state == "open" {
+                true => core.forge_merge_options(folder).await.ok(),
+                false => None,
+            };
+            Ok::<_, Failure>((change, options))
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                let catalog = this.catalog.clone();
+                let Some(opened) = this.opened.as_mut().filter(|opened| opened.row.number == number && opened.row.is_pr) else { return };
+                match read {
+                    Ok((change, options)) => {
+                        // What the forge says of it now is what the row says too.
+                        (opened.row.state, opened.row.draft) = (change.state.clone(), change.draft);
+                        opened.change = Some(change);
+                        if let Some(options) = options {
+                            opened.method = Some(options.default_method).filter(|method| options.methods.contains(method)).or_else(|| options.methods.first().copied());
+                            opened.merge = Some(options);
+                        }
+                    }
+                    Err(failure) => opened.change_failure = Some(failure.words(&catalog).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show the files the open pull request changes, or what is said of it.
+    pub fn show_files(&mut self, files: bool, cx: &mut Context<Self>) {
+        let Some(opened) = self.opened.as_mut().filter(|opened| opened.row.is_pr) else { return };
+        opened.showing_files = files;
+        if files && opened.files.is_empty() {
+            self.read_files(cx);
+        }
+        cx.notify();
+    }
+
+    /// Read the next page of the files the open pull request changes.
+    pub fn read_files(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), Some(opened)) = (self.folder, self.opened.as_mut().filter(|opened| opened.row.is_pr)) else { return };
+        let (Some(page), false) = (opened.files_next, opened.files_loading) else { return };
+        opened.files_loading = true;
+        opened.files_failure = None;
+        let (core, number) = (self.core.clone(), opened.row.number);
+        let read = self.core.spawn(async move { core.forge_change_files(folder, number, page).await });
+        cx.spawn(async move |this, cx| {
+            let read = read.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                let catalog = this.catalog.clone();
+                let Some(opened) = this.opened.as_mut().filter(|opened| opened.row.number == number && opened.row.is_pr) else { return };
+                opened.files_loading = false;
+                match read {
+                    Ok(page) => {
+                        opened.files_next = page.has_next.then_some(page.page + 1);
+                        for file in page.files {
+                            if !opened.files.iter().any(|known| known.path == file.path) {
+                                opened.files.push(file);
+                            }
+                        }
+                    }
+                    Err(failure) => opened.files_failure = Some(failure.words(&catalog).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Unfold a file's changes, or fold them away again.
+    pub fn toggle_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(opened) = &mut self.opened {
+            if !opened.unfolded.remove(&path) {
+                opened.unfolded.insert(path);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Which of the ways its repository allows the pull request is merged in.
+    pub fn set_method(&mut self, method: ForgeMergeMethod, cx: &mut Context<Self>) {
+        if let Some(opened) = self.opened.as_mut().filter(|opened| opened.merge.as_ref().is_some_and(|merge| merge.methods.contains(&method))) {
+            opened.method = Some(method);
+            cx.notify();
+        }
+    }
+
+    /// Whether the open pull request can be merged from here now: open, not
+    /// a draft, not known to conflict, and its repository allows a way.
+    pub fn can_merge(&self) -> bool {
+        self.opened.as_ref().is_some_and(|opened| opened.method.is_some() && opened.change.as_ref().is_some_and(|change| change.state == "open" && merge_blocked(change).is_none()))
+    }
+
+    /// Ask whether the open pull request is really to be merged.
+    pub fn ask_to_merge(&mut self, cx: &mut Context<Self>) {
+        if self.can_merge() && !self.busy {
+            self.asking_merge = true;
+            self.asking = false;
+            cx.notify();
+        }
+    }
+
+    pub fn leave_merge(&mut self, cx: &mut Context<Self>) {
+        self.asking_merge = false;
+        cx.notify();
+    }
+
+    /// Merge the open pull request. It was asked about first.
+    pub fn merge(&mut self, cx: &mut Context<Self>) {
+        let (Some(folder), true, true, false) = (self.folder, self.asking_merge, self.can_merge(), self.busy) else { return };
+        let Some((number, Some(method), head)) = self.opened.as_ref().map(|opened| (opened.row.number, opened.method, opened.change.as_ref().and_then(|change| change.head_sha.clone()))) else { return };
+        self.asking_merge = false;
+        self.busy = true;
+        self.said = None;
+        let core = self.core.clone();
+        // With the commit that was looked at: merged is what was shown, or nothing is.
+        let merged = self.core.spawn(async move { core.forge_merge(folder, number, method, head).await });
+        cx.spawn(async move |this, cx| {
+            let merged = merged.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match merged {
+                    Ok(row) => {
+                        if let (Some(opened), Some(row)) = (this.opened.as_mut().filter(|opened| opened.row.number == number), row) {
+                            opened.row = row;
+                        }
+                        this.said = Some((this.catalog.t("Forge.mergeDone").into(), false));
+                        this.read_change(cx);
+                        this.reload(cx);
+                    }
+                    Err(failure) => this.said = Some((failure.words(&this.catalog).into(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -595,6 +904,7 @@ impl ForgeView {
     pub fn ask_about_state(&mut self, cx: &mut Context<Self>) {
         if self.opened.as_ref().is_some_and(|opened| opened.row.state != "merged") {
             self.asking = true;
+            self.asking_merge = false;
             cx.notify();
         }
     }
@@ -675,7 +985,7 @@ impl ForgeView {
                         this.drafting = false;
                         // It is shown where it is listed: among the issues that are open, from the first page.
                         (this.tab, this.which, this.page) = (ForgeTab::Issues, Which::Open, 1);
-                        this.opened = Some(Opened { row, comments: Vec::new(), next: None, loading: false, failure: None });
+                        this.opened = Some(Opened::of(row, None));
                         this.reload(cx);
                     }
                     Err(failure) => this.said = Some((failure.words(&this.catalog).into(), true)),
@@ -768,6 +1078,9 @@ impl ForgeView {
 
     fn render_item(&self, opened: &Opened, cx: &mut Context<Self>) -> impl IntoElement {
         let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        // A pull request: what it would do, and between what is said of it and the files it changes.
+        let change = opened.row.is_pr.then(|| self.render_change(opened, cx).into_any_element());
+        let files = (opened.row.is_pr && opened.showing_files).then(|| self.render_files(opened, cx).into_any_element());
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let row = &opened.row;
@@ -849,11 +1162,15 @@ impl ForgeView {
             .children(comments)
             .when(opened.loading, |item| item.child(div().text_xs().text_color(muted).child(t("Forge.commentsLoading"))))
             .children(opened.failure.clone().map(|why| div().text_xs().text_color(theme.danger).child(why)));
-        let more = (opened.next.is_some() && !opened.loading && !opened.comments.is_empty()).then(|| {
+        let more = (opened.next.is_some() && !opened.loading && !opened.comments.is_empty() && !opened.showing_files).then(|| {
             h_flex().flex_none().child(div().id("forge-comments-more").test_support().child(
                 Button::new("forge-comments-more-button").ghost().xsmall().label(t("Forge.commentsMore")).on_click(cx.listener(|this, _, _, cx| this.read_comments(cx))),
             ))
         });
+        let shown = match files {
+            Some(files) => files,
+            None => thread.into_any_element(),
+        };
         v_flex()
             .id("forge-item")
             .test_support()
@@ -867,9 +1184,219 @@ impl ForgeView {
             .child(head)
             .child(div().text_xs().text_color(muted).child(SharedString::from(by.join(" · "))))
             .children(state)
-            .child(thread)
+            .children(change)
+            .child(shown)
             .children(more)
-            .child(write.flex_none())
+            .when(!opened.showing_files, |item| item.child(write.flex_none()))
+    }
+
+    /// A pull request's own part of the item: where it lands and from
+    /// where, its size, whether it can be merged, its checks, the merge,
+    /// and the choice between what is said of it and the files it changes.
+    fn render_change(&self, opened: &Opened, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let count = |key: &str, count: i64| self.catalog.tf(key, &[("count", (count.max(0) as usize).into())]);
+        let part = v_flex().id("forge-change").test_support().flex_none().w_full().p_2().gap_1().rounded_md().border_1().border_color(theme.border);
+        let tabs = h_flex().gap_1().children([(false, "Forge.tabConversation", "forge-tab-conversation"), (true, "Forge.filesTitle", "forge-tab-files")].map(|(files, label, id)| {
+            let chosen = opened.showing_files == files;
+            let label: SharedString = match opened.change.as_ref().and_then(|change| change.changed_files).filter(|_| files) {
+                Some(changed) => format!("{} {changed}", self.catalog.t(label)).into(),
+                None => t(label),
+            };
+            div().id(id).test_support().child(
+                Button::new(SharedString::from(format!("{id}-button")))
+                    .xsmall()
+                    .selected(chosen)
+                    .when(chosen, |button| button.outline())
+                    .when(!chosen, |button| button.ghost())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_files(files, cx))),
+            )
+        }));
+        let Some(change) = &opened.change else {
+            return part
+                .children(opened.change_failure.clone().map(|why| div().text_xs().text_color(theme.danger).child(why)))
+                .when(opened.change_failure.is_none(), |part| part.child(div().text_xs().text_color(muted).child(t("Forge.commentsLoading"))))
+                .child(tabs);
+        };
+        // From where, and into what. A fork says whose it is.
+        let from = match &change.head_repo {
+            Some(repo) => format!("{repo}:{}", change.head_ref),
+            None => change.head_ref.clone(),
+        };
+        let mut size = Vec::new();
+        size.extend(change.changed_files.map(|files| count("Forge.filesChanged", files)));
+        size.extend(change.commits.map(|commits| count("Forge.commitsCount", commits)));
+        let branches = h_flex()
+            .gap_2()
+            .items_center()
+            .text_xs()
+            .child(div().min_w_0().truncate().font_family(mono.clone()).child(SharedString::from(from)))
+            .child(div().flex_none().text_color(muted).child(t("Forge.mergesInto")))
+            .child(div().flex_none().font_family(mono.clone()).child(SharedString::from(change.base_ref.clone())))
+            .child(div().flex_1())
+            .child(div().flex_none().text_color(muted).child(SharedString::from(size.join(" · "))))
+            .children(change.additions.map(|added| div().flex_none().text_color(theme.success).child(format!("+{added}"))))
+            .children(change.deletions.map(|removed| div().flex_none().text_color(theme.danger).child(format!("−{removed}"))));
+        // Whether it can land without anyone resolving anything. Not knowing yet is its own answer.
+        let open = change.state == "open";
+        let mergeable = open.then(|| {
+            let (colour, words) = match change.mergeable {
+                Some(true) => (theme.success, "Forge.mergeableYes"),
+                Some(false) => (theme.danger, "Forge.mergeableNo"),
+                None => (muted, "Forge.mergeableUnknown"),
+            };
+            div().text_xs().text_color(colour).child(t(words))
+        });
+        // The checks: how many each way, then each by name.
+        let (passed, failed, pending) = check_counts(change);
+        let mut told = Vec::new();
+        for (many, key) in [(passed, "Forge.checksPassing"), (failed, "Forge.checksFailing"), (pending, "Forge.checksPending")] {
+            if many > 0 {
+                told.push(self.catalog.tf(key, &[("count", many.into())]));
+            }
+        }
+        let summary: SharedString = match (change.checks.available, change.checks.checks.is_empty()) {
+            (false, _) => t("Forge.checksUnavailable"),
+            (true, true) => t("Forge.checksEmpty"),
+            (true, false) => told.join(" · ").into(),
+        };
+        let checks = change.checks.checks.iter().map(|check| {
+            let (mark, colour) = match check.state {
+                codeg_lib::forge::ForgeCheckState::Success => ("✓", theme.success),
+                codeg_lib::forge::ForgeCheckState::Failure => ("✗", theme.danger),
+                codeg_lib::forge::ForgeCheckState::Neutral => ("–", muted),
+                _ => ("…", theme.warning),
+            };
+            h_flex()
+                .gap_1()
+                .text_xs()
+                .child(div().flex_none().w_4().text_color(colour).child(mark))
+                .child(div().flex_none().child(SharedString::from(check.name.clone())))
+                .children(check.summary.clone().map(|says| div().min_w_0().truncate().text_color(muted).child(SharedString::from(says))))
+        });
+        // Merging: in which way, and asked about before it is done.
+        let blocked = merge_blocked(change);
+        let merging = (open && opened.merge.is_some()).then(|| {
+            let view = cx.entity().downgrade();
+            let allowed = opened.merge.as_ref().map(|merge| merge.methods.clone()).unwrap_or_default();
+            let ways: Vec<(ForgeMergeMethod, SharedString)> = METHODS.iter().filter(|(method, _, _)| allowed.contains(method)).map(|(method, label, _)| (*method, t(label))).collect();
+            let chosen = opened.method;
+            let now = METHODS.iter().find(|(method, _, _)| Some(*method) == chosen).map_or_else(|| t("Forge.mergeMethodLabel"), |(_, label, _)| t(label));
+            let way = Button::new("forge-merge-method-button").ghost().xsmall().label(now).disabled(self.busy).dropdown_menu(move |mut menu, _, _| {
+                for (method, label) in &ways {
+                    let (view, method) = (view.clone(), *method);
+                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(Some(method) == chosen).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.set_method(method, cx));
+                    }));
+                }
+                menu
+            });
+            match self.asking_merge {
+                false => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().id("forge-merge").test_support().child(
+                        Button::new("forge-merge-button")
+                            .primary()
+                            .xsmall()
+                            .label(t(if self.busy { "Forge.merging" } else { "Forge.mergeSubmit" }))
+                            .disabled(self.busy || !self.can_merge())
+                            .on_click(cx.listener(|this, _, _, cx| this.ask_to_merge(cx))),
+                    ))
+                    .child(way)
+                    .children(blocked.map(|why| div().flex_1().min_w_0().text_xs().text_color(theme.warning).child(t(why)))),
+                true => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().text_xs().text_color(theme.danger).child(self.catalog.tf("Forge.mergeConfirmBody", &[("title", opened.row.title.as_str().into()), ("base", change.base_ref.as_str().into())])))
+                    .child(div().id("forge-merge-confirm").test_support().child(
+                        Button::new("forge-merge-confirm-button").danger().xsmall().label(t("Forge.mergeSubmit")).on_click(cx.listener(|this, _, _, cx| this.merge(cx))),
+                    ))
+                    .child(Button::new("forge-merge-leave").ghost().xsmall().label(t("Forge.cancel")).on_click(cx.listener(|this, _, _, cx| this.leave_merge(cx)))),
+            }
+        });
+        part.child(branches)
+            .children(mergeable)
+            .child(div().text_xs().text_color(muted).child(format!("{}: {summary}", self.catalog.t("Forge.checks"))))
+            .children(checks)
+            .children(merging)
+            .child(tabs)
+    }
+
+    /// The files a pull request changes, each with its changes folded away
+    /// until it is pressed.
+    fn render_files(&self, opened: &Opened, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let line_height = px(18.);
+        let files = opened.files.iter().enumerate().map(|(index, file)| {
+            let path = file.path.clone();
+            let unfolded = opened.unfolded.contains(&file.path);
+            let status_colour = match file.status {
+                ForgeFileStatus::Added => theme.success,
+                ForgeFileStatus::Removed => theme.danger,
+                _ => muted,
+            };
+            let head = h_flex()
+                .id(("forge-file", index))
+                .test_support()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|row| row.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_file(path.clone(), cx)))
+                .child(div().flex_none().text_xs().text_color(muted).child(if unfolded { "▾" } else { "▸" }))
+                .child(div().flex_none().text_xs().text_color(status_colour).child(t(file_status(file.status))))
+                .child(div().flex_1().min_w_0().truncate().text_xs().font_family(mono.clone()).child(SharedString::from(file.path.clone())))
+                .when(file.binary, |row| row.child(div().flex_none().text_xs().text_color(muted).child(t("Forge.fileBinary"))))
+                .children(file.additions.map(|added| div().flex_none().text_xs().text_color(theme.success).child(format!("+{added}"))))
+                .children(file.deletions.map(|removed| div().flex_none().text_xs().text_color(theme.danger).child(format!("−{removed}"))));
+            let from = file.previous_path.as_deref().filter(|_| unfolded).map(|from| div().px_2().text_xs().text_color(muted).child(self.catalog.tf("Forge.fileRenamedFrom", &[("path", from.into())])));
+            // Its changes, as the forge gave them; where it gave none, that is said.
+            let changes = unfolded.then(|| match file.patch.as_deref() {
+                Some(patch) => v_flex()
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .font_family(mono.clone())
+                    .children(crate::changes::parse_diff(patch).iter().map(|row| crate::changes::diff_row(row, line_height, theme)))
+                    .into_any_element(),
+                None if file.binary => div().px_2().text_xs().text_color(muted).child(t("Forge.fileBinary")).into_any_element(),
+                None => div().px_2().text_xs().text_color(muted).child(t("Forge.fileDiffTooLarge")).into_any_element(),
+            });
+            v_flex().w_full().gap_1().child(head).children(from).children(changes)
+        });
+        let nothing = opened.files.is_empty() && !opened.files_loading && opened.files_failure.is_none();
+        v_flex()
+            .id("forge-files")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_1()
+            .when(nothing, |list| list.child(div().text_xs().text_color(muted).child(t("Forge.filesEmpty"))))
+            .children(files)
+            .when(opened.files_loading, |list| list.child(div().text_xs().text_color(muted).child(t("Forge.commentsLoading"))))
+            .children(opened.files_failure.clone().map(|why| div().text_xs().text_color(theme.danger).child(why)))
+            .when(opened.files_next.is_some() && !opened.files_loading && !opened.files.is_empty(), |list| {
+                list.child(h_flex().child(div().id("forge-files-more").test_support().child(
+                    Button::new("forge-files-more-button").ghost().xsmall().label(t("Forge.filesMore")).on_click(cx.listener(|this, _, _, cx| this.read_files(cx))),
+                )))
+            })
     }
 
     fn render_draft(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1012,6 +1539,31 @@ impl Render for ForgeView {
             }
             menu
         });
+        // By label: the repository's own, each ticked while the list is narrowed by it.
+        let (label_view, known, chosen_labels) = (cx.entity().downgrade(), self.known.clone().unwrap_or_default(), self.labels.clone());
+        let (clear, none) = (t("Forge.clearLabels"), t("Forge.noLabels"));
+        let labels_label: SharedString = match self.labels.len() {
+            0 => t("Forge.labelsFilter"),
+            many => format!("{} {many}", self.catalog.t("Forge.labelsFilter")).into(),
+        };
+        let labels = Button::new("forge-labels-button").ghost().xsmall().selected(!self.labels.is_empty()).label(labels_label).dropdown_menu(move |mut menu, _, _| {
+            if known.is_empty() {
+                return menu.item(PopupMenuItem::new(none.clone()).disabled(true));
+            }
+            for label in &known {
+                let (view, name) = (label_view.clone(), label.name.clone());
+                menu = menu.item(PopupMenuItem::new(SharedString::from(label.name.clone())).checked(chosen_labels.contains(&label.name)).on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.toggle_label(name.clone(), cx));
+                }));
+            }
+            if !chosen_labels.is_empty() {
+                let view = label_view.clone();
+                menu = menu.separator().item(PopupMenuItem::new(clear.clone()).on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.clear_labels(cx));
+                }));
+            }
+            menu
+        });
         let filters = h_flex()
             .gap_2()
             .items_center()
@@ -1027,6 +1579,7 @@ impl Render for ForgeView {
                     .label(t("Forge.assignedMe"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_mine(cx))),
             ))
+            .child(labels)
             .child(div().id("forge-search").test_support().flex_1().min_w_0().child(Input::new(&self.search).small()))
             .child(sort);
 
