@@ -82,6 +82,11 @@ macro_rules! refused {
 }
 
 
+/// The core's name for how a task stands (`todo`, `running`, …).
+fn status_name(status: codeg_lib::models::WorkTaskStatus) -> String {
+    serde_json::to_value(status).ok().and_then(|name| name.as_str().map(str::to_string)).unwrap_or_default()
+}
+
 /// The `app_metadata` key the Tauri build keeps the theme mode under
 /// (`commands/windows.rs`, which only exists in the Tauri build).
 const APPEARANCE_MODE_KEY: &str = "appearance_mode";
@@ -2506,6 +2511,70 @@ impl Core {
     pub async fn forge_new_issue(&self, folder: i32, title: String, body: Option<String>) -> Result<ForgeIssueRow, Failure> {
         let draft = codeg_lib::forge::NewIssueDraft { title, body, labels: Vec::new(), account_id: None };
         codeg_lib::commands::forge::forge_create_issue_core(&self.state.db, folder, draft).await.map_err(failure!())
+    }
+
+    /// Make a task of an item of a folder's forge: the item goes with it
+    /// as what is to be worked on, with how it is to be handled, by which
+    /// agent, anything the user adds, and whether the outcome is written
+    /// back as a comment. One that is already being worked on is not made a
+    /// second task of unless `force` says so. The task waits on the board
+    /// until it is started there.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forge_start_task(
+        &self,
+        folder: i32,
+        remote: &codeg_lib::commands::forge::ForgeRemote,
+        row: &ForgeIssueRow,
+        way: &str,
+        agent: Option<String>,
+        instruction: Option<String>,
+        writeback: bool,
+        force: bool,
+    ) -> Result<crate::forge::Started, Failure> {
+        use codeg_lib::commands::forge::{ForgeCreateResult, ForgeTaskDraft, ForgeTaskSourceInput};
+        let draft = ForgeTaskDraft {
+            folder_id: folder,
+            source: ForgeTaskSourceInput {
+                kind: if row.is_pr { "pr" } else { "issue" }.to_string(),
+                provider: remote.provider.as_str().to_string(),
+                server_host: remote.server_host.clone(),
+                account_id: None,
+                owner_repo: remote.owner_repo.clone(),
+                number: row.number,
+            },
+            snapshot: codeg_lib::forge::envelope::ForgeSnapshot {
+                title: row.title.clone(),
+                body: row.body.clone(),
+                labels: row.labels.iter().map(|label| label.name.clone()).collect(),
+                author: row.author.clone(),
+            },
+            scenario: Some(way.to_string()),
+            instruction,
+            writeback: Some(writeback),
+            agent_type: agent,
+            force,
+        };
+        let made = codeg_lib::commands::forge::work_task_create_from_forge_core(&self.state.emitter, &self.state.db, draft).await.map_err(failure!())?;
+        Ok(match made {
+            ForgeCreateResult::Created { task } => crate::forge::Started::Made(task.id),
+            ForgeCreateResult::Duplicate { existing } => crate::forge::Started::Already { task: existing.id, title: existing.title, status: status_name(existing.status) },
+            ForgeCreateResult::FolderMismatch { folder_remote } => crate::forge::Started::Elsewhere(folder_remote.map(|remote| remote.remote_url)),
+        })
+    }
+
+    /// The latest task made from each of these items (a pull request or
+    /// not, and its number), with how it stands, for those that have one.
+    pub async fn forge_tasks(&self, remote: &codeg_lib::commands::forge::ForgeRemote, items: Vec<(bool, i64)>) -> Vec<((bool, i64), (i32, String))> {
+        let key = |(change, number): &(bool, i64)| codeg_lib::forge::source_key(remote.provider.as_str(), &remote.server_host, &remote.owner_repo, if *change { "pr" } else { "issue" }, *number).ok();
+        let keyed: Vec<(String, (bool, i64))> = items.iter().filter_map(|item| Some((key(item)?, *item))).collect();
+        let found = codeg_lib::commands::forge::work_task_lookup_by_source_core(&self.state.db, keyed.iter().map(|(key, _)| key.clone()).collect()).await.unwrap_or_default();
+        found.into_iter().filter_map(|link| Some((keyed.iter().find(|(key, _)| *key == link.source_key)?.1, (link.task_id, status_name(link.status))))).collect()
+    }
+
+    /// How items of a folder's forge are handled unless told otherwise:
+    /// the panel's settings for the folder, or the ones for every folder.
+    pub async fn forge_defaults(&self, folder: i32) -> codeg_lib::forge::settings::ForgePanelSettings {
+        codeg_lib::forge::settings::load_effective(&self.state.db.conn, folder).await.unwrap_or_default()
     }
 
     /// The labels a folder's repository has, for narrowing the list by them.

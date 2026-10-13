@@ -16,7 +16,10 @@
 //! it is and what its checks say; its files are asked for when they are
 //! shown, each with its own changes; a merged one and a draft are not
 //! merged; an open one is, once that was asked about, in the way that is
-//! chosen and naming the commit that was looked at.
+//! chosen and naming the commit that was looked at. An item is made a
+//! task of, handled the way that is chosen, by the agent that is chosen;
+//! one already at work on it is said and not doubled unless asked for; a
+//! merged pull request is not made one of; and the board is a press away.
 
 mod common;
 
@@ -29,9 +32,10 @@ use codeg_lib::db::service::folder_service;
 use codeg_lib::forge::{ForgeFileStatus, ForgeMergeMethod, ForgeProvider, ForgeTab};
 use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::core::Core;
-use codeg_native::forge::Which;
+use codeg_native::forge::{Start, Which};
+use codeg_native::tasks::Status as TaskStatus;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
-use common::Sandbox;
+use common::{register_fake_agent, Sandbox};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowOptions};
 
@@ -353,13 +357,15 @@ fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &
     let (window, shell) = open_shell(cx, &sandbox, &runtime, &booted);
     until(cx, &shell, "the shell to start", |shell, _| shell.is_started());
     let core: Arc<Core> = booted.lock().unwrap().clone().expect("the core is up");
-    let (own_id, named_id) = runtime.block_on(async {
+    let (own_id, named_id, agent) = runtime.block_on(async {
+        let agent = register_fake_agent(&core).await;
         let own = folder_service::add_folder(&core.state.db.conn, own.to_str().unwrap()).await.unwrap().id;
-        (own, folder_service::add_folder(&core.state.db.conn, named.to_str().unwrap()).await.unwrap().id)
+        (own, folder_service::add_folder(&core.state.db.conn, named.to_str().unwrap()).await.unwrap().id, agent)
     });
     shell.update(cx, |shell, cx| shell.open_folder(own.clone(), cx));
     shell.update(cx, |shell, cx| shell.open_folder(named.clone(), cx));
-    until(cx, &shell, "the folders", |shell, _| shell.has_folder(own_id) && shell.has_folder(named_id));
+    until(cx, &shell, "the folders and the agent", |shell, _| shell.has_folder(own_id) && shell.has_folder(named_id) && shell.agent_choices().contains(&agent));
+    let agent_at = shell.update(cx, |shell, _| shell.agent_choices().iter().position(|choice| *choice == agent)).unwrap();
     // Opening a folder said so, over the foot of the sidebar; what is said
     // slides in past the buttons there. They are pressed once it has gone.
     let wait_out_what_was_said = |cx: &mut TestAppContext| {
@@ -616,6 +622,59 @@ fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &
     assert_eq!(forge.update(cx, |forge, _| (forge.said(), forge.can_merge())), (Some((false, "已合并".to_string())), false));
     until(cx, &shell, "the list to say so too", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().first().is_some_and(|row| row.number == 31 && row.state == "merged"));
 
+    // ---- a task of an item ---------------------------------------------------------
+
+    // Of the draft pull request: only reviewed, by the scripted agent, with a word added and nothing written back.
+    let tasks = |cx: &mut TestAppContext| {
+        let _ = cx;
+        runtime.block_on(core.tasks()).unwrap()
+    };
+    assert!(tasks(cx).is_empty());
+    click(cx, ("forge-row", 1));
+    until(cx, &shell, "the draft again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).change().is_some_and(|change| change.number == 32));
+    assert_eq!(forge.update(cx, |forge, _| forge.task_of(true, 32).map(|(_, status)| status.to_string())), None);
+    press(cx, "forge-start");
+    assert_eq!(forge.update(cx, |forge, _| forge.starting().cloned()), Some(Start { way: "review_fix", agent: 0, writeback: true, found: None }));
+    click(cx, ("forge-way", 1));
+    click(cx, ("forge-task-agent", agent_at));
+    type_into(cx, "forge-instruction", "只看错误处理", false);
+    press(cx, "forge-writeback");
+    assert_eq!(forge.update(cx, |forge, _| forge.starting().cloned()), Some(Start { way: "review_only", agent: agent_at, writeback: false, found: None }));
+    // A way that is not one of a pull request's is not taken.
+    forge.update(cx, |forge, cx| forge.set_way("fix", cx));
+    assert_eq!(forge.update(cx, |forge, _| forge.starting().map(|start| start.way)), Some("review_only"));
+    press(cx, "forge-task-create");
+    until(cx, &shell, "the task", |_, cx| forge.read(cx).is_settled() && forge.read(cx).said().is_some());
+    assert_eq!(forge.update(cx, |forge, _| (forge.said(), forge.starting().is_none())), (Some((false, "已创建待办任务：到看板里点「开始」，智能体才会动手。".to_string())), true));
+    let made = tasks(cx);
+    assert_eq!(made.len(), 1);
+    // It waits on the board, for the agent that was chosen, and what was added is part of what the agent is told.
+    assert_eq!((made[0].title.as_str(), made[0].status, made[0].agent.as_deref(), made[0].folder), ("#32 · change 32", TaskStatus::Todo, Some(agent.as_wire().as_ref()), own_id));
+    assert!(made[0].prompt.contains("只看错误处理"), "{}", made[0].prompt);
+    assert_eq!(forge.update(cx, |forge, _| forge.task_of(true, 32).map(|(task, status)| (task, status.to_string()))), Some((made[0].id, "todo".to_string())));
+
+    // Once more: one is already at work on it, which is said; nothing is made until that is asked for regardless.
+    press(cx, "forge-start");
+    press(cx, "forge-task-create");
+    until(cx, &shell, "the one already there", |_, cx| forge.read(cx).is_settled() && forge.read(cx).starting().is_some_and(|start| start.found.is_some()));
+    assert_eq!(forge.update(cx, |forge, _| forge.starting().and_then(|start| start.found.clone())), Some(("#32 · change 32".to_string(), "todo".to_string())));
+    assert_eq!(tasks(cx).len(), 1);
+    press(cx, "forge-task-anyway");
+    until(cx, &shell, "the second task", |_, cx| forge.read(cx).is_settled() && forge.read(cx).starting().is_none() && forge.read(cx).said().is_some());
+    assert_eq!(tasks(cx).len(), 2);
+    // A merged pull request is not made a task of: there would be nowhere to deliver the work.
+    click(cx, ("forge-row", 0));
+    until(cx, &shell, "the merged one again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).change().is_some_and(|change| change.number == 31));
+    forge.update(cx, |forge, cx| {
+        assert!(forge.starting().is_none(), "opening another item puts the form away");
+        cx.notify();
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("forge-start").is_none() && window.try_find("forge-item-close").is_some());
+    })
+    .unwrap();
+
     // A new issue: it needs a title; made, it is the one shown, among the open issues.
     press(cx, "forge-new");
     assert!(forge.update(cx, |forge, _| forge.is_drafting() && forge.opened().is_none()));
@@ -632,8 +691,21 @@ fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &
     let made = kept.lock().unwrap().items.last().cloned().unwrap();
     assert_eq!((made.title.as_str(), made.body.as_str(), made.pull.is_none()), ("Empty state has no hint", "Say what to do first.", true));
 
+    // A task of the new issue, as the panel would have it by itself: fixed, and the outcome written back.
+    // Its row says it has one, and from the item the board is one press away.
+    press(cx, "forge-start");
+    assert_eq!(forge.update(cx, |forge, _| forge.starting().map(|start| (start.way, start.writeback))), Some(("fix", true)));
+    press(cx, "forge-task-create");
+    until(cx, &shell, "the issue's task", |_, cx| forge.read(cx).is_settled() && forge.read(cx).task_of(false, 34).is_some());
+    let made = tasks(cx);
+    assert_eq!(made.iter().map(|task| task.title.as_str()).filter(|title| title.starts_with("#34")).collect::<Vec<_>>(), ["#34 · Empty state has no hint"]);
+    press(cx, "forge-view-task");
+    until(cx, &shell, "the board", |shell, _| shell.page_name() == "tasks" && shell.forge_page().is_none());
+
     // Everything that was asked carried the account's token; the panel goes away when it is closed.
     assert_eq!(kept.lock().unwrap().refused, 0);
+    press(cx, "forge-toggle");
+    until(cx, &shell, "the panel once more", |shell, _| shell.forge_page().is_some());
     press(cx, "forge-close");
     until(cx, &shell, "the conversations again", |shell, _| shell.page_name() == "conversations" && shell.forge_page().is_none());
     runtime.block_on(core.shut_down());

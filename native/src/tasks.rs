@@ -72,6 +72,11 @@ impl Column {
     }
 }
 
+/// The catalog's name for how a task stands, from the core's name for it.
+pub fn status_label(name: &str) -> Option<&'static str> {
+    Status::parse(name).map(Status::key)
+}
+
 impl Status {
     /// From the core's name for it.
     pub fn parse(name: &str) -> Option<Status> {

@@ -26,6 +26,14 @@
 //! names the commit that was looked at, so that what is merged is what was
 //! shown.
 //!
+//! An item that is open can be made a task of: how it is to be handled
+//! (an issue fixed, or planned first; a pull request reviewed and fixed, or
+//! only reviewed), by which agent, with anything to add, and whether the
+//! outcome is written back as a comment. The task goes onto the board and
+//! waits there to be started. An item that already has a task says so on
+//! its row, and one being worked on is not made a second task of without
+//! that being asked for.
+//!
 //! Nothing is asked of a forge until this page is shown.
 
 use std::collections::{BTreeMap, HashSet};
@@ -150,6 +158,47 @@ pub enum ForgeEvent {
     Closed,
     /// Show where accounts on git servers are added.
     Accounts,
+    /// Show the board of tasks.
+    Tasks,
+}
+
+/// The ways an issue is handled, and the ways a pull request is: the
+/// core's name for each, and the catalog's for its label and what it means.
+pub const ISSUE_WAYS: [(&str, &str, &str); 2] =
+    [("fix", "Forge.scenarioFix", "Forge.scenarioFixHint"), ("plan_first", "Forge.scenarioPlanFirst", "Forge.scenarioPlanFirstHint")];
+pub const CHANGE_WAYS: [(&str, &str, &str); 2] =
+    [("review_fix", "Forge.scenarioReviewFix", "Forge.scenarioReviewFixHint"), ("review_only", "Forge.scenarioReviewOnly", "Forge.scenarioReviewOnlyHint")];
+
+/// The ways there are to handle an item, by whether it is a pull request.
+pub fn ways(change: bool) -> &'static [(&'static str, &'static str, &'static str); 2] {
+    match change {
+        true => &CHANGE_WAYS,
+        false => &ISSUE_WAYS,
+    }
+}
+
+/// What came of asking for a task to be made of an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// It was made: the task's id.
+    Made(i32),
+    /// A task is already at work on the item: which, and how it stands.
+    Already { task: i32, title: String, status: String },
+    /// The folder's remote is not the item's repository (any more): what it is now.
+    Elsewhere(Option<String>),
+}
+
+/// The form a task is made of the open item in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// The core's name for how the item is to be handled.
+    pub way: &'static str,
+    /// Which of the agents offered is to do it.
+    pub agent: usize,
+    /// The outcome is written back to the item as a comment.
+    pub writeback: bool,
+    /// A task already at work on it, found when making one was tried: its title and how it stands.
+    pub found: Option<(String, String)>,
 }
 
 const METHODS: [(ForgeMergeMethod, &str, &str); 3] = [
@@ -271,6 +320,15 @@ pub struct ForgeView {
     said: Option<(SharedString, bool)>,
     /// Who comments are written as.
     me: Option<String>,
+    /// The agents a task can be given to, by the core's names, with the names they are shown under.
+    agents: Vec<(String, SharedString)>,
+    /// How items are handled unless told otherwise: the panel's settings for the folder.
+    defaults: codeg_lib::forge::settings::ForgePanelSettings,
+    /// The form a task is made of the open item in, while it is shown.
+    starting: Option<Start>,
+    instruction: Entity<InputState>,
+    /// The latest task made of each listed item (a pull request or not, its number): its id and how it stands.
+    tasks: Vec<((bool, i64), (i32, String))>,
     window: AnyWindowHandle,
     /// Each reading of the list, so that an older one that ends later does
     /// not write over a newer.
@@ -281,7 +339,16 @@ pub struct ForgeView {
 impl EventEmitter<ForgeEvent> for ForgeView {}
 
 impl ForgeView {
-    pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, folders: Vec<(i32, SharedString)>, folder: Option<i32>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        core: Arc<Core>,
+        catalog: Rc<Catalog>,
+        folders: Vec<(i32, SharedString)>,
+        folder: Option<i32>,
+        agents: Vec<(String, SharedString)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let instruction = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.instructionPlaceholder")));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.searchPlaceholder")));
         let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder(catalog.t("Forge.commentPlaceholder")));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.newIssueTitlePlaceholder")));
@@ -324,6 +391,11 @@ impl ForgeView {
             busy: false,
             said: None,
             me: None,
+            agents,
+            defaults: Default::default(),
+            starting: None,
+            instruction,
+            tasks: Vec::new(),
             window: window.window_handle(),
             loads: 0,
             _search,
@@ -380,6 +452,22 @@ impl ForgeView {
 
     pub fn asks_to_merge(&self) -> bool {
         self.asking_merge
+    }
+
+    /// The form a task is made of the open item in, while it is shown.
+    pub fn starting(&self) -> Option<&Start> {
+        self.starting.as_ref()
+    }
+
+    /// The latest task made of an item, and how it stands by the core's name for it.
+    pub fn task_of(&self, change: bool, number: i64) -> Option<(i32, &str)> {
+        self.tasks.iter().find(|(item, _)| *item == (change, number)).map(|(_, (task, status))| (*task, status.as_str()))
+    }
+
+    /// The agents there are to give a task to have changed.
+    pub fn set_agents(&mut self, agents: Vec<(String, SharedString)>, cx: &mut Context<Self>) {
+        self.agents = agents;
+        cx.notify();
     }
 
     pub fn failure(&self) -> Option<&Failure> {
@@ -453,6 +541,9 @@ impl ForgeView {
         self.page = 1;
         self.labels.clear();
         self.known = None;
+        self.starting = None;
+        self.tasks.clear();
+        self.defaults = Default::default();
     }
 
     /// Look at another of the open folders.
@@ -475,7 +566,7 @@ impl ForgeView {
             return;
         };
         let core = self.core.clone();
-        let asked = self.core.spawn(async move { core.forge_remote(folder).await });
+        let asked = self.core.spawn(async move { Ok::<_, Failure>((core.forge_remote(folder).await?, core.forge_defaults(folder).await)) });
         cx.spawn(async move |this, cx| {
             let asked = asked.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
             let _ = this.update(cx, |this, cx| {
@@ -484,9 +575,10 @@ impl ForgeView {
                 }
                 this.looked = true;
                 match asked {
-                    Ok(remote) => {
+                    Ok((remote, defaults)) => {
                         let supported = remote.as_ref().is_some_and(|remote| remote.supported);
                         this.remote = remote;
+                        this.defaults = defaults;
                         if supported {
                             this.reload(cx);
                         }
@@ -556,12 +648,119 @@ impl ForgeView {
                         }
                         this.list = Some(list);
                         this.other = other;
+                        this.read_tasks(cx);
                     }
                     Err(failure) => {
                         this.list = None;
                         this.other = None;
                         this.failure = Some(failure);
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Which of the listed items have a task, and how each stands. Nothing
+    /// is asked of the forge for this: the tasks are this application's own.
+    fn read_tasks(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote.clone() else { return };
+        let items: Vec<(bool, i64)> = self.rows().iter().map(|row| (row.is_pr, row.number)).chain(self.opened.as_ref().map(|opened| (opened.row.is_pr, opened.row.number))).collect();
+        let (core, load) = (self.core.clone(), self.loads);
+        let read = self.core.spawn(async move { core.forge_tasks(&remote, items).await });
+        cx.spawn(async move |this, cx| {
+            let tasks = read.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.loads == load {
+                    this.tasks = tasks;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---- a task of the open item --------------------------------------------------
+
+    /// Show the form a task is made of the open item in. It starts on the
+    /// way the panel's settings name for its kind, where they name one.
+    pub fn begin_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = self.opened.as_ref().filter(|opened| opened.row.state != "merged").map(|opened| opened.row.is_pr) else { return };
+        let preferred = match change {
+            true => self.defaults.default_pr_scenario.as_deref(),
+            false => self.defaults.default_issue_scenario.as_deref(),
+        };
+        let way = ways(change).iter().find(|(way, _, _)| Some(*way) == preferred).unwrap_or(&ways(change)[0]).0;
+        self.instruction.update(cx, |state, cx| state.set_value("", window, cx));
+        self.starting = Some(Start { way, agent: 0, writeback: self.defaults.writeback_default, found: None });
+        self.asking = false;
+        self.asking_merge = false;
+        self.said = None;
+        cx.notify();
+    }
+
+    pub fn leave_task(&mut self, cx: &mut Context<Self>) {
+        self.starting = None;
+        cx.notify();
+    }
+
+    /// How the item is to be handled: one of the ways there are for its kind.
+    pub fn set_way(&mut self, way: &'static str, cx: &mut Context<Self>) {
+        let Some(change) = self.opened.as_ref().map(|opened| opened.row.is_pr) else { return };
+        if let Some(start) = self.starting.as_mut().filter(|_| ways(change).iter().any(|(known, _, _)| *known == way)) {
+            (start.way, start.found) = (way, None);
+            cx.notify();
+        }
+    }
+
+    pub fn set_task_agent(&mut self, agent: usize, cx: &mut Context<Self>) {
+        if let Some(start) = self.starting.as_mut().filter(|_| agent < self.agents.len()) {
+            start.agent = agent;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_writeback(&mut self, cx: &mut Context<Self>) {
+        if let Some(start) = &mut self.starting {
+            start.writeback = !start.writeback;
+            cx.notify();
+        }
+    }
+
+    /// Make the task. With `anyway`, also when one is already at work on the item.
+    pub fn make_task(&mut self, anyway: bool, cx: &mut Context<Self>) {
+        let (Some(folder), Some(remote), Some(opened), Some(start), false) = (self.folder, self.remote.clone(), self.opened.as_ref(), self.starting.clone(), self.busy) else { return };
+        let (row, item) = (opened.row.clone(), (opened.row.is_pr, opened.row.number));
+        let agent = self.agents.get(start.agent).map(|(wire, _)| wire.clone());
+        let instruction = Some(self.instruction.read(cx).value().trim().to_string()).filter(|said| !said.is_empty());
+        self.busy = true;
+        self.said = None;
+        let core = self.core.clone();
+        let made = self.core.spawn(async move { core.forge_start_task(folder, &remote, &row, start.way, agent, instruction, start.writeback, anyway).await });
+        cx.spawn(async move |this, cx| {
+            let made = made.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match made {
+                    Ok(Started::Made(task)) => {
+                        tracing::info!("[native] forge task made");
+                        this.starting = None;
+                        this.tasks.retain(|(known, _)| *known != item);
+                        this.tasks.push((item, (task, "todo".to_string())));
+                        this.said = Some((this.catalog.t("Native.forge.taskMade").into(), false));
+                    }
+                    Ok(Started::Already { title, status, .. }) => {
+                        if let Some(start) = &mut this.starting {
+                            start.found = Some((title, status));
+                        }
+                    }
+                    Ok(Started::Elsewhere(remote)) => {
+                        let now = remote.unwrap_or_else(|| "—".to_string());
+                        this.said = Some((this.catalog.tf("Forge.folderMismatch", &[("remote", now.into())]).into(), true));
+                    }
+                    Err(failure) => this.said = Some((failure.words(&this.catalog).into(), true)),
                 }
                 cx.notify();
             });
@@ -643,6 +842,7 @@ impl ForgeView {
         let Some(row) = self.rows().iter().find(|row| row.number == number).cloned() else { return };
         let is_pr = row.is_pr;
         self.opened = Some(Opened::of(row, Some(1)));
+        self.starting = None;
         self.drafting = false;
         self.asking = false;
         self.asking_merge = false;
@@ -671,6 +871,7 @@ impl ForgeView {
         self.opened = None;
         self.asking = false;
         self.asking_merge = false;
+        self.starting = None;
         cx.notify();
     }
 
@@ -1026,6 +1227,9 @@ impl ForgeView {
             if row.comments > 0 {
                 below.push(self.catalog.tf("Forge.commentCount", &[("count", (row.comments.max(0) as usize).into())]));
             }
+            if let Some(status) = self.task_of(row.is_pr, number).and_then(|(_, status)| crate::tasks::status_label(status)) {
+                below.push(self.catalog.tf("Native.forge.taskOf", &[("status", self.catalog.t(status).into())]));
+            }
             v_flex()
                 .id(("forge-row", index))
                 .test_support()
@@ -1081,16 +1285,33 @@ impl ForgeView {
         // A pull request: what it would do, and between what is said of it and the files it changes.
         let change = opened.row.is_pr.then(|| self.render_change(opened, cx).into_any_element());
         let files = (opened.row.is_pr && opened.showing_files).then(|| self.render_files(opened, cx).into_any_element());
+        let start = self.starting.as_ref().map(|start| self.render_start(opened, start, cx).into_any_element());
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let row = &opened.row;
         let (number, open, merged) = (row.number, row.state == "open", row.state == "merged");
+        let has_task = self.task_of(row.is_pr, number).is_some();
         let url = row.html_url.clone();
         let head = h_flex()
             .gap_2()
             .items_center()
             .child(self.state_chip(row, theme))
             .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::BOLD).child(SharedString::from(format!("{} #{number}", row.title))))
+            .when(!merged, |head| {
+                head.child(div().id("forge-start").test_support().child(
+                    Button::new("forge-start-button")
+                        .outline()
+                        .xsmall()
+                        .label(t(if has_task { "Forge.retrigger" } else { "Forge.start" }))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.begin_task(window, cx))),
+                ))
+            })
+            .when(has_task, |head| {
+                head.child(div().id("forge-view-task").test_support().child(
+                    Button::new("forge-view-task-button").ghost().xsmall().label(t("Forge.viewTask")).on_click(cx.listener(|_, _, _, cx| cx.emit(ForgeEvent::Tasks))),
+                ))
+            })
             .child(Button::new("forge-open-item").ghost().xsmall().label(t("Forge.openItem")).on_click(move |_, _, cx| cx.open_url(&url)))
             .child(div().id("forge-item-close").test_support().child(Button::new("forge-item-close-button").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, cx| this.close_item(cx)))));
         let mut by = Vec::new();
@@ -1167,10 +1388,12 @@ impl ForgeView {
                 Button::new("forge-comments-more-button").ghost().xsmall().label(t("Forge.commentsMore")).on_click(cx.listener(|this, _, _, cx| this.read_comments(cx))),
             ))
         });
-        let shown = match files {
-            Some(files) => files,
-            None => thread.into_any_element(),
+        let shown = match (start, files) {
+            (Some(start), _) => start,
+            (None, Some(files)) => files,
+            (None, None) => thread.into_any_element(),
         };
+        let writing = self.starting.is_none() && !opened.showing_files;
         v_flex()
             .id("forge-item")
             .test_support()
@@ -1186,8 +1409,111 @@ impl ForgeView {
             .children(state)
             .children(change)
             .child(shown)
-            .children(more)
-            .when(!opened.showing_files, |item| item.child(write.flex_none()))
+            .children(more.filter(|_| writing))
+            .when(writing, |item| item.child(write.flex_none()))
+    }
+
+    /// The form a task is made of the open item in: how it is to be
+    /// handled, by whom, with what added, and whether the outcome is
+    /// written back to it.
+    fn render_start(&self, opened: &Opened, start: &Start, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let change = opened.row.is_pr;
+        let repo = self.remote.as_ref().map(|remote| remote.owner_repo.clone()).unwrap_or_default();
+        let about = match (change, self.remote.as_ref().map(|remote| remote.provider)) {
+            (false, _) => "Forge.dialogDescription",
+            (true, Some(ForgeProvider::GitLab)) => "Forge.dialogDescriptionMr",
+            (true, _) => "Forge.dialogDescriptionPr",
+        };
+        let chosen = ways(change).iter().find(|(way, _, _)| *way == start.way);
+        let chips = ways(change).iter().enumerate().map(|(index, (way, label, _))| {
+            let (way, on) = (*way, *way == start.way);
+            div().id(("forge-way", index)).test_support().child(
+                Button::new(("forge-way-button", index))
+                    .xsmall()
+                    .selected(on)
+                    .when(on, |button| button.primary())
+                    .when(!on, |button| button.outline())
+                    .label(t(label))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_way(way, cx))),
+            )
+        });
+        let agents = self.agents.iter().enumerate().map(|(index, (_, name))| {
+            let on = index == start.agent;
+            div().id(("forge-task-agent", index)).test_support().child(
+                Button::new(("forge-task-agent-button", index))
+                    .xsmall()
+                    .selected(on)
+                    .when(on, |button| button.outline())
+                    .when(!on, |button| button.ghost())
+                    .label(name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_task_agent(index, cx))),
+            )
+        });
+        let label = |text: SharedString| div().text_xs().text_color(muted).child(text);
+        // One already at work on it: said, with the way on regardless and the way to it.
+        let found = start.found.as_ref().map(|(title, status)| {
+            let status = crate::tasks::status_label(status).map_or_else(|| status.clone(), |key| self.catalog.t(key));
+            v_flex()
+                .gap_1()
+                .child(div().id("forge-task-found").test_support().text_xs().text_color(theme.warning).child(self.catalog.tf("Forge.duplicateBody", &[("title", title.as_str().into()), ("status", status.into())])))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().id("forge-task-anyway").test_support().child(
+                            Button::new("forge-task-anyway-button").outline().small().label(t("Forge.createAnyway")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.make_task(true, cx))),
+                        ))
+                        .child(Button::new("forge-task-existing").ghost().small().label(t("Forge.viewExisting")).on_click(cx.listener(|_, _, _, cx| cx.emit(ForgeEvent::Tasks)))),
+                )
+        });
+        v_flex()
+            .id("forge-task-form")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_2()
+            .child(div().text_xs().text_color(muted).child(self.catalog.tf(about, &[("repo", repo.as_str().into())])))
+            .child(label(t("Forge.scenarioLabel")))
+            .child(h_flex().gap_1().children(chips))
+            .children(chosen.map(|(_, _, hint)| div().text_xs().text_color(muted).child(t(hint))))
+            .child(label(t("Native.forge.agent")))
+            .child(h_flex().flex_wrap().gap_1().children(agents))
+            .child(div().id("forge-instruction").test_support().child(Input::new(&self.instruction).small()))
+            .child(
+                h_flex()
+                    .id("forge-writeback")
+                    .test_support()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_writeback(cx)))
+                    .child(div().flex_none().child(if start.writeback { "☑" } else { "☐" }))
+                    .child(t("Forge.writebackLabel")),
+            )
+            .child(div().text_xs().text_color(muted).child(t("Forge.writebackHint")))
+            .children(found)
+            .when(start.found.is_none(), |form| {
+                form.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().id("forge-task-create").test_support().child(
+                            Button::new("forge-task-create-button")
+                                .primary()
+                                .small()
+                                .label(t(if self.busy { "Forge.creating" } else { "Forge.create" }))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.make_task(false, cx))),
+                        ))
+                        .child(div().id("forge-task-cancel").test_support().child(
+                            Button::new("forge-task-cancel-button").ghost().small().label(t("Forge.cancel")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.leave_task(cx))),
+                        )),
+                )
+            })
     }
 
     /// A pull request's own part of the item: where it lands and from

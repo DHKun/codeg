@@ -54,6 +54,11 @@
       "unbound": "{agent} 已不再使用模型供应商",
       "codexLater": "Codex 的供应商要在它的专属配置里启用（会改 ~/.codex/config.toml），这一版还没有那个面板：可以先存在这里。",
       "listed": "{count} 个自定义模型（旧版里编辑的结构化列表，这里原样保留）"
+    },
+    "forge": {
+      "taskMade": "已创建待办任务：到看板里点「开始」，智能体才会动手。",
+      "taskOf": "任务 · {status}",
+      "agent": "智能体"
     }
   }
 }

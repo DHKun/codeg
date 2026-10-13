@@ -54,6 +54,11 @@
       "unbound": "{agent} no longer uses a model provider",
       "codexLater": "A provider for Codex is switched on from Codex's own settings (which change ~/.codex/config.toml); that panel is not in this version yet, so it can only be kept here for now.",
       "listed": "{count} custom models (a structured list made in the other version; left as it is)"
+    },
+    "forge": {
+      "taskMade": "The task is on the board: it is worked on once it is started there.",
+      "taskOf": "Task · {status}",
+      "agent": "Agent"
     }
   }
 }

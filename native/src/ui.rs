@@ -3808,7 +3808,7 @@ impl Shell {
                     }));
                 }
             }
-            DevCommand::Forge { folder, tab, state, open, files } => {
+            DevCommand::Forge { folder, tab, state, open, files, task } => {
                 if self.page != Page::Forge {
                     self.toggle_forge_page(cx);
                 } else if let Some(view) = self.forge_view.clone() {
@@ -3835,6 +3835,9 @@ impl Shell {
                             }
                         }
                     });
+                    if task {
+                        let _ = self.window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.begin_task(window, cx)));
+                    }
                 }
             }
             DevCommand::Provider { bind, edit } => {
@@ -4146,9 +4149,10 @@ impl Shell {
         // Making it takes the window (it has boxes to type in).
         let (window, catalog, folders) = (self.window, self.catalog.clone(), self.forge_folders());
         let front = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
+        let agents: Vec<(String, SharedString)> = self.choices.iter().map(|agent| (agent.as_wire().into_owned(), agent.to_string().into())).collect();
         cx.spawn(async move |this, cx| {
             let _ = window.update(cx, |_, window, cx| {
-                let view = cx.new(|cx| crate::forge::ForgeView::new(core, catalog, folders, front, window, cx));
+                let view = cx.new(|cx| crate::forge::ForgeView::new(core, catalog, folders, front, agents, window, cx));
                 let _ = this.update(cx, |this, cx| {
                     cx.subscribe(&view, |this, _, event: &crate::forge::ForgeEvent, cx| match event {
                         crate::forge::ForgeEvent::Closed => {
@@ -4160,6 +4164,11 @@ impl Shell {
                         crate::forge::ForgeEvent::Accounts => {
                             this.forge_view = None;
                             this.show_settings(Section::VersionControl, cx);
+                        }
+                        // The board the task that was made waits on.
+                        crate::forge::ForgeEvent::Tasks => {
+                            this.forge_view = None;
+                            this.toggle_tasks_page(cx);
                         }
                     })
                     .detach();
