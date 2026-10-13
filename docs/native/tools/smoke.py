@@ -1715,7 +1715,8 @@ def check_tasks() -> dict:
     and comes up for review."""
     data, repo = REPO / ".native-work" / "tasks-data", REPO / ".native-work" / "tasks-repo"
     shots = EVIDENCE / "phase4"
-    for scratch in (data, repo, repo.parent / "tasks-repo-task-1"):
+    # With the worktrees of the tasks of an earlier run: one left behind is in the way of the next.
+    for scratch in (data, repo, *repo.parent.glob("tasks-repo-task-*")):
         shutil.rmtree(scratch, ignore_errors=True)
     repo.mkdir(parents=True)
     git = lambda *args: subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
@@ -1743,6 +1744,12 @@ def check_tasks() -> dict:
     result["reviewed"] = run.wait_for("[native] tasks=2 review=1", 20)
     time.sleep(1.2)
     run.screenshot("7-tasks.png", shots)
+    # The same tasks as a list, and back.
+    run.link("codeg://dev/tasks?list=1")
+    time.sleep(0.8)
+    run.screenshot("7-tasks-list.png", shots)
+    run.link("codeg://dev/tasks?list=1")
+    time.sleep(0.4)
     result["worktrees"] = len(git("worktree", "list").stdout.strip().splitlines())
     result["folder_untouched"] = not (repo / "task-output.txt").exists()
     result["memory_mb"] = run.memory_mb()

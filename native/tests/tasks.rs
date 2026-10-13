@@ -7,6 +7,12 @@
 //! same place; merged, what it changed is on the branch it started from;
 //! and it is put away. Another is deleted before it was ever started.
 //!
+//! On the way: a time to start at is set and cleared; what became of the
+//! task is kept step by step; those put away are shown when asked for, as
+//! a list too, narrowed by how they stand; and a task made of an issue of
+//! the folder's forge knows what it was made of and can be delivered, which
+//! the core refuses in its own words while the work is not committed.
+//!
 //! The engine that runs them is one to a process, which is why this is a
 //! test of its own.
 
@@ -18,7 +24,7 @@ use std::time::{Duration, Instant};
 use codeg_lib::db::service::folder_service;
 use codeg_native::conversation::Item;
 use codeg_native::core::Core;
-use codeg_native::tasks::{Asking, Status};
+use codeg_native::tasks::{Asking, Deed, Status};
 use codeg_native::ui::{Booted, Launch, Shell};
 use common::{register_fake_agent, Sandbox};
 use gpui_kit::test::TestWindowExt as _;
@@ -139,6 +145,23 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     assert_eq!(sandbox.agents_running(), 0, "making one starts nothing");
     let id = made.id;
 
+    // A time to start at by itself: one that cannot be read is said to be none; set, it is on the task;
+    // cleared, it is gone. (Far off: nothing starts while this test runs.)
+    tap(cx, "task-schedule");
+    assert_eq!(page.update(cx, |page, _| page.asking()), Some(Asking::Schedule));
+    write(cx, "task-when", "明天吧");
+    tap(cx, "task-answer");
+    assert!(told(cx).is_some_and(|(failed, _)| failed) && page.update(cx, |page, _| page.asking()) == Some(Asking::Schedule));
+    write(cx, "task-when", "2099-01-02 09:30");
+    tap(cx, "task-answer");
+    until(cx, &shell, "the time to be set", |_, cx| page.read(cx).task(id).is_some_and(|task| task.scheduled.is_some()));
+    assert_eq!(page.update(cx, |page, _| page.task(id).unwrap().scheduled), codeg_native::tasks::moment_of("2099-01-02 09:30"));
+    assert_eq!((told(cx), status(cx, id), sandbox.agents_running()), (Some((false, "已定时：2099-01-02 09:30".to_string())), Some(Status::Todo), 0));
+    tap(cx, "task-schedule");
+    tap(cx, "task-when-clear");
+    until(cx, &shell, "the time to be cleared", |_, cx| page.read(cx).task(id).is_some_and(|task| task.scheduled.is_none()));
+    assert_eq!(told(cx), Some((false, "已清除定时".to_string())));
+
     // Started: the agent does it in a worktree of the task's own, and when
     // its turn ends the task is up for review with what it changed.
     tap(cx, "task-start");
@@ -158,6 +181,16 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     .unwrap();
     until(cx, &shell, "the file's changes", |_, cx| page.read(cx).shown().is_some());
     assert!(page.update(cx, |page, _| page.shown().is_some_and(|(file, lines)| file == "task-output.txt" && lines > 0)));
+
+    // What became of it is kept, step by step, from its making on. A task that was not made of a
+    // forge's item is not delivered to one.
+    until(cx, &shell, "the task's record", |_, cx| page.read(cx).steps().len() >= 2);
+    let kinds: Vec<String> = page.update(cx, |page, _| page.steps().iter().map(|step| step.kind.clone()).collect());
+    assert_eq!(kinds.first().map(String::as_str), Some("created"), "{kinds:?}");
+    assert!(kinds.iter().any(|kind| kind == "status_changed"), "{kinds:?}");
+    assert!(page.update(cx, |page, _| page.steps().windows(2).all(|pair| pair[0].at <= pair[1].at)), "oldest first");
+    let offered = page.update(cx, |page, _| page.offered(&reviewed));
+    assert!(offered.contains(&Deed::Merge) && !offered.contains(&Deed::Deliver), "{offered:?}");
 
     // Handed back with what is still to be done: the same agent goes on in
     // the same worktree, and the task comes up for review again.
@@ -189,8 +222,119 @@ fn a_task_is_made_done_in_a_worktree_reviewed_handed_back_and_merged(cx: &mut Te
     // Put away: off the board.
     tap(cx, "task-archive");
     until(cx, &shell, "the task to be put away", |_, cx| page.read(cx).listed().is_empty());
+    // Those put away are shown when asked for, and one of them can only be brought back or deleted.
+    tap(cx, "tasks-archived");
+    until(cx, &shell, "the task that was put away", |_, cx| page.read(cx).shows_archived() && page.read(cx).listed().len() == 1);
+    let away = page.update(cx, |page, _| page.listed()[0].clone());
+    assert!(away.archived && away.id == id);
+    assert_eq!(page.update(cx, |page, _| page.offered(&away)), [Deed::Unarchive, Deed::Delete]);
+    // As a list: the same tasks, narrowed to those that stand one way.
+    tap(cx, "tasks-view");
+    assert!(page.update(cx, |page, _| page.is_list() && page.rows().len() == 1));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("task-row", id as usize)).is_some() && window.try_find(("task-card", id as usize)).is_none());
+    })
+    .unwrap();
+    page.update(cx, |page, cx| page.set_only(Some(Status::Todo), cx));
+    assert!(page.update(cx, |page, _| page.rows().is_empty()));
+    page.update(cx, |page, cx| page.set_only(Some(Status::Done), cx));
+    assert_eq!(page.update(cx, |page, _| page.rows().iter().map(|task| task.id).collect::<Vec<_>>()), [id]);
+    page.update(cx, |page, cx| page.set_only(None, cx));
+    tap(cx, "tasks-view");
+    tap(cx, "tasks-archived");
+    until(cx, &shell, "the board without those put away", |_, cx| !page.read(cx).is_list() && !page.read(cx).shows_archived() && page.read(cx).listed().is_empty());
 
-    // Another, deleted before it was ever started; deleting asks first.
+    // A task made of an issue of the folder's forge. The folder's remote is on a forge of this test's
+    // own, which knows one token and says whose it is; it is no git server, and has nothing to push to.
+    let forge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", forge.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for mut stream in forge.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut piece = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut piece) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&piece[..read]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).to_lowercase();
+            let (status, body) = match request.starts_with("get /api/v1/user ") && request.contains("authorization: token good-token") {
+                true => ("200 OK", r#"{"login":"tester","avatar_url":null}"#),
+                false => ("404 Not Found", r#"{"message":"not found"}"#),
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    git(&repo, &["remote", "add", "origin", &format!("{address}/acme/app.git")]);
+    runtime.block_on(core.add_account(codeg_native::accounts::Kind::Gitea, address.clone(), String::new(), "good-token".into())).unwrap();
+    let remote = runtime.block_on(core.forge_remote(folder)).unwrap().expect("the folder's remote is a forge's");
+    let issue = codeg_lib::forge::ForgeIssueRow {
+        number: 7,
+        title: "界面空白时没有提示".into(),
+        body: Some("第一次打开什么都没有。".into()),
+        state: "open".into(),
+        draft: false,
+        labels: Vec::new(),
+        author: Some("alice".into()),
+        author_avatar: None,
+        updated_at: None,
+        html_url: format!("{address}/acme/app/issues/7"),
+        is_pr: false,
+        comments: 0,
+    };
+    let started = runtime.block_on(core.forge_start_task(folder, &remote, &issue, "fix", Some(agent.as_wire().into_owned()), Some("落盘：照议题改".into()), false, false)).unwrap();
+    let codeg_native::forge::Started::Made(of_issue) = started else { panic!("{started:?}") };
+    until(cx, &shell, "the issue's task on the board", |_, cx| page.read(cx).task(of_issue).is_some());
+    let source = page.update(cx, |page, _| page.task(of_issue).unwrap().source.clone()).expect("it knows what it was made of");
+    assert_eq!((source.change, source.repo.as_str(), source.number, source.delivered), (false, "acme/app", 7, None));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("task-card", of_issue as usize), cx);
+    })
+    .unwrap();
+    assert_eq!(page.update(cx, |page, _| page.selected()), Some(of_issue));
+    tap(cx, "task-start");
+    until(cx, &shell, "the issue's task to be up for review", |_, cx| page.read(cx).task(of_issue).is_some_and(|task| task.status == Status::Review || task.status == Status::Failed));
+    let reviewed = page.update(cx, |page, _| page.task(of_issue).cloned()).unwrap();
+    assert_eq!(reviewed.status, Status::Review, "{:?}", reviewed.error);
+    // Up for review, it can be delivered: asked about first, under a title that starts as the issue's.
+    assert!(page.update(cx, |page, _| page.offered(&reviewed)).contains(&Deed::Deliver));
+    tap(cx, "task-deliver");
+    assert_eq!(page.update(cx, |page, _| page.asking()), Some(Asking::Deliver));
+    tap(cx, "task-deliver-draft");
+    // What it changed was never committed (the scripted agent commits nothing): the core will not
+    // publish that, says so, and the form stays for when it has been put right.
+    tap(cx, "task-answer");
+    until(cx, &shell, "the refusal to deliver", |_, cx| page.read(cx).said().is_some());
+    let refused = told(cx).unwrap();
+    assert!(refused.0 && refused.1.starts_with("the task worktree still has uncommitted changes"), "{refused:?}");
+    assert_eq!(page.update(cx, |page, _| (page.asking(), page.delivered().map(str::to_string))), (Some(Asking::Deliver), None));
+    assert_eq!(status(cx, of_issue), Some(Status::Review), "nothing came of it");
+    // Given up, and deleted.
+    page.update(cx, |page, cx| page.stop_asking(cx));
+    tap(cx, "task-cancel");
+    until(cx, &shell, "the issue's task to be given up", |_, cx| page.read(cx).task(of_issue).is_some_and(|task| task.status == Status::Canceled));
+    // Deleted with its worktree, as is asked first: the worktree holds work nobody committed, so the
+    // core keeps both and says so. The question stays; without the worktree, the task goes.
+    tap(cx, "task-delete");
+    assert!(page.update(cx, |page, _| page.asks_to_remove() == Some(of_issue) && page.removes_worktree()));
+    tap(cx, "task-delete-confirm");
+    until(cx, &shell, "the refusal to delete the work", |_, cx| page.read(cx).said().is_some());
+    let refused = told(cx).unwrap();
+    assert!(refused.0 && refused.1.starts_with("the worktree was kept"), "{refused:?}");
+    assert_eq!(page.update(cx, |page, _| (page.asks_to_remove(), page.listed().len())), (Some(of_issue), 1));
+    tap(cx, "task-delete-worktree");
+    assert!(!page.update(cx, |page, _| page.removes_worktree()));
+    tap(cx, "task-delete-confirm");
+    until(cx, &shell, "the issue's task to go", |_, cx| page.read(cx).listed().is_empty());
+    until(cx, &shell, "nothing to wait for", |shell, _| shell.tasks_waiting() == 0);
+
+    // Another, deleted before it was ever started; deleting asks first. (The worktree that was kept
+    // just now is a folder of its own in the sidebar, and not one a task is made in: the form still
+    // has the one project to offer, and takes it.)
     tap(cx, "task-new");
     write(cx, "task-title", "不做了");
     write(cx, "task-prompt", "which model?");

@@ -3889,6 +3889,14 @@ impl Shell {
                     view.update(cx, |view, cx| view.start_first(cx));
                 }
             }
+            DevCommand::Tasks { list: true, .. } => {
+                if let Some(view) = self.tasks_page() {
+                    view.update(cx, |view, cx| {
+                        let as_list = !view.is_list();
+                        view.set_list(as_list, cx);
+                    });
+                }
+            }
             DevCommand::Tasks { make: Some((title, prompt)), folder: Some(folder), agent, .. } => {
                 let agent = agent.or_else(|| self.choices.first().map(|agent| agent.as_wire().into_owned()));
                 if let Some(core) = self.core.clone() {
@@ -4026,7 +4034,7 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_folders(folders, cx));
             }
             if let Some(view) = &self.tasks_view {
-                let folders = self.folder_names();
+                let folders = self.project_folders();
                 view.update(cx, |view, cx| view.set_folders(folders, cx));
             }
             // A conversation deleted elsewhere loses its tab.
@@ -4130,10 +4138,13 @@ impl Shell {
         open.map(|detail| (detail.id, detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into())).collect()
     }
 
-    /// The folders the repository panel offers: those that are open and are
-    /// folders on the disk (a conversation that belongs to no folder has no remote).
-    fn forge_folders(&self) -> Vec<(i32, SharedString)> {
-        let open = self.sidebar.folders.iter().filter(|detail| !self.sidebar.closed.contains(&detail.id) && detail.kind != FolderKind::Chat);
+    /// The folders the repository panel and the board of tasks offer: the
+    /// projects that are open. Not a conversation's own folder (it has no
+    /// remote, and nothing to make a worktree of), and not a worktree of
+    /// another (the core makes tasks of projects only, and a worktree's
+    /// repository is its project's).
+    fn project_folders(&self) -> Vec<(i32, SharedString)> {
+        let open = self.sidebar.folders.iter().filter(|detail| !self.sidebar.closed.contains(&detail.id) && detail.kind != FolderKind::Chat && detail.parent_id.is_none());
         open.map(|detail| (detail.id, detail.alias.clone().unwrap_or_else(|| detail.name.clone()).into())).collect()
     }
 
@@ -4150,7 +4161,7 @@ impl Shell {
         let Some(core) = self.core.clone() else { return };
         self.page = Page::Forge;
         // Making it takes the window (it has boxes to type in).
-        let (window, catalog, folders) = (self.window, self.catalog.clone(), self.forge_folders());
+        let (window, catalog, folders) = (self.window, self.catalog.clone(), self.project_folders());
         let front = self.tabs.active_tab().map(|tab| tab.spec.folder_id);
         let agents: Vec<(String, SharedString)> = self.choices.iter().map(|agent| (agent.as_wire().into_owned(), agent.to_string().into())).collect();
         cx.spawn(async move |this, cx| {
@@ -4313,7 +4324,7 @@ impl Shell {
         let Some(core) = self.core.clone() else { return };
         self.page = Page::Tasks;
         // Making it takes the window (it has boxes to type in).
-        let (window, catalog, folders) = (self.window, self.catalog.clone(), self.folder_names());
+        let (window, catalog, folders) = (self.window, self.catalog.clone(), self.project_folders());
         let agents: Vec<(String, SharedString)> = self.choices.iter().map(|agent| (agent.as_wire().into_owned(), agent.to_string().into())).collect();
         cx.spawn(async move |this, cx| {
             let _ = window.update(cx, |_, window, cx| {

@@ -82,6 +82,16 @@ macro_rules! refused {
 }
 
 
+/// What the task engine said when it would not do a thing: where it is a
+/// refusal of its own ("the task is not in review"), those words, without
+/// the kind of error in front of them.
+fn task_words(error: codeg_lib::db::error::DbError) -> String {
+    match error {
+        codeg_lib::db::error::DbError::Validation(said) => said,
+        other => other.to_string(),
+    }
+}
+
 /// The core's name for how a task stands (`todo`, `running`, …).
 fn status_name(status: codeg_lib::models::WorkTaskStatus) -> String {
     serde_json::to_value(status).ok().and_then(|name| name.as_str().map(str::to_string)).unwrap_or_default()
@@ -404,7 +414,30 @@ fn task_of(info: codeg_lib::models::WorkTaskInfo) -> crate::tasks::Task {
         work_branch: info.work_branch,
         base_branch: info.base_branch,
         merge_waits: info.merge_queued.is_some(),
+        source: info.source_kind.as_deref().zip(info.source_meta.as_ref()).and_then(|(kind, meta)| {
+            let text = |name: &str| meta.get(name).and_then(|value| value.as_str()).filter(|text| !text.is_empty()).map(str::to_string);
+            Some(crate::tasks::Source {
+                change: kind == codeg_lib::forge::SOURCE_KIND_PR,
+                repo: text("owner_repo")?,
+                number: meta.get("number")?.as_i64()?,
+                url: text("url")?,
+                head: text("head_ref"),
+                delivered: text("result_pr"),
+                gitlab: text("provider").as_deref() == Some("gitlab"),
+            })
+        }),
+        scheduled: info.scheduled_at.map(|at| at.timestamp_millis()),
+        updated: info.updated_at.timestamp_millis(),
+        archived: info.archived_at.is_some(),
     }
+}
+
+/// What a step of a task's record says beside its kind: the one thing its
+/// payload names that a reader would ask for.
+fn step_note(payload: &serde_json::Value) -> Option<String> {
+    ["message", "summary", "error", "pr_url", "action", "to", "verdict", "status"]
+        .iter()
+        .find_map(|name| payload.get(name).and_then(|value| value.as_str()).map(str::trim).filter(|text| !text.is_empty()).map(str::to_string))
 }
 
 fn automation_of(info: codeg_lib::models::AutomationInfo) -> crate::automations::Automation {
@@ -2781,8 +2814,45 @@ impl Core {
 
     /// Every task that is not archived, in the board's order.
     pub async fn tasks(&self) -> Result<Vec<crate::tasks::Task>, String> {
-        let listed = codeg_lib::commands::work_task::work_task_list_core(&self.state.db, None).await.map_err(|error| error.to_string())?;
-        Ok(listed.into_iter().filter(|info| info.archived_at.is_none()).map(task_of).collect())
+        Ok(self.all_tasks().await?.into_iter().filter(|task| !task.archived).collect())
+    }
+
+    /// Every task, those put away among them.
+    pub async fn all_tasks(&self) -> Result<Vec<crate::tasks::Task>, String> {
+        let listed = codeg_lib::commands::work_task::work_task_list_core(&self.state.db, None).await.map_err(task_words)?;
+        Ok(listed.into_iter().map(task_of).collect())
+    }
+
+    /// What became of a task, step by step, oldest first.
+    pub async fn task_steps(&self, id: i32) -> Vec<crate::tasks::Step> {
+        let events = codeg_lib::commands::work_task::work_task_events_core(&self.state.db, id, 200).await.unwrap_or_default();
+        events
+            .into_iter()
+            .map(|event| crate::tasks::Step { note: event.payload.as_ref().and_then(step_note), kind: event.kind, actor: event.actor, at: event.created_at.timestamp_millis() })
+            .collect()
+    }
+
+    /// Have a task that is still to do start by itself at a moment (in
+    /// milliseconds since 1970), or with `None` not by itself any more.
+    pub async fn schedule_task(&self, id: i32, at: Option<i64>) -> Result<(), String> {
+        let state = &self.state;
+        let at = at.and_then(chrono::DateTime::from_timestamp_millis).map(|at| at.to_rfc3339());
+        codeg_lib::commands::work_task::work_task_schedule_core(&state.emitter, &state.db, id, at).await.map_err(task_words)
+    }
+
+    /// Deliver a task that was made of an item of a forge and is up for
+    /// review: its branch is pushed, and for an issue a pull request is
+    /// opened under `title` (as a draft, if so asked); for a pull request
+    /// the work goes back to that pull request's own branch. Returns where
+    /// the pull request is.
+    pub async fn deliver_task(&self, id: i32, title: Option<String>, draft: bool, delete_worktree: bool) -> Result<String, String> {
+        codeg_lib::commands::work_task::work_task_deliver_pr_core(id, title, draft, delete_worktree).await.map_err(task_words)
+    }
+
+    /// Bring a task that was put away back onto the board.
+    pub async fn unarchive_task(&self, id: i32) -> Result<(), String> {
+        let state = &self.state;
+        codeg_lib::commands::work_task::work_task_archive_core(&state.emitter, &state.db, id, false).await.map_err(task_words)
     }
 
     /// Store a task: a new one in `folder`, or with `id` the one there is,
@@ -2814,53 +2884,55 @@ impl Core {
     /// Have a task done: it waits its turn, gets a worktree of its own,
     /// and its agent is started there.
     pub async fn start_task(&self, id: i32) -> Result<(), String> {
-        codeg_lib::commands::work_task::work_task_start_core(id).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_start_core(id).await.map_err(task_words)
     }
 
     /// Stop a task. Its worktree is kept, so that it can be queued again.
     pub async fn cancel_task(&self, id: i32) -> Result<(), String> {
-        codeg_lib::commands::work_task::work_task_cancel_core(id, None, false).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_cancel_core(id, None, false).await.map_err(task_words)
     }
 
     /// Try a task that failed once more.
     pub async fn retry_task(&self, id: i32) -> Result<(), String> {
-        codeg_lib::commands::work_task::work_task_retry_core(id, None, Vec::new(), false).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_retry_core(id, None, Vec::new(), false).await.map_err(task_words)
     }
 
     /// Put a cancelled task back among those to do.
     pub async fn requeue_task(&self, id: i32) -> Result<(), String> {
         let state = &self.state;
-        codeg_lib::commands::work_task::work_task_requeue_core(&state.emitter, &state.db, id, None, Vec::new(), false).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_requeue_core(&state.emitter, &state.db, id, None, Vec::new(), false).await.map_err(task_words)
     }
 
     /// Hand a task that is up for review back to its agent, with what is
     /// still to be done. It goes on in the same conversation.
     pub async fn return_task(&self, id: i32, feedback: String) -> Result<(), String> {
-        codeg_lib::commands::work_task::work_task_return_core(id, feedback, None, Vec::new()).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_return_core(id, feedback, None, Vec::new()).await.map_err(task_words)
     }
 
     /// Accept a task: what it changed is committed under `message` and
     /// merged into the branch it started from, and its worktree removed.
     /// `true` when the merge waits for another of the same folder.
     pub async fn merge_task(&self, id: i32, message: String) -> Result<bool, String> {
-        codeg_lib::commands::work_task::work_task_merge_core(id, Some(message), true, None).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_merge_core(id, Some(message), true, None).await.map_err(task_words)
     }
 
     /// Accept a task without merging anything: its branch and worktree stay.
     pub async fn complete_task(&self, id: i32) -> Result<(), String> {
-        codeg_lib::commands::work_task::work_task_complete_core(id, false).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_complete_core(id, false).await.map_err(task_words)
     }
 
     /// Put a finished task out of sight.
     pub async fn archive_task(&self, id: i32) -> Result<(), String> {
         let state = &self.state;
-        codeg_lib::commands::work_task::work_task_archive_core(&state.emitter, &state.db, id, true).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_archive_core(&state.emitter, &state.db, id, true).await.map_err(task_words)
     }
 
-    /// Delete a task, and its worktree and branch with it.
-    pub async fn delete_task(&self, id: i32) -> Result<(), String> {
+    /// Delete a task; with `worktree`, its worktree and branch with it. A
+    /// worktree that holds work nobody committed is not deleted: the core
+    /// says so, and the task stays until it is deleted without it.
+    pub async fn delete_task(&self, id: i32, worktree: bool) -> Result<(), String> {
         let state = &self.state;
-        codeg_lib::commands::work_task::work_task_delete_core(&state.emitter, &state.db, id, true).await.map_err(|error| error.to_string())
+        codeg_lib::commands::work_task::work_task_delete_core(&state.emitter, &state.db, id, worktree).await.map_err(task_words)
     }
 
     /// The files a task changed against where it started, with how many

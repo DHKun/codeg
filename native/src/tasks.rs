@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -78,6 +79,9 @@ pub fn status_label(name: &str) -> Option<&'static str> {
 }
 
 impl Status {
+    pub const ALL: [Status; 10] =
+        [Status::Todo, Status::Queued, Status::Preparing, Status::Running, Status::AwaitingInput, Status::Review, Status::Merging, Status::Done, Status::Failed, Status::Canceled];
+
     /// From the core's name for it.
     pub fn parse(name: &str) -> Option<Status> {
         Some(match name {
@@ -123,9 +127,9 @@ impl Status {
     /// What can be done with a task that stands so, in the order offered.
     pub fn offers(self) -> &'static [Deed] {
         match self {
-            Status::Todo => &[Deed::Start, Deed::Edit, Deed::Delete],
+            Status::Todo => &[Deed::Start, Deed::Schedule, Deed::Edit, Deed::Delete],
             Status::Queued | Status::Preparing | Status::Running | Status::AwaitingInput => &[Deed::Cancel],
-            Status::Review => &[Deed::Merge, Deed::Return, Deed::Complete, Deed::Cancel],
+            Status::Review => &[Deed::Merge, Deed::Deliver, Deed::Return, Deed::Complete, Deed::Cancel],
             // A merge under way is the one thing that cannot be stopped.
             Status::Merging => &[],
             Status::Failed => &[Deed::Retry, Deed::Cancel],
@@ -143,8 +147,15 @@ pub enum Deed {
     Cancel,
     Retry,
     Requeue,
+    /// Have it start by itself at a set time.
+    Schedule,
     /// Commit what it changed and merge it into the branch it started from.
     Merge,
+    /// Push what it did to the forge the item it was made of is on: as a
+    /// pull request for an issue, back onto its branch for a pull request.
+    Deliver,
+    /// Bring it back onto the board from where it was put away.
+    Unarchive,
     /// Hand it back to its agent, with what is still to be done.
     Return,
     /// Accept it without merging anything.
@@ -162,6 +173,9 @@ impl Deed {
             Deed::Retry => "Tasks.actionRetry",
             Deed::Requeue => "Tasks.actionRequeue",
             Deed::Merge => "Tasks.actionMerge",
+            Deed::Schedule => "Tasks.actionSchedule",
+            Deed::Deliver => "Tasks.actionDeliverPr",
+            Deed::Unarchive => "Tasks.actionUnarchive",
             Deed::Return => "Tasks.actionFollowUp",
             Deed::Complete => "Tasks.actionComplete",
             Deed::Archive => "Tasks.actionArchive",
@@ -178,6 +192,9 @@ impl Deed {
             Deed::Retry => "task-retry",
             Deed::Requeue => "task-requeue",
             Deed::Merge => "task-merge",
+            Deed::Schedule => "task-schedule",
+            Deed::Deliver => "task-deliver",
+            Deed::Unarchive => "task-unarchive",
             Deed::Return => "task-return",
             Deed::Complete => "task-complete",
             Deed::Archive => "task-archive",
@@ -209,6 +226,62 @@ pub struct Task {
     pub base_branch: Option<String>,
     /// Its merge waits for another of the same folder to land.
     pub merge_waits: bool,
+    /// The item of a forge it was made of, when it was made of one.
+    pub source: Option<Source>,
+    /// When it starts by itself, in milliseconds since 1970.
+    pub scheduled: Option<i64>,
+    /// When anything about it last changed.
+    pub updated: i64,
+    /// It was put away.
+    pub archived: bool,
+}
+
+/// The item of a forge a task was made of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// A pull request, and not an issue.
+    pub change: bool,
+    pub repo: String,
+    pub number: i64,
+    pub url: String,
+    /// For a pull request: the branch the work goes back to.
+    pub head: Option<String>,
+    /// The pull request the task was delivered as, once it was.
+    pub delivered: Option<String>,
+    /// The forge says "merge request" for what the others call a pull request.
+    pub gitlab: bool,
+}
+
+/// A step in what became of a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The core's name for what happened.
+    pub kind: String,
+    /// Who did it: the user, the engine, the agent.
+    pub actor: String,
+    pub at: i64,
+    /// What it says beside its kind.
+    pub note: Option<String>,
+}
+
+/// The catalog's name for a step of a task's record, where it has one:
+/// `status_changed` is `Tasks.eventStatusChanged`.
+pub fn step_label(kind: &str) -> String {
+    let named: String = kind.split('_').map(|word| word.chars().take(1).flat_map(char::to_uppercase).chain(word.chars().skip(1)).collect::<String>()).collect();
+    format!("Tasks.event{named}")
+}
+
+/// A moment typed as `2026-10-14 09:30`, on this machine's clock, in
+/// milliseconds since 1970.
+pub fn moment_of(typed: &str) -> Option<i64> {
+    let typed = typed.trim().replace('T', " ");
+    let at = chrono::NaiveDateTime::parse_from_str(&typed, "%Y-%m-%d %H:%M").ok()?;
+    at.and_local_timezone(chrono::Local).earliest().map(|at| at.timestamp_millis())
+}
+
+/// A moment as it is typed and shown: to the minute, on this machine's clock.
+pub fn moment(at: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at).map_or_else(String::new, |at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
 }
 
 /// A title for a task made out of a piece of text: its first line that
@@ -239,11 +312,14 @@ struct Form {
 }
 
 /// What is asked for before a deed that needs words: the message a merge
-/// is committed under, or what is still to be done.
+/// is committed under, what is still to be done, the title a pull request
+/// is opened under, or the time a task starts at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asking {
     MergeMessage,
     Feedback,
+    Deliver,
+    Schedule,
 }
 
 pub struct TasksView {
@@ -268,6 +344,24 @@ pub struct TasksView {
     removing: Option<i32>,
     /// What the last thing done came to: `(it failed, the words)`.
     said: Option<(bool, SharedString)>,
+    /// What became of the selected task, step by step.
+    steps: Vec<Step>,
+    /// The time a task is to start at, as it is typed.
+    when: Entity<InputState>,
+    /// A pull request is opened as a draft, and the worktree goes once the work is delivered.
+    deliver_draft: bool,
+    deliver_delete: bool,
+    /// Where the pull request is that the last delivery opened.
+    delivered: Option<String>,
+    /// The tasks are shown as a list, and not on the board.
+    as_list: bool,
+    /// A task's worktree goes with it when it is deleted.
+    remove_worktree: bool,
+    /// Only the tasks that stand so are listed.
+    only: Option<Status>,
+    /// Those put away are shown too.
+    with_archived: bool,
+    busy: bool,
 }
 
 impl TasksView {
@@ -282,6 +376,7 @@ impl TasksView {
         let title = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Tasks.titlePlaceholder")));
         let prompt = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 14));
         let words = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8));
+        let when = cx.new(|cx| InputState::new(window, cx).placeholder("2026-10-14 09:30"));
         let mut view = Self {
             core,
             catalog,
@@ -299,6 +394,16 @@ impl TasksView {
             words,
             removing: None,
             said: None,
+            steps: Vec::new(),
+            when,
+            deliver_draft: false,
+            deliver_delete: false,
+            delivered: None,
+            as_list: false,
+            remove_worktree: true,
+            only: None,
+            with_archived: false,
+            busy: false,
         };
         view.reload(cx);
         view
@@ -324,6 +429,60 @@ impl TasksView {
 
     pub fn task(&self, id: i32) -> Option<&Task> {
         self.listed.iter().find(|task| task.id == id)
+    }
+
+    /// What became of the selected task, step by step, oldest first.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    pub fn is_list(&self) -> bool {
+        self.as_list
+    }
+
+    pub fn shows_archived(&self) -> bool {
+        self.with_archived
+    }
+
+    /// Where the pull request is that the last delivery opened.
+    pub fn delivered(&self) -> Option<&str> {
+        self.delivered.as_deref()
+    }
+
+    /// What can be done with a task, in the order offered: what fits how
+    /// it stands, without what only a task made of a forge's item can
+    /// have done; one put away can only be brought back or deleted.
+    pub fn offered(&self, task: &Task) -> Vec<Deed> {
+        match task.archived {
+            true => vec![Deed::Unarchive, Deed::Delete],
+            false => task.status.offers().iter().copied().filter(|deed| *deed != Deed::Deliver || task.source.as_ref().is_some_and(|source| source.delivered.is_none())).collect(),
+        }
+    }
+
+    /// The tasks of the list view: those that stand as the filter says, the
+    /// one that changed last first.
+    pub fn rows(&self) -> Vec<&Task> {
+        let mut rows: Vec<&Task> = self.listed.iter().filter(|task| self.only.is_none_or(|only| task.status == only)).collect();
+        rows.sort_by_key(|task| std::cmp::Reverse(task.updated));
+        rows
+    }
+
+    /// Show the tasks as a list, or on the board.
+    pub fn set_list(&mut self, as_list: bool, cx: &mut Context<Self>) {
+        self.as_list = as_list;
+        cx.notify();
+    }
+
+    /// List only the tasks that stand so, or with `None` all of them.
+    pub fn set_only(&mut self, only: Option<Status>, cx: &mut Context<Self>) {
+        self.only = only;
+        cx.notify();
+    }
+
+    /// Show the tasks that were put away as well, or not.
+    pub fn toggle_archived(&mut self, cx: &mut Context<Self>) {
+        self.with_archived = !self.with_archived;
+        self.reload(cx);
     }
 
     pub fn selected(&self) -> Option<i32> {
@@ -359,11 +518,16 @@ impl TasksView {
 
     /// Read the board again, and what the selected task changed.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let core = self.core.clone();
+        let (core, with_archived) = (self.core.clone(), self.with_archived);
         cx.spawn(async move |this, cx| {
             let read = core.spawn({
                 let core = core.clone();
-                async move { core.tasks().await }
+                async move {
+                    match with_archived {
+                        true => core.all_tasks().await,
+                        false => core.tasks().await,
+                    }
+                }
             });
             let result = read.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update(cx, |this, cx| {
@@ -380,8 +544,10 @@ impl TasksView {
                             this.selected = None;
                             this.changed.clear();
                             this.shown = None;
+                            this.steps.clear();
                         }
                         this.load_changed(cx);
+                        this.load_steps(cx);
                     }
                     Err(error) => this.said = Some((true, error.into())),
                 }
@@ -421,6 +587,26 @@ impl TasksView {
         .detach();
     }
 
+    /// What became of the selected task: its record, as the core keeps it.
+    fn load_steps(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else { return };
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let read = core.spawn({
+                let core = core.clone();
+                async move { core.task_steps(id).await }
+            });
+            let Ok(steps) = read.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.selected == Some(id) && this.steps != steps {
+                    this.steps = steps;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Show a task beside the board.
     pub fn select(&mut self, id: i32, cx: &mut Context<Self>) {
         if self.selected != Some(id) {
@@ -429,7 +615,10 @@ impl TasksView {
             self.shown = None;
             self.asking = None;
             self.removing = None;
+            self.steps.clear();
+            self.delivered = None;
             self.load_changed(cx);
+            self.load_steps(cx);
         }
         self.form = None;
         cx.notify();
@@ -600,9 +789,32 @@ impl TasksView {
             Deed::Requeue => self.change(cx, move |core| async move { core.requeue_task(id).await }),
             Deed::Complete => self.change(cx, move |core| async move { core.complete_task(id).await }),
             Deed::Archive => self.change(cx, move |core| async move { core.archive_task(id).await }),
+            Deed::Unarchive => self.change(cx, move |core| async move { core.unarchive_task(id).await }),
+            Deed::Schedule => {
+                // It starts out as the time it is set for, or an hour from now.
+                let start = self.task(id).and_then(|task| task.scheduled).unwrap_or_else(|| chrono::Utc::now().timestamp_millis() + 3_600_000);
+                self.when.update(cx, |state, cx| {
+                    state.set_value(moment(start), window, cx);
+                    state.focus(window, cx);
+                });
+                self.asking = Some(Asking::Schedule);
+                cx.notify();
+            }
+            Deed::Deliver => {
+                // A pull request for an issue is opened under a title: the task's, without the number it was given.
+                let title = self.task(id).map(|task| task.title.split_once(" · ").filter(|(number, _)| number.starts_with('#')).map_or(task.title.as_str(), |(_, title)| title).to_string()).unwrap_or_default();
+                self.words.update(cx, |state, cx| {
+                    state.set_placeholder(self.catalog.t("Tasks.deliverPrTitleLabel"), window, cx);
+                    state.set_value(title, window, cx);
+                });
+                (self.deliver_draft, self.deliver_delete, self.delivered) = (false, false, None);
+                self.asking = Some(Asking::Deliver);
+                cx.notify();
+            }
             Deed::Edit => self.open_form(Some(id), window, cx),
             Deed::Delete => {
                 self.removing = Some(id);
+                self.remove_worktree = true;
                 cx.notify();
             }
             Deed::Merge | Deed::Return => {
@@ -641,6 +853,11 @@ impl TasksView {
     /// The words asked for are given: the merge or the handing back goes ahead.
     pub fn answer(&mut self, cx: &mut Context<Self>) {
         let (Some(asking), Some(id)) = (self.asking, self.selected) else { return };
+        match asking {
+            Asking::Deliver => return self.deliver(cx),
+            Asking::Schedule => return self.schedule(Some(self.when.read(cx).value().to_string()), cx),
+            _ => {}
+        }
         let words = self.words.read(cx).value().trim().to_string();
         if words.is_empty() {
             return;
@@ -649,14 +866,144 @@ impl TasksView {
         match asking {
             Asking::MergeMessage => self.change(cx, move |core| async move { core.merge_task(id, words).await.map(drop) }),
             Asking::Feedback => self.change(cx, move |core| async move { core.return_task(id, words).await }),
+            Asking::Deliver | Asking::Schedule => {}
         }
     }
 
-    /// Delete the task that asked whether it was meant.
+    /// Have the selected task start at the time that was typed, or with
+    /// `None` not by itself any more. A time that cannot be read is said to be one.
+    pub fn schedule(&mut self, typed: Option<String>, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else { return };
+        let at = match typed.as_deref().map(moment_of) {
+            Some(None) => {
+                self.said = Some((true, format!("{}: 2026-10-14 09:30", self.catalog.t("Tasks.scheduleTimeLabel")).into()));
+                cx.notify();
+                return;
+            }
+            Some(Some(at)) => Some(at),
+            None => None,
+        };
+        self.asking = None;
+        let (core, catalog) = (self.core.clone(), self.catalog.clone());
+        cx.spawn(async move |this, cx| {
+            let set = core.spawn({
+                let core = core.clone();
+                async move { core.schedule_task(id, at).await }
+            });
+            let set = set.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.said = Some(match (set, at) {
+                    (Ok(()), Some(at)) => (false, catalog.tf("Tasks.toastScheduled", &[("time", moment(at).into())]).into()),
+                    (Ok(()), None) => (false, catalog.t("Tasks.toastScheduleCleared").into()),
+                    (Err(error), _) => (true, error.into()),
+                });
+                this.reload(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Set the time that is typed to one of the ready-made ones.
+    pub fn schedule_in(&mut self, at: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.when.update(cx, |state, cx| state.set_value(moment(at), window, cx));
+    }
+
+    pub fn toggle_draft(&mut self, cx: &mut Context<Self>) {
+        self.deliver_draft = !self.deliver_draft;
+        cx.notify();
+    }
+
+    pub fn toggle_deliver_delete(&mut self, cx: &mut Context<Self>) {
+        self.deliver_delete = !self.deliver_delete;
+        cx.notify();
+    }
+
+    /// Deliver the selected task: push what it did, and for an issue open
+    /// the pull request under the title in the box.
+    pub fn deliver(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), false) = (self.selected, self.busy) else { return };
+        let Some(source) = self.task(id).and_then(|task| task.source.clone()) else { return };
+        let title = Some(self.words.read(cx).value().trim().to_string()).filter(|title| !title.is_empty() && !source.change);
+        let (core, catalog, draft, delete) = (self.core.clone(), self.catalog.clone(), self.deliver_draft, self.deliver_delete);
+        self.busy = true;
+        self.said = None;
+        cx.spawn(async move |this, cx| {
+            let sent = core.spawn({
+                let core = core.clone();
+                async move { core.deliver_task(id, title, draft, delete).await }
+            });
+            let sent = sent.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match sent {
+                    Ok(url) => {
+                        tracing::info!("[native] task delivered");
+                        let done = match (source.change, source.gitlab) {
+                            (true, true) => "Tasks.deliverPrBackDoneMr",
+                            (true, false) => "Tasks.deliverPrBackDone",
+                            (false, true) => "Tasks.deliverPrDoneMr",
+                            (false, false) => "Tasks.deliverPrDone",
+                        };
+                        this.asking = None;
+                        this.said = Some((false, catalog.t(done).into()));
+                        this.delivered = Some(url);
+                    }
+                    // The form stays: what the forge or git said is what has to be put right first.
+                    Err(error) => this.said = Some((true, error.into())),
+                }
+                this.reload(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Whether a task's worktree goes with it when it is deleted.
+    pub fn removes_worktree(&self) -> bool {
+        self.remove_worktree
+    }
+
+    pub fn toggle_remove_worktree(&mut self, cx: &mut Context<Self>) {
+        self.remove_worktree = !self.remove_worktree;
+        cx.notify();
+    }
+
+    /// Delete the task that asked whether it was meant. Where the core will
+    /// not (its worktree holds work nobody committed), the question stays,
+    /// so that the task can be deleted without its worktree.
     pub fn remove(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.removing.take() {
-            self.change(cx, move |core| async move { core.delete_task(id).await });
+        let Some(id) = self.removing else { return };
+        let (core, worktree) = (self.core.clone(), self.remove_worktree);
+        self.said = None;
+        cx.spawn(async move |this, cx| {
+            let ran = core.in_order({
+                let core = core.clone();
+                async move { core.delete_task(id, worktree).await }
+            });
+            let result = ran.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.removing = None,
+                    Err(error) => this.said = Some((true, error.into())),
+                }
+                this.reload(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What a card says under its state: the item it was made of, when it
+    /// starts by itself, and that it was put away.
+    fn card_notes(&self, task: &Task) -> Option<SharedString> {
+        let mut notes = Vec::new();
+        notes.extend(task.source.as_ref().map(|source| format!("{}#{}", source.repo, source.number)));
+        notes.extend(task.scheduled.filter(|_| task.status == Status::Todo).map(|at| self.catalog.tf("Tasks.scheduleBadge", &[("time", moment(at).into())])));
+        if task.archived {
+            notes.push(self.catalog.t("Tasks.actionArchive"));
         }
+        (!notes.is_empty()).then(|| notes.join(" · ").into())
     }
 
     fn agent_name(&self, agent: Option<&str>) -> SharedString {
@@ -718,14 +1065,20 @@ impl TasksView {
         let muted = theme.muted_foreground;
         let id = task.id;
         let field = |name: SharedString, value: SharedString| h_flex().gap_3().text_xs().child(div().w_20().flex_none().text_color(muted).child(name)).child(div().flex_1().min_w_0().child(value));
-        let deeds = task.status.offers().iter().map(|deed| {
-            let deed = *deed;
+        // Delivering goes by another name for a pull request (the work goes back to it) and on GitLab.
+        let deliver_label = match task.source.as_ref().map(|source| (source.change, source.gitlab)) {
+            Some((true, true)) => "Tasks.deliverPrBackTitleMr",
+            Some((true, false)) => "Tasks.deliverPrBackTitle",
+            Some((false, true)) => "Tasks.actionDeliverPrMr",
+            _ => "Tasks.actionDeliverPr",
+        };
+        let deeds = self.offered(task).into_iter().map(|deed| {
             div().id(deed.id()).test_support().child(
                 Button::new(SharedString::from(format!("{}-button", deed.id())))
                     .small()
                     .when(matches!(deed, Deed::Start | Deed::Merge | Deed::Retry), |button| button.primary())
                     .when(!matches!(deed, Deed::Start | Deed::Merge | Deed::Retry), |button| button.ghost())
-                    .label(self.catalog.t(deed.key()))
+                    .label(self.catalog.t(if deed == Deed::Deliver { deliver_label } else { deed.key() }))
                     .on_click(cx.listener(move |this, _, window, cx| this.act(id, deed, window, cx))),
             )
         });
@@ -734,37 +1087,122 @@ impl TasksView {
                 Button::new("task-open-button").ghost().small().label(t("actionViewSession")).on_click(cx.listener(move |_, _, _, cx| cx.emit(TasksEvent::Open(conversation)))),
             )
         });
+        let tick = |id: &'static str, on: bool, words: SharedString| h_flex().id(id).test_support().gap_2().items_center().cursor_pointer().text_xs().child(div().flex_none().child(if on { "☑" } else { "☐" })).child(words);
         let asking = self.asking.map(|asking| {
+            let source = task.source.as_ref();
+            let (change, gitlab) = source.map_or((false, false), |source| (source.change, source.gitlab));
+            // What is being asked, in a line.
+            let about: SharedString = match asking {
+                Asking::MergeMessage => t("mergeMessage"),
+                Asking::Feedback => t("actionFollowUp"),
+                Asking::Schedule => t("scheduleDescription"),
+                Asking::Deliver => {
+                    let (repo, base) = (source.map(|source| source.repo.clone()).unwrap_or_default(), task.base_branch.clone().unwrap_or_default());
+                    match (change, gitlab) {
+                        (false, false) => self.catalog.tf("Tasks.deliverPrDescription", &[("repo", repo.into()), ("base", base.into())]).into(),
+                        (false, true) => self.catalog.tf("Tasks.deliverPrDescriptionMr", &[("repo", repo.into()), ("base", base.into())]).into(),
+                        (true, gitlab) => {
+                            let (number, branch) = (source.map_or(0, |source| source.number.max(0) as usize), source.and_then(|source| source.head.clone()).unwrap_or_default());
+                            self.catalog.tf(if gitlab { "Tasks.deliverPrBackDescriptionMr" } else { "Tasks.deliverPrBackDescription" }, &[("repo", repo.into()), ("number", number.into()), ("branch", branch.into())]).into()
+                        }
+                    }
+                }
+            };
+            let go: SharedString = match asking {
+                Asking::MergeMessage => t("actionMerge"),
+                Asking::Feedback => t("followUpSubmit"),
+                Asking::Schedule => t("save"),
+                Asking::Deliver if self.busy => t("deliverPrSubmitting"),
+                Asking::Deliver if change => t("deliverPrBackSubmit"),
+                Asking::Deliver => t("deliverPrSubmit"),
+            };
+            // What is typed: words, a title (an issue's pull request has one; work pushed back has none), or a time.
+            let typed: Option<AnyElement> = match asking {
+                Asking::Schedule => {
+                    let now = chrono::Local::now();
+                    let tomorrow = (now + chrono::Duration::days(1)).date_naive().and_hms_opt(9, 0, 0).and_then(|at| at.and_local_timezone(chrono::Local).earliest()).map_or(0, |at| at.timestamp_millis());
+                    let ready = [("task-when-1h", "scheduleInAnHour", now.timestamp_millis() + 3_600_000), ("task-when-3h", "scheduleInThreeHours", now.timestamp_millis() + 3 * 3_600_000), ("task-when-tomorrow", "scheduleTomorrow", tomorrow)];
+                    Some(
+                        v_flex()
+                            .gap_1()
+                            .child(div().id("task-when").test_support().child(Input::new(&self.when).small()))
+                            .child(h_flex().gap_1().children(ready.map(|(id, label, at)| {
+                                div().id(id).test_support().child(Button::new(SharedString::from(format!("{id}-button"))).ghost().xsmall().label(t(label)).on_click(cx.listener(move |this, _, window, cx| this.schedule_in(at, window, cx))))
+                            })))
+                            .into_any_element(),
+                    )
+                }
+                Asking::Deliver if change => None,
+                _ => Some(div().id("task-words").test_support().child(Textarea::new(&self.words)).into_any_element()),
+            };
+            let ticks = (asking == Asking::Deliver).then(|| {
+                v_flex()
+                    .gap_1()
+                    .when(!change, |ticks| ticks.child(tick("task-deliver-draft", self.deliver_draft, t("deliverPrDraft")).on_click(cx.listener(|this, _, _, cx| this.toggle_draft(cx)))))
+                    .child(tick("task-deliver-delete", self.deliver_delete, t(if change { "deliverPrBackDeleteWorktree" } else { "deliverPrDeleteWorktree" })).on_click(cx.listener(|this, _, _, cx| this.toggle_deliver_delete(cx))))
+            });
             v_flex()
                 .gap_1()
-                .child(div().text_xs().text_color(muted).child(match asking {
-                    Asking::MergeMessage => t("mergeMessage"),
-                    Asking::Feedback => t("actionFollowUp"),
-                }))
-                .child(div().id("task-words").test_support().child(Textarea::new(&self.words)))
+                .child(div().text_xs().text_color(muted).child(about))
+                .children(typed)
+                .children(ticks)
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(
-                            div().id("task-answer").test_support().child(
-                                Button::new("task-answer-button")
-                                    .primary()
-                                    .xsmall()
-                                    .label(match asking {
-                                        Asking::MergeMessage => t("actionMerge"),
-                                        Asking::Feedback => t("followUpSubmit"),
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.answer(cx))),
-                            ),
-                        )
-                        .child(Button::new("task-asking-cancel").ghost().xsmall().label(t("cancel")).on_click(cx.listener(|this, _, _, cx| this.stop_asking(cx)))),
+                        .child(div().id("task-answer").test_support().child(Button::new("task-answer-button").primary().xsmall().label(go).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.answer(cx)))))
+                        .when(asking == Asking::Schedule && task.scheduled.is_some(), |row| {
+                            row.child(div().id("task-when-clear").test_support().child(
+                                Button::new("task-when-clear-button").ghost().xsmall().label(t("scheduleClear")).on_click(cx.listener(|this, _, _, cx| this.schedule(None, cx))),
+                            ))
+                        })
+                        .child(Button::new("task-asking-cancel").ghost().xsmall().label(t("cancel")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.stop_asking(cx)))),
                 )
+        });
+        // Where it came from, where it went, and when it starts.
+        let source = task.source.as_ref().map(|source| {
+            let url = source.url.clone();
+            h_flex()
+                .gap_3()
+                .items_center()
+                .text_xs()
+                .child(div().w_20().flex_none().text_color(muted).child(SharedString::from(if source.change { "PR" } else { "Issue" })))
+                .child(div().min_w_0().truncate().font_family(theme.mono_font_family.clone()).child(SharedString::from(format!("{}#{}", source.repo, source.number))))
+                .child(Button::new("task-source-open").ghost().xsmall().label(t("deliverPrOpen")).on_click(move |_, _, cx| cx.open_url(&url)))
+        });
+        let delivered = self.delivered.clone().or_else(|| task.source.as_ref().and_then(|source| source.delivered.clone())).map(|url| {
+            let open = url.clone();
+            h_flex()
+                .id("task-delivered")
+                .test_support()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .child(div().flex_1().min_w_0().truncate().text_color(theme.success).font_family(theme.mono_font_family.clone()).child(SharedString::from(url)))
+                .child(Button::new("task-delivered-open").ghost().xsmall().label(t("deliverPrOpen")).on_click(move |_, _, cx| cx.open_url(&open)))
+        });
+        // What became of it, step by step.
+        let steps = self.steps.iter().map(|step| {
+            let key = step_label(&step.kind);
+            let what: SharedString = if self.catalog.has(&key) { self.catalog.t(&key).into() } else { step.kind.clone().into() };
+            // A step that names a state names it as the board does.
+            let note = step.note.as_deref().map(|note| status_label(note).map_or_else(|| crate::conversation::clip(note, 2), |key| self.catalog.t(key).into()));
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .child(div().flex_none().w_24().text_color(muted).child(SharedString::from(moment(step.at))))
+                .child(div().flex_none().child(what))
+                .children(note.map(|note| div().flex_1().min_w_0().truncate().text_color(muted).child(note)))
         });
         let removing = (self.removing == Some(id)).then(|| {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(div().text_xs().text_color(theme.danger).child(format!("{}？", t("actionDelete"))))
+                .flex_wrap()
+                .child(div().text_xs().text_color(theme.danger).child(self.catalog.tf("Tasks.deleteConfirmBody", &[("title", task.title.as_str().into())])))
+                // One that has a worktree: whether that goes too.
+                .when(task.work_branch.is_some(), |row| {
+                    row.child(tick("task-delete-worktree", self.remove_worktree, t("deleteWithWorktree")).on_click(cx.listener(|this, _, _, cx| this.toggle_remove_worktree(cx))))
+                })
                 .child(
                     div()
                         .id("task-delete-confirm")
@@ -834,13 +1272,19 @@ impl TasksView {
                     .child(field(self.catalog.t("Automations.agent").into(), self.agent_name(task.agent.as_deref())))
                     .child(field(self.catalog.t("Automations.folder").into(), self.folder_name(task.folder)))
                     .children(branches.map(|branches| field(t("baseBranch"), branches)))
+                    .children(task.scheduled.map(|at| field(t("detailScheduled"), moment(at).into())))
+                    .children(source)
                     .child(field(t("promptLabel"), crate::conversation::clip(&task.prompt, 6))),
             )
+            .children(delivered)
             .children(task.error.clone().map(|error| div().text_xs().text_color(theme.danger).child(crate::conversation::clip(&error, 6))))
             .children(task.said.clone().map(|said| div().text_xs().child(crate::conversation::clip(&said, 8))))
             .when(!files.is_empty(), |detail| detail.child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t("listColChanges"))))
             .children(files)
             .children(diff)
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t("detailTimeline")))
+            .when(self.steps.is_empty(), |detail| detail.child(div().text_xs().text_color(muted).child(t("detailTimelineEmpty"))))
+            .child(v_flex().id("task-steps").test_support().gap_1().children(steps))
             .into_any_element()
     }
 }
@@ -869,6 +1313,21 @@ impl Render for TasksView {
                         .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
                 ),
             )
+            .child(div().id("tasks-view").test_support().child(
+                Button::new("tasks-view-button").ghost().small().label(t(if self.as_list { "viewSwitchToBoard" } else { "viewSwitchToList" })).on_click(cx.listener(|this, _, _, cx| {
+                    let as_list = !this.as_list;
+                    this.set_list(as_list, cx);
+                })),
+            ))
+            .child(div().id("tasks-archived").test_support().child(
+                Button::new("tasks-archived-button")
+                    .small()
+                    .selected(self.with_archived)
+                    .when(self.with_archived, |button| button.outline())
+                    .when(!self.with_archived, |button| button.ghost())
+                    .label(t("showArchived"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_archived(cx))),
+            ))
             .child(Button::new("task-refresh").ghost().small().label(self.catalog.t("Automations.refresh")).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
             .child(
                 div().id("tasks-close").test_support().child(
@@ -922,6 +1381,7 @@ impl Render for TasksView {
                                     .child(div().flex_1().min_w_0().truncate().text_color(muted).child(self.folder_name(task.folder))),
                             )
                             .children(changed)
+                            .children(self.card_notes(task).map(|notes| div().w_full().truncate().text_xs().text_color(muted).child(notes)))
                             .into_any_element()
                     })
                     .collect();
@@ -946,6 +1406,80 @@ impl Render for TasksView {
                     .into_any_element()
             })
             .collect();
+        // The same tasks as a list: the one that changed last first, narrowed to those that stand one way.
+        let list = self.as_list.then(|| {
+            let view = cx.entity().downgrade();
+            let (all, only) = (t("statusFilterAll"), self.only);
+            let names: Vec<(Status, SharedString)> = Status::ALL.into_iter().map(|status| (status, self.catalog.t(status.key()).into())).collect();
+            let now: SharedString = only.map_or_else(|| all.clone(), |only| self.catalog.t(only.key()).into());
+            let filter = Button::new("tasks-only-button").ghost().xsmall().label(format!("{}: {now}", self.catalog.t("Tasks.statusFilter"))).dropdown_menu(move |mut menu, _, _| {
+                let whole = view.clone();
+                menu = menu.item(PopupMenuItem::new(all.clone()).checked(only.is_none()).on_click(move |_, _, cx| {
+                    let _ = whole.update(cx, |this, cx| this.set_only(None, cx));
+                }));
+                for (status, name) in &names {
+                    let (view, status) = (view.clone(), *status);
+                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(only == Some(status)).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.set_only(Some(status), cx));
+                    }));
+                }
+                menu
+            });
+            let rows = self.rows();
+            let nothing = rows.is_empty();
+            let lines = rows.into_iter().map(|task| {
+                let (id, chosen) = (task.id, self.selected == Some(task.id) && self.form.is_none());
+                let changed = task.changed.filter(|(files, ..)| *files > 0).map(|(_, added, removed)| format!("+{added} −{removed}")).unwrap_or_default();
+                h_flex()
+                    .id(("task-row", id as usize))
+                    .test_support()
+                    .w_full()
+                    .gap_3()
+                    .px_2()
+                    .py_1()
+                    .items_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(chosen, |row| row.bg(theme.accent))
+                    .hover(|row| row.bg(theme.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
+                    .child(div().flex_none().w_20().child(self.catalog.t(task.status.key())))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(SharedString::from(task.title.clone())))
+                    .child(div().flex_none().w_32().truncate().text_color(muted).child(self.folder_name(task.folder)))
+                    .child(div().flex_none().w_20().text_color(muted).child(changed))
+                    .child(div().flex_none().w_32().text_color(muted).child(SharedString::from(moment(task.updated))))
+            });
+            let head = h_flex()
+                .w_full()
+                .gap_3()
+                .px_2()
+                .text_xs()
+                .text_color(muted)
+                .child(div().flex_none().w_20().child(t("listColStatus")))
+                .child(div().flex_1().child(t("listColTask")))
+                .child(div().flex_none().w_32().child(t("listColLocation")))
+                .child(div().flex_none().w_20().child(t("listColChanges")))
+                .child(div().flex_none().w_32().child(t("listColUpdated")));
+            v_flex()
+                .id("tasks-list")
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .p_2()
+                .gap_1()
+                .child(h_flex().child(filter))
+                .child(head)
+                .when(nothing, |list| list.child(div().px_2().text_xs().text_color(muted).child(t("listEmpty"))))
+                .children(lines)
+                .into_any_element()
+        });
+        let board = match list {
+            Some(list) => list,
+            None => h_flex().id("tasks-board").flex_1().min_w_0().h_full().items_start().overflow_y_scroll().children(columns).into_any_element(),
+        };
         let said = self.said.clone().map(|(failed, words)| div().px_3().pb_2().text_xs().text_color(if failed { cx.theme().danger } else { cx.theme().success }).child(words));
         let detail: Option<AnyElement> = match (&self.form, self.selected.and_then(|id| self.task(id)).cloned()) {
             (Some(form), _) => Some(self.render_form(form, cx)),
@@ -957,7 +1491,7 @@ impl Render for TasksView {
                 .flex_1()
                 .min_h_0()
                 .items_start()
-                .child(h_flex().id("tasks-board").flex_1().min_w_0().h_full().items_start().overflow_y_scroll().children(columns))
+                .child(board)
                 .children(detail.map(|detail| v_flex().id("task-detail").w(px(420.)).flex_none().h_full().overflow_y_scroll().child(detail).children(said))),
         )
     }
@@ -965,7 +1499,25 @@ impl Render for TasksView {
 
 #[cfg(test)]
 mod tests {
-    use super::{title_of, Column, Deed, Status};
+    use super::{moment, moment_of, step_label, title_of, Column, Deed, Status};
+
+    #[test]
+    fn a_time_is_typed_to_the_minute_and_a_step_is_named_by_the_catalog() {
+        let at = moment_of("2031-03-04 05:06").expect("a time");
+        assert_eq!(moment(at), "2031-03-04 05:06");
+        assert_eq!(moment_of(" 2031-03-04T05:06 "), Some(at));
+        for not_one in ["", "明天", "2031-03-04", "05:06", "2031-13-01 00:00", "2031-03-04 25:00"] {
+            assert_eq!(moment_of(not_one), None, "{not_one}");
+        }
+        let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
+        for kind in ["created", "status_changed", "agent_verdict", "merge_attempt", "user_action", "diff_stat", "forge_writeback"] {
+            assert!(catalog.has(&step_label(kind)), "{kind}: {}", step_label(kind));
+        }
+        assert_eq!(step_label("status_changed"), "Tasks.eventStatusChanged");
+        // One the catalog has no words for is shown by its own name: nothing is hidden.
+        assert!(!catalog.has(&step_label("something_new")));
+        assert_eq!(Status::ALL.len(), 10);
+    }
 
     #[test]
     fn a_task_made_out_of_text_is_titled_by_its_first_line() {
@@ -986,8 +1538,8 @@ mod tests {
         assert_eq!(columns, [Todo, InProgress, InProgress, InProgress, Attention, Attention, InProgress, Done, Attention, Done]);
         assert_eq!(Status::parse("something new"), None);
 
-        assert_eq!(Status::Todo.offers(), [Deed::Start, Deed::Edit, Deed::Delete]);
-        assert_eq!(Status::Review.offers(), [Deed::Merge, Deed::Return, Deed::Complete, Deed::Cancel]);
+        assert_eq!(Status::Todo.offers(), [Deed::Start, Deed::Schedule, Deed::Edit, Deed::Delete]);
+        assert_eq!(Status::Review.offers(), [Deed::Merge, Deed::Deliver, Deed::Return, Deed::Complete, Deed::Cancel]);
         assert!(Status::Merging.offers().is_empty(), "a merge under way cannot be stopped");
         // What is running can be stopped and nothing else; nothing unfinished is merged.
         for status in [Status::Queued, Status::Preparing, Status::Running, Status::AwaitingInput] {
