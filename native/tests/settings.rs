@@ -35,7 +35,8 @@
 //! said the agents' files are its own; bound, Claude Code's own settings
 //! carry the provider and nothing else in them changes; a change to a bound
 //! provider reaches them; one in use is not removed; taken off, everything
-//! binding put there is gone; Codex is kept and not bound.
+//! binding put there is gone; Codex's provider goes into its config and
+//! its key into its auth file, and both are as they were once it is off.
 //!
 //! The packs of skills: what the application carries is listed before it
 //! is in the store and cannot be given until it is; written there, a skill
@@ -650,10 +651,9 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     let codex_provider = all[2].id;
     click(cx, ("providers-filter", 2));
     assert_eq!(providers.update(cx, |providers, _| providers.listed().iter().map(|provider| provider.id).collect::<Vec<_>>()), [codex_provider]);
-    // Codex is not bound from here: its row has no switch.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find(("provider-bind", 0usize)).is_none() && window.try_find(("provider-edit", 0usize)).is_some());
+        assert!(window.try_find(("provider-bind", 0usize)).is_some() && window.try_find(("provider-edit", 0usize)).is_some());
     })
     .unwrap();
     click(cx, ("providers-filter", 0));
@@ -992,10 +992,34 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(provider_told(cx, "Gemini to be taken off"), (false, "Gemini CLI 已不再使用模型供应商".to_string()));
     let unbound = setting_of(AgentType::Gemini).unwrap();
     assert!(unbound.model_provider_id.is_none() && !unbound.env_json.unwrap_or_default().contains("gemini-3-pro"));
-    // Codex is refused by the core as well as not offered by the page.
-    let refused = runtime.block_on(core.bind_model_provider(AgentType::Codex, codex_provider)).unwrap_err();
-    assert!(refused.contains("not bound to"), "{refused}");
-    assert!(!std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".codex/config.toml").exists());
+    // Codex keeps a provider in two files of its own. They hold a sign-in through ChatGPT and things of the user's.
+    let codex_home = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let config_before = "approval_policy = \"on-request\"\n\n[projects.\"/work/app\"]\ntrust_level = \"trusted\"\n";
+    std::fs::write(codex_home.join("config.toml"), config_before).unwrap();
+    std::fs::write(codex_home.join("auth.json"), r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":"kept"}}"#).unwrap();
+    let codex_config = || std::fs::read_to_string(codex_home.join("config.toml")).unwrap().parse::<toml::Table>().unwrap();
+    let codex_auth = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(codex_home.join("auth.json")).unwrap()).unwrap();
+    until(cx, &shell, "the list to settle before Codex", |_, cx| providers.read(cx).is_settled());
+    click(cx, ("provider-bind", 2));
+    assert_eq!(provider_told(cx, "Codex to be bound"), (false, "Codex CLI 已改用「Codex 网关」".to_string()));
+    until(cx, &shell, "Codex's binding to be seen", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers()[2].bound);
+    // Its config names the provider of the application's making, with the address; the model is the provider's; the rest is there.
+    let bound = codex_config();
+    assert_eq!((bound["model_provider"].as_str(), bound["model"].as_str(), bound["approval_policy"].as_str()), (Some("codeg"), Some("gpt-6-luna"), Some("on-request")));
+    assert_eq!(bound["model_providers"]["codeg"]["base_url"].as_str(), Some("https://other.example/v1"));
+    assert_eq!(bound["projects"]["/work/app"]["trust_level"].as_str(), Some("trusted"));
+    // The key signs in, and not ChatGPT; the tokens of that sign-in are still there for when it does again.
+    assert_eq!(codex_auth(), serde_json::json!({ "OPENAI_API_KEY": "another-key-000000", "tokens": { "id_token": "kept" } }));
+    assert_eq!(setting_of(AgentType::Codex).unwrap().model_provider_id, Some(codex_provider));
+    // Taken off: the provider is gone from both files, ChatGPT signs in again, and everything of the user's is as it was.
+    click(cx, ("provider-bind", 2));
+    assert_eq!(provider_told(cx, "Codex to be taken off"), (false, "Codex CLI 已不再使用模型供应商".to_string()));
+    assert_eq!(codex_config(), config_before.parse::<toml::Table>().unwrap());
+    assert_eq!(codex_auth(), serde_json::json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": { "id_token": "kept" } }));
+    let unbound = setting_of(AgentType::Codex).unwrap();
+    assert!(unbound.model_provider_id.is_none() && !unbound.env_json.unwrap_or_default().contains("OPENAI"));
+    until(cx, &shell, "Codex's unbinding to be seen", |_, cx| providers.read(cx).is_settled() && !providers.read(cx).providers()[2].bound);
 
     // Not in use any more, it is removed.
     until(cx, &shell, "the list to settle", |_, cx| providers.read(cx).is_settled());

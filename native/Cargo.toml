@@ -92,6 +92,8 @@ libc = "0.2"
 [dev-dependencies]
 gpui-kit = { version = "=0.7.1", features = ["test-support"] }
 tempfile = "3"
+# For reading an agent's own config in a test, as the agent would (the core has it already).
+toml = "0.8"
 
 [profile.release]
 opt-level = 3

@@ -475,16 +475,118 @@ fn provider_address_and_key_names(agent_type: AgentType) -> Option<[&'static str
     match agent_type {
         AgentType::ClaudeCode => Some(["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]),
         AgentType::Gemini => Some(["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]),
+        AgentType::Codex => Some(["OPENAI_BASE_URL", "OPENAI_API_KEY"]),
         _ => None,
     }
 }
 
 /// Whether the native shell binds model providers to this agent, and takes
-/// them off again. Codex is not among them yet: its binding is finished in
-/// `~/.codex/config.toml` by the settings panel of the web front end, which
-/// the native shell has no counterpart of.
+/// them off again: the three agents a provider can be made for.
 pub fn binds_model_providers(agent_type: AgentType) -> bool {
     provider_address_and_key_names(agent_type).is_some()
+}
+
+/// The name Codex's `config.toml` knows the provider of the application's
+/// making by (`model_provider = "codeg"`, `[model_providers.codeg]`). The
+/// core writes it in `commands::acp::cascade_update_agent_config`, where it
+/// is a literal.
+const CODEX_PROVIDER: &str = "codeg";
+
+/// Codex's `auth.json` as text, with the key of a provider signing in:
+/// the mark that says "sign in through ChatGPT" is taken out, which is what
+/// the web front end does when a key or a provider is chosen. Text that is
+/// no JSON object is returned as it came.
+pub(crate) fn codex_auth_with_key(auth: &str) -> String {
+    let Ok(serde_json::Value::Object(mut auth)) = serde_json::from_str(auth) else {
+        return auth.to_string();
+    };
+    auth.remove("auth_mode");
+    serde_json::to_string_pretty(&serde_json::Value::Object(auth)).unwrap_or_default()
+}
+
+/// Codex's `auth.json` as text, signed in through ChatGPT again: the mark
+/// is put back and the key is null, as Codex itself writes the file for a
+/// ChatGPT sign-in and as the web front end leaves it when "official
+/// subscription" is chosen. The tokens of that sign-in, and whatever else
+/// the file holds, are left.
+pub(crate) fn codex_auth_without_key(auth: &str) -> String {
+    let mut auth = match serde_json::from_str(auth) {
+        Ok(serde_json::Value::Object(auth)) => auth,
+        _ => serde_json::Map::new(),
+    };
+    auth.insert("auth_mode".to_string(), serde_json::Value::String("chatgpt".to_string()));
+    auth.insert("OPENAI_API_KEY".to_string(), serde_json::Value::Null);
+    for other in ["OPENAI_API_TOKEN", "API_KEY"] {
+        auth.remove(other);
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(auth)).unwrap_or_default()
+}
+
+/// Codex's `config.toml` as text, without the provider of the
+/// application's making: the root `model_provider` where it names that
+/// provider, its table under `model_providers`, and the root `model` where
+/// it is the one the provider gave. The rest keeps its comments and its
+/// layout, as far as binding left any (the core's own writer reflows the
+/// file); a comment that stands directly above a line taken out goes with it.
+pub(crate) fn codex_config_without_provider(config: &str, provider_model: Option<&str>) -> Result<String, AcpError> {
+    let mut document = config
+        .parse::<toml_edit::Document>()
+        .map_err(|error| AcpError::protocol(format!("codex config.toml cannot be read: {error}")))?;
+    if document.get("model_provider").and_then(|name| name.as_str()) == Some(CODEX_PROVIDER) {
+        document.remove("model_provider");
+    }
+    let emptied = match document.get_mut("model_providers").and_then(|providers| providers.as_table_like_mut()) {
+        Some(providers) => {
+            providers.remove(CODEX_PROVIDER);
+            providers.is_empty()
+        }
+        None => false,
+    };
+    if emptied {
+        document.remove("model_providers");
+    }
+    let given = provider_model.map(str::trim).filter(|model| !model.is_empty());
+    if given.is_some() && document.get("model").and_then(|model| model.as_str()) == given {
+        document.remove("model");
+    }
+    Ok(document.to_string())
+}
+
+/// Codex's own files as they are now: `auth.json` and `config.toml`, as
+/// text. Read through the core's listing of the agents, which is the one
+/// place that knows where Codex keeps them.
+async fn codex_files(db: &AppDatabase) -> Result<(String, String), AcpError> {
+    let agents = crate::commands::acp::acp_list_agents_core(db).await?;
+    let codex = agents
+        .into_iter()
+        .find(|agent| agent.agent_type == AgentType::Codex)
+        .ok_or_else(|| AcpError::protocol("codex is not among the agents"))?;
+    Ok((codex.codex_auth_json.unwrap_or_default(), codex.codex_config_toml.unwrap_or_default()))
+}
+
+/// Write Codex's own files: either text, both, or with `forget_catalog`
+/// the model catalog a provider had generated as well.
+async fn write_codex_files(
+    auth: Option<String>,
+    config: Option<String>,
+    forget_catalog: bool,
+    emitter: &EventEmitter,
+) -> Result<(), AcpError> {
+    crate::commands::acp::acp_update_agent_config_core(
+        AgentType::Codex,
+        None,
+        None,
+        auth,
+        config,
+        forget_catalog.then(String::new),
+        None,
+        None,
+        None,
+        None,
+        None,
+        emitter,
+    )
+    .await
 }
 
 /// Bind an agent to a model provider, leaving the rest of its settings as
@@ -509,7 +611,7 @@ pub async fn bind_model_provider(
         )));
     }
     let stored = stored_agent_setting(agent_type, db).await?;
-    crate::commands::acp::acp_update_agent_env_and_refresh(
+    let stale = crate::commands::acp::acp_update_agent_env_and_refresh(
         agent_type,
         stored.enabled,
         env_of(&stored),
@@ -519,7 +621,30 @@ pub async fn bind_model_provider(
         data_dir,
         emitter,
     )
-    .await
+    .await?;
+    if agent_type == AgentType::Codex {
+        // Binding leaves Codex's models as the provider's. Its address and
+        // key go into Codex's own files the way a change to a bound provider
+        // puts them there (`model_provider = "codeg"` with its table, and the
+        // key in `auth.json`): the web front end writes the same from its
+        // Codex panel. Then the key is what signs in, not ChatGPT.
+        let provider = crate::db::service::model_provider_service::get_by_id(&db.conn, provider_id)
+            .await
+            .map_err(|error| AcpError::protocol(error.to_string()))?
+            .ok_or_else(|| AcpError::protocol(format!("model provider not found: {provider_id}")))?;
+        crate::commands::acp::cascade_update_model_provider(
+            db,
+            provider_id,
+            &provider.api_url,
+            &provider.api_key,
+            provider.model.as_deref(),
+            emitter,
+        )
+        .await?;
+        let (auth, _) = codex_files(db).await?;
+        write_codex_files(Some(codex_auth_with_key(&auth)), None, false, emitter).await?;
+    }
+    Ok(stale)
 }
 
 /// Take an agent off its model provider, back to signing in the agent's own
@@ -550,6 +675,34 @@ pub async fn unbind_model_provider(
     let mut env = env_of(&stored);
     for name in &names {
         env.remove(name);
+    }
+    if agent_type == AgentType::Codex {
+        // Codex keeps a provider in two files of its own, neither of them
+        // JSON to merge a patch into: both are read, the provider is taken
+        // out of each, and they are written back with the model catalog the
+        // provider had generated forgotten.
+        let provider_model = match stored.model_provider_id {
+            Some(id) => crate::db::service::model_provider_service::get_by_id(&db.conn, id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|provider| provider.model),
+            None => None,
+        };
+        let (auth, config) = codex_files(db).await?;
+        let config = codex_config_without_provider(&config, provider_model.as_deref())?;
+        write_codex_files(Some(codex_auth_without_key(&auth)), Some(config), true, emitter).await?;
+        return crate::commands::acp::acp_update_agent_env_and_refresh(
+            agent_type,
+            stored.enabled,
+            env,
+            None,
+            db,
+            manager,
+            data_dir,
+            emitter,
+        )
+        .await;
     }
     // A null takes the key out of the file; a key that is not there is not made.
     let gone: serde_json::Map<String, serde_json::Value> =
@@ -636,6 +789,39 @@ async fn patch_agent_setting(
     change(&mut patch);
     agent_setting_service::update(&db.conn, agent_type, patch).await.map_err(protocol)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod codex_tests {
+    use super::{codex_auth_with_key, codex_auth_without_key, codex_config_without_provider};
+
+    #[test]
+    fn codex_is_signed_in_by_a_key_or_through_chatgpt_again() {
+        let chatgpt = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-1","tokens":{"id_token":"t"},"last_refresh":"2026-10-01"}"#;
+        let with_key: serde_json::Value = serde_json::from_str(&codex_auth_with_key(chatgpt)).unwrap();
+        assert_eq!(with_key, serde_json::json!({ "OPENAI_API_KEY": "sk-1", "tokens": { "id_token": "t" }, "last_refresh": "2026-10-01" }));
+        // Back: the mark again, the key null as Codex writes it, the sign-in's own tokens untouched.
+        let back: serde_json::Value = serde_json::from_str(&codex_auth_without_key(&codex_auth_with_key(chatgpt))).unwrap();
+        assert_eq!(back, serde_json::json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": { "id_token": "t" }, "last_refresh": "2026-10-01" }));
+        // A file that is not there yet, or not JSON.
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&codex_auth_without_key("")).unwrap(), serde_json::json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": null }));
+        assert_eq!(codex_auth_with_key("not json"), "not json");
+    }
+
+    #[test]
+    fn the_provider_is_taken_out_of_codexs_config_and_the_rest_is_as_it_was() {
+        let config = "model = \"gpt-6-luna\"\nmodel_provider = \"codeg\"\n# mine\napproval_policy = \"on-request\" # asked each time\n\n[model_providers.codeg]\nname = \"codeg\"\nbase_url = \"https://gw.example/v1\"\nwire_api = \"responses\"\n\n[model_providers.own]\nname = \"own\"\nbase_url = \"https://own.example\"\n\n[projects.\"/work/app\"]\ntrust_level = \"trusted\"\n";
+        let without = codex_config_without_provider(config, Some("gpt-6-luna")).unwrap();
+        assert_eq!(
+            without,
+            "# mine\napproval_policy = \"on-request\" # asked each time\n\n[model_providers.own]\nname = \"own\"\nbase_url = \"https://own.example\"\n\n[projects.\"/work/app\"]\ntrust_level = \"trusted\"\n"
+        );
+        // A model that is not the provider's is the user's own: it stays. So does a provider of the user's own that is in use.
+        let own = "model = \"gpt-6\"\nmodel_provider = \"own\"\n\n[model_providers.codeg]\nname = \"codeg\"\n";
+        assert_eq!(codex_config_without_provider(own, Some("gpt-6-luna")).unwrap(), "model = \"gpt-6\"\nmodel_provider = \"own\"\n");
+        assert_eq!(codex_config_without_provider("", None).unwrap(), "");
+        assert!(codex_config_without_provider("model = ", None).is_err(), "what cannot be read is not written over");
+    }
 }
 
 #[cfg(all(test, feature = "tauri-runtime"))]

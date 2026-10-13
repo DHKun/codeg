@@ -12,10 +12,10 @@
 //! provider takes all of that out again. A provider that an agent is bound
 //! to is not removed; changing it changes what the bound agent has.
 //!
-//! Codex is bound from the settings of its own that the web front end has,
-//! which finish the binding in `~/.codex/config.toml`: there is no
-//! counterpart of them here yet, so a provider for Codex can be kept here
-//! and not switched on.
+//! For Codex the provider goes into `~/.codex/config.toml` (a
+//! `model_provider` named `codeg`, with its table) and its key into
+//! `auth.json`; the core rewrites the first of them whole, which loses its
+//! comments, and that is said on the row before it is switched on.
 //!
 //! A key is typed into a masked box and handed to the core. It never comes
 //! back: what is listed carries its masked form, and nothing here logs it.
@@ -580,7 +580,8 @@ impl ProvidersView {
                     .child(div().flex_none().child(SharedString::from(provider.key_masked.clone()))),
             )
             .children(models.map(|models| div().w_full().truncate().text_xs().text_color(muted).child(models)))
-            .when(!binds, |row| row.child(div().text_xs().text_color(theme.warning).child(own("codexLater"))))
+            // Codex's own config is rewritten whole by the core when a provider is switched on: said before it is.
+            .when(provider.agent == AgentType::Codex && !provider.bound, |row| row.child(div().text_xs().text_color(muted).child(own("codexLater"))))
     }
 }
 
@@ -662,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn the_words_are_there_and_codex_is_kept_but_not_bound() {
+    fn the_words_are_there_and_all_three_agents_are_bound() {
         let catalog = crate::i18n::Catalog::load(crate::i18n::Locale::ZhCn);
         for (_, label) in CLAUDE_MODELS {
             assert!(catalog.has(&format!("ModelProviderSettings.{label}")), "{label}");
@@ -671,6 +672,6 @@ mod tests {
             assert!(catalog.has(&format!("Native.providers.{key}")), "{key}");
         }
         let bound: Vec<bool> = AGENTS.into_iter().map(codeg_lib::native_api::binds_model_providers).collect();
-        assert_eq!(bound, [true, false, true]);
+        assert_eq!(bound, [true, true, true]);
     }
 }

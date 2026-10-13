@@ -45,14 +45,14 @@
       "noneOfYourOwn": "None of your own yet: write one with New, or bring a folder in with Import."
     },
     "providers": {
-      "note": "A provider takes effect once it is switched on: its address, key and models become what the agent is started with, and for Claude Code they are also written into its own config (the env of ~/.claude/settings.json), so running it outside Codeg uses the provider too. Switching it off takes all of that out again and the agent signs in its own way.",
+      "note": "A provider takes effect once it is switched on: its address, key and models become what the agent is started with, and are written into the agent's own config. For Claude Code that is the env of ~/.claude/settings.json; for Codex it is ~/.codex/config.toml (a model_provider named codeg) and auth.json (the key). So running the agent outside Codeg uses the provider too. Switching it off takes all of that out again and the agent signs in its own way.",
       "use": "Use",
       "inUse": "✓ In use",
       "useHint": "Have this agent use the provider",
       "stopUsing": "Stop using it and go back to the agent's own sign-in",
       "bound": "{agent} now uses \"{name}\"",
       "unbound": "{agent} no longer uses a model provider",
-      "codexLater": "A provider for Codex is switched on from Codex's own settings (which change ~/.codex/config.toml); that panel is not in this version yet, so it can only be kept here for now.",
+      "codexLater": "Switching it on has the core rewrite ~/.codex/config.toml: nothing is lost, but comments and layout are reflowed.",
       "listed": "{count} custom models (a structured list made in the other version; left as it is)"
     },
     "forge": {
