@@ -3808,7 +3808,7 @@ impl Shell {
                     }));
                 }
             }
-            DevCommand::Forge { folder, tab, state, open, files, task } => {
+            DevCommand::Forge { folder, tab, state, open, files, task, settings } => {
                 if self.page != Page::Forge {
                     self.toggle_forge_page(cx);
                 } else if let Some(view) = self.forge_view.clone() {
@@ -3837,6 +3837,9 @@ impl Shell {
                     });
                     if task {
                         let _ = self.window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.begin_task(window, cx)));
+                    }
+                    if settings {
+                        view.update(cx, |view, cx| view.open_settings(cx));
                     }
                 }
             }

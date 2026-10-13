@@ -34,6 +34,12 @@
 //! its row, and one being worked on is not made a second task of without
 //! that being asked for.
 //!
+//! How the form starts out is the panel's settings: the way an issue and
+//! the way a pull request is handled unless told otherwise, whether the
+//! outcome is written back, and words of the user's own that go with every
+//! task (or with those handled one way). They are kept for every folder,
+//! and a folder can have its own in place of them.
+//!
 //! Nothing is asked of a forge until this page is shown.
 
 use std::collections::{BTreeMap, HashSet};
@@ -188,6 +194,33 @@ pub enum Started {
     Elsewhere(Option<String>),
 }
 
+/// Whose standing words are in the box: every task's, or those of the tasks handled one way.
+pub const PROMPTS_OF: [(&str, &str); 5] = [
+    (codeg_lib::forge::settings::SCENARIO_PROMPT_ALL, "Forge.settingsPromptAll"),
+    ("fix", "Forge.scenarioFix"),
+    ("plan_first", "Forge.scenarioPlanFirst"),
+    ("review_fix", "Forge.scenarioReviewFix"),
+    ("review_only", "Forge.scenarioReviewOnly"),
+];
+
+/// The form the panel's settings are changed in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Panel {
+    /// For the folder that is looked at, and not for every folder.
+    pub for_folder: bool,
+    /// The folder has settings of its own, in place of those for every folder.
+    pub own: bool,
+    /// How an issue, and how a pull request, is handled unless told otherwise.
+    pub issue: &'static str,
+    pub change: &'static str,
+    /// Whether the outcome is written back, unless told otherwise.
+    pub writeback: bool,
+    /// Whose standing words are in the box: one of [`PROMPTS_OF`].
+    pub prompt_of: &'static str,
+    /// The standing words, by whose they are, as last left. Those in the box are read from the box.
+    pub prompts: BTreeMap<String, String>,
+}
+
 /// The form a task is made of the open item in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Start {
@@ -329,6 +362,10 @@ pub struct ForgeView {
     instruction: Entity<InputState>,
     /// The latest task made of each listed item (a pull request or not, its number): its id and how it stands.
     tasks: Vec<((bool, i64), (i32, String))>,
+    /// The form the panel's settings are changed in, while it is shown, and the settings as they are stored.
+    panel: Option<Panel>,
+    store: codeg_lib::forge::settings::ForgeSettingsStore,
+    standing: Entity<TextareaState>,
     window: AnyWindowHandle,
     /// Each reading of the list, so that an older one that ends later does
     /// not write over a newer.
@@ -349,6 +386,7 @@ impl ForgeView {
         cx: &mut Context<Self>,
     ) -> Self {
         let instruction = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.instructionPlaceholder")));
+        let standing = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 12).placeholder(catalog.t("Forge.settingsPromptPlaceholder")));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.searchPlaceholder")));
         let comment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder(catalog.t("Forge.commentPlaceholder")));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder(catalog.t("Forge.newIssueTitlePlaceholder")));
@@ -396,6 +434,9 @@ impl ForgeView {
             starting: None,
             instruction,
             tasks: Vec::new(),
+            panel: None,
+            store: Default::default(),
+            standing,
             window: window.window_handle(),
             loads: 0,
             _search,
@@ -462,6 +503,11 @@ impl ForgeView {
     /// The latest task made of an item, and how it stands by the core's name for it.
     pub fn task_of(&self, change: bool, number: i64) -> Option<(i32, &str)> {
         self.tasks.iter().find(|(item, _)| *item == (change, number)).map(|(_, (task, status))| (*task, status.as_str()))
+    }
+
+    /// The form the panel's settings are changed in, while it is shown.
+    pub fn panel(&self) -> Option<&Panel> {
+        self.panel.as_ref()
     }
 
     /// The agents there are to give a task to have changed.
@@ -544,6 +590,7 @@ impl ForgeView {
         self.starting = None;
         self.tasks.clear();
         self.defaults = Default::default();
+        self.panel = None;
     }
 
     /// Look at another of the open folders.
@@ -769,6 +816,150 @@ impl ForgeView {
         cx.notify();
     }
 
+    // ---- the panel's settings ------------------------------------------------------
+
+    /// The form as the stored settings of a scope have it: the folder's
+    /// own where it has any, else those for every folder.
+    fn panel_of(&self, for_folder: bool, own: Option<bool>) -> Panel {
+        let stored = self.folder.filter(|_| for_folder).and_then(|folder| self.store.folders.get(&folder));
+        let from = stored.unwrap_or(&self.store.global);
+        let way = |change: bool, preferred: Option<&str>| ways(change).iter().find(|(way, _, _)| Some(*way) == preferred).unwrap_or(&ways(change)[0]).0;
+        Panel {
+            for_folder,
+            own: own.unwrap_or(stored.is_some()),
+            issue: way(false, from.default_issue_scenario.as_deref()),
+            change: way(true, from.default_pr_scenario.as_deref()),
+            writeback: from.writeback_default,
+            prompt_of: PROMPTS_OF[0].0,
+            prompts: from.scenario_prompts.clone(),
+        }
+    }
+
+    fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        let words = panel.prompts.get(panel.prompt_of).cloned().unwrap_or_default();
+        self.standing.update(cx, |state, cx| state.set_value(words, window, cx));
+        self.panel = Some(panel);
+        cx.notify();
+    }
+
+    /// Show the panel's settings: read as they are stored, on the folder's
+    /// own where it has any.
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        let (core, window) = (self.core.clone(), self.window);
+        let read = self.core.spawn(async move { core.forge_settings().await });
+        cx.spawn(async move |this, cx| {
+            let read = read.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| match read {
+                    Ok(store) => {
+                        this.store = store;
+                        let own = this.folder.is_some_and(|folder| this.store.folders.contains_key(&folder));
+                        (this.opened, this.drafting, this.starting, this.said) = (None, false, None, None);
+                        this.show_panel(this.panel_of(own, None), window, cx);
+                    }
+                    Err(failure) => {
+                        this.said = Some((failure.words(&this.catalog).into(), true));
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn leave_settings(&mut self, cx: &mut Context<Self>) {
+        self.panel = None;
+        cx.notify();
+    }
+
+    /// Change the settings for every folder, or those of the folder that is looked at.
+    pub fn set_scope(&mut self, for_folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.as_ref().is_some_and(|panel| panel.for_folder != for_folder) && (!for_folder || self.folder.is_some()) {
+            self.show_panel(self.panel_of(for_folder, None), window, cx);
+        }
+    }
+
+    /// The folder has settings of its own (starting from those it has
+    /// followed until now), or follows those for every folder.
+    pub fn set_own(&mut self, own: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.as_ref().is_some_and(|panel| panel.for_folder && panel.own != own) {
+            self.show_panel(self.panel_of(true, Some(own)), window, cx);
+        }
+    }
+
+    /// How an issue (or with `change` a pull request) is handled unless told otherwise.
+    pub fn set_default_way(&mut self, change: bool, way: &'static str, cx: &mut Context<Self>) {
+        if let Some(panel) = self.panel.as_mut().filter(|_| ways(change).iter().any(|(known, _, _)| *known == way)) {
+            match change {
+                true => panel.change = way,
+                false => panel.issue = way,
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_default_writeback(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.panel {
+            panel.writeback = !panel.writeback;
+            cx.notify();
+        }
+    }
+
+    /// Put another's standing words into the box: those that were in it are kept as they were left.
+    pub fn show_prompt(&mut self, of: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.standing.read(cx).value().to_string();
+        let Some(panel) = self.panel.as_mut().filter(|panel| panel.prompt_of != of && PROMPTS_OF.iter().any(|(known, _)| *known == of)) else { return };
+        panel.prompts.insert(panel.prompt_of.to_string(), typed);
+        panel.prompt_of = of;
+        let words = panel.prompts.get(of).cloned().unwrap_or_default();
+        self.standing.update(cx, |state, cx| state.set_value(words, window, cx));
+        cx.notify();
+    }
+
+    /// Put words into the box of standing words, as pasting them would.
+    pub fn paste_standing(&mut self, words: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.standing.update(cx, |state, cx| state.set_value(words, window, cx));
+    }
+
+    /// Store what the form holds, for the scope it is for.
+    pub fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let (Some(mut panel), false) = (self.panel.clone(), self.busy) else { return };
+        panel.prompts.insert(panel.prompt_of.to_string(), self.standing.read(cx).value().to_string());
+        let folder = self.folder.filter(|_| panel.for_folder);
+        // A folder that follows the settings for every folder has none of its own.
+        let settings = (!panel.for_folder || panel.own).then(|| codeg_lib::forge::settings::ForgePanelSettings {
+            default_issue_scenario: Some(panel.issue.to_string()),
+            default_pr_scenario: Some(panel.change.to_string()),
+            writeback_default: panel.writeback,
+            scenario_prompts: panel.prompts.clone(),
+        });
+        self.busy = true;
+        self.said = None;
+        let core = self.core.clone();
+        let stored = self.core.spawn(async move { core.set_forge_settings(folder, settings).await });
+        cx.spawn(async move |this, cx| {
+            let stored = stored.await.unwrap_or_else(|error| Err(Failure::plainly(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match stored {
+                    Ok(store) => {
+                        // What a task's form starts out as from now on.
+                        if let Some(folder) = this.folder {
+                            this.defaults = store.effective(folder).clone();
+                        }
+                        this.store = store;
+                        this.panel = None;
+                        this.said = Some((this.catalog.t("Native.forge.settingsSaved").into(), false));
+                    }
+                    Err(failure) => this.said = Some((failure.words(&this.catalog).into(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     // ---- what is listed ---------------------------------------------------------
 
     fn narrowed(&mut self, cx: &mut Context<Self>) {
@@ -843,6 +1034,7 @@ impl ForgeView {
         let is_pr = row.is_pr;
         self.opened = Some(Opened::of(row, Some(1)));
         self.starting = None;
+        self.panel = None;
         self.drafting = false;
         self.asking = false;
         self.asking_merge = false;
@@ -1153,6 +1345,7 @@ impl ForgeView {
         self.title.update(cx, |state, cx| state.set_value("", window, cx));
         self.body.update(cx, |state, cx| state.set_value("", window, cx));
         self.drafting = true;
+        self.panel = None;
         self.opened = None;
         self.asking = false;
         self.said = None;
@@ -1725,6 +1918,122 @@ impl ForgeView {
             })
     }
 
+    /// The form the panel's settings are changed in.
+    fn render_panel(&self, panel: &Panel, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let folder: SharedString = self.folder.and_then(|id| self.folders.iter().find(|(known, _)| *known == id)).map(|(_, name)| name.clone()).unwrap_or_default();
+        let label = |text: SharedString| div().text_xs().text_color(muted).child(text);
+        let chip = |id: SharedString, text: SharedString, on: bool| Button::new(id).xsmall().selected(on).when(on, |button| button.outline()).when(!on, |button| button.ghost()).label(text);
+        let scopes = h_flex()
+            .gap_1()
+            .child(div().id("forge-scope-global").test_support().child(
+                chip("forge-scope-global-button".into(), t("Forge.settingsScopeGlobal"), !panel.for_folder).on_click(cx.listener(|this, _, window, cx| this.set_scope(false, window, cx))),
+            ))
+            .when(self.folder.is_some(), |scopes| {
+                scopes.child(div().id("forge-scope-folder").test_support().child(
+                    chip("forge-scope-folder-button".into(), folder.clone(), panel.for_folder).on_click(cx.listener(|this, _, window, cx| this.set_scope(true, window, cx))),
+                ))
+            });
+        let sources = panel.for_folder.then(|| {
+            v_flex()
+                .gap_1()
+                .child(label(t("Forge.settingsSource")))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().id("forge-source-global").test_support().child(
+                            chip("forge-source-global-button".into(), t("Forge.settingsSourceGlobal"), !panel.own).on_click(cx.listener(|this, _, window, cx| this.set_own(false, window, cx))),
+                        ))
+                        .child(div().id("forge-source-custom").test_support().child(
+                            chip("forge-source-custom-button".into(), t("Forge.settingsSourceCustom"), panel.own).on_click(cx.listener(|this, _, window, cx| this.set_own(true, window, cx))),
+                        )),
+                )
+                .child(div().text_xs().text_color(muted).child(t(if panel.own { "Forge.settingsSourceCustomHint" } else { "Forge.settingsSourceGlobalFollow" })))
+        });
+        // What is set, for a scope that has settings of its own.
+        let fields = (!panel.for_folder || panel.own).then(|| {
+            let defaults = [(false, "forge-default-issue", "Forge.settingsIssueDefault", "Forge.settingsIssueDefaultHint", panel.issue), (true, "forge-default-change", "Forge.settingsPrDefault", "Forge.settingsPrDefaultHint", panel.change)]
+                .map(|(change, id, title, hint, chosen)| {
+                    let chips = ways(change).iter().enumerate().map(|(index, (way, name, _))| {
+                        let way = *way;
+                        div().id((id, index)).test_support().child(
+                            chip(SharedString::from(format!("{id}-button-{index}")), t(name), way == chosen).on_click(cx.listener(move |this, _, _, cx| this.set_default_way(change, way, cx))),
+                        )
+                    });
+                    v_flex().gap_1().child(label(t(title))).child(h_flex().gap_1().children(chips)).child(div().text_xs().text_color(muted).child(t(hint)))
+                });
+            let whose = PROMPTS_OF.iter().enumerate().map(|(index, (of, name))| {
+                let of = *of;
+                // One that has words says so, whichever is in the box.
+                let has = panel.prompts.get(of).is_some_and(|words| !words.trim().is_empty()) && panel.prompt_of != of;
+                let name: SharedString = if has { format!("{} •", self.catalog.t(name)).into() } else { t(name) };
+                div().id(("forge-prompt-of", index)).test_support().child(
+                    chip(SharedString::from(format!("forge-prompt-of-button-{index}")), name, panel.prompt_of == of).on_click(cx.listener(move |this, _, window, cx| this.show_prompt(of, window, cx))),
+                )
+            });
+            v_flex()
+                .gap_2()
+                .children(defaults)
+                .child(
+                    h_flex()
+                        .id("forge-default-writeback")
+                        .test_support()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_default_writeback(cx)))
+                        .child(div().flex_none().child(if panel.writeback { "☑" } else { "☐" }))
+                        .child(t("Forge.settingsWritebackDefault")),
+                )
+                .child(div().text_xs().text_color(muted).child(t("Forge.settingsWritebackDefaultHint")))
+                .child(div().pt_2().text_xs().text_color(muted).child(t("Forge.settingsPromptsIntro")))
+                .child(label(t("Forge.settingsPromptsLabel")))
+                .child(h_flex().flex_wrap().gap_1().children(whose))
+                .child(div().id("forge-standing").test_support().child(Textarea::new(&self.standing)))
+                .child(div().text_xs().text_color(muted).child(t(if panel.prompt_of == PROMPTS_OF[0].0 { "Forge.settingsPromptAllHint" } else { "Forge.settingsPromptScenarioHint" })))
+        });
+        // What is set scrolls; storing it and leaving it stay in sight.
+        let set = v_flex()
+            .id("forge-panel-fields")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap_2()
+            .child(label(t("Forge.settingsScope")))
+            .child(scopes)
+            .when(!panel.for_folder, |form| form.child(div().text_xs().text_color(muted).child(t("Forge.settingsScopeGlobalHint"))))
+            .children(sources)
+            .children(fields);
+        v_flex()
+            .id("forge-panel")
+            .test_support()
+            .flex_none()
+            .w(px(560.))
+            .h_full()
+            .pl_3()
+            .gap_2()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(t("Forge.settingsTitle")))
+            .child(div().text_xs().text_color(muted).child(self.catalog.tf("Forge.settingsDescription", &[("folder", folder.to_string().into())])))
+            .child(set)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(div().id("forge-settings-save").test_support().child(
+                        Button::new("forge-settings-save-button").primary().small().label(t("Forge.save")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                    ))
+                    .child(div().id("forge-settings-cancel").test_support().child(
+                        Button::new("forge-settings-cancel-button").ghost().small().label(t("Forge.cancel")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.leave_settings(cx))),
+                    )),
+            )
+    }
+
     fn render_draft(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = |key: &str| -> SharedString { self.catalog.t(key).into() };
         let theme = cx.theme();
@@ -1788,6 +2097,11 @@ impl Render for ForgeView {
             .when(supported, |head| {
                 head.child(div().id("forge-new").test_support().child(
                     Button::new("forge-new-button").outline().xsmall().label(t("Forge.newIssue")).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.draft(window, cx))),
+                ))
+            })
+            .when(supported, |head| {
+                head.child(div().id("forge-settings").test_support().child(
+                    Button::new("forge-settings-button").ghost().xsmall().label(t("Forge.settingsTitle")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 ))
             })
             .child(div().id("forge-refresh").test_support().child(
@@ -1922,9 +2236,10 @@ impl Render for ForgeView {
                 })
         });
         let said = self.said.clone().map(|(said, failed)| div().text_xs().text_color(if failed { danger } else { cx.theme().success }).child(said));
-        let beside: Option<AnyElement> = match (&self.opened, self.drafting) {
-            (_, true) => Some(self.render_draft(cx).into_any_element()),
-            (Some(opened), _) => Some(self.render_item(opened, cx).into_any_element()),
+        let beside: Option<AnyElement> = match (&self.panel, &self.opened, self.drafting) {
+            (Some(panel), _, _) => Some(self.render_panel(panel, cx).into_any_element()),
+            (_, _, true) => Some(self.render_draft(cx).into_any_element()),
+            (_, Some(opened), _) => Some(self.render_item(opened, cx).into_any_element()),
             _ => None,
         };
         let list = supported.then(|| self.render_rows(cx).into_any_element());

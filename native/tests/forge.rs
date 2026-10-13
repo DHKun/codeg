@@ -20,10 +20,13 @@
 //! task of, handled the way that is chosen, by the agent that is chosen;
 //! one already at work on it is said and not doubled unless asked for; a
 //! merged pull request is not made one of; and the board is a press away.
+//! The panel's settings are kept for every folder and, in place of those,
+//! for a folder of its own; words too long are refused; and a task's form
+//! starts out as they say, with their words in what the agent is told.
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,7 +35,7 @@ use codeg_lib::db::service::folder_service;
 use codeg_lib::forge::{ForgeFileStatus, ForgeMergeMethod, ForgeProvider, ForgeTab};
 use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::core::Core;
-use codeg_native::forge::{Start, Which};
+use codeg_native::forge::{Panel, Start, Which};
 use codeg_native::tasks::Status as TaskStatus;
 use codeg_native::ui::{Booted, Launch, Section, Shell};
 use common::{register_fake_agent, Sandbox};
@@ -691,14 +694,76 @@ fn a_folders_issues_and_pull_requests_are_read_and_answered_from_the_panel(cx: &
     let made = kept.lock().unwrap().items.last().cloned().unwrap();
     assert_eq!((made.title.as_str(), made.body.as_str(), made.pull.is_none()), ("Empty state has no hint", "Say what to do first.", true));
 
-    // A task of the new issue, as the panel would have it by itself: fixed, and the outcome written back.
-    // Its row says it has one, and from the item the board is one press away.
+    // ---- the panel's settings ------------------------------------------------------
+
+    let stored = || runtime.block_on(codeg_lib::forge::settings::load(&core.state.db.conn)).unwrap();
+    let shown = |cx: &mut TestAppContext| forge.update(cx, |forge, _| forge.panel().cloned());
+    assert_eq!(stored(), Default::default());
+    press(cx, "forge-settings");
+    until(cx, &shell, "the settings", |_, cx| forge.read(cx).panel().is_some());
+    assert_eq!(shown(cx), Some(Panel { for_folder: false, own: false, issue: "fix", change: "review_fix", writeback: true, prompt_of: "all", prompts: BTreeMap::new() }));
+    // For every folder: an issue is planned first, nothing is written back, and there are words for every task and for every plan.
+    click(cx, ("forge-default-issue", 1));
+    press(cx, "forge-default-writeback");
+    type_into(cx, "forge-standing", "用中文回复。", false);
+    click(cx, ("forge-prompt-of", 2));
+    type_into(cx, "forge-standing", "方案里列出要改的文件。", false);
+    // Gone back to the first: what was typed for the other was kept.
+    click(cx, ("forge-prompt-of", 0));
+    assert_eq!(shown(cx).map(|panel| (panel.prompt_of, panel.prompts.get("plan_first").cloned())), Some(("all", Some("方案里列出要改的文件。".to_string()))));
+    press(cx, "forge-settings-save");
+    until(cx, &shell, "the settings to be stored", |_, cx| forge.read(cx).is_settled() && forge.read(cx).panel().is_none());
+    assert_eq!(forge.update(cx, |forge, _| forge.said()), Some((false, "面板设置已保存。".to_string())));
+    let everywhere = stored();
+    assert_eq!((everywhere.global.default_issue_scenario.as_deref(), everywhere.global.default_pr_scenario.as_deref(), everywhere.global.writeback_default, everywhere.folders.len()), (Some("plan_first"), Some("review_fix"), false, 0));
+    assert_eq!(everywhere.global.scenario_prompts, BTreeMap::from([("all".to_string(), "用中文回复。".to_string()), ("plan_first".to_string(), "方案里列出要改的文件。".to_string())]));
+
+    // The folder's own, in place of those: they start from what it followed, and have an issue fixed.
+    press(cx, "forge-settings");
+    until(cx, &shell, "the settings again", |_, cx| forge.read(cx).panel().is_some());
+    press(cx, "forge-scope-folder");
+    assert_eq!(shown(cx).map(|panel| (panel.for_folder, panel.own)), Some((true, false)));
+    press(cx, "forge-source-custom");
+    assert_eq!(shown(cx).map(|panel| (panel.own, panel.issue, panel.writeback)), Some((true, "plan_first", false)));
+    click(cx, ("forge-default-issue", 0));
+    press(cx, "forge-settings-save");
+    until(cx, &shell, "the folder's own to be stored", |_, cx| forge.read(cx).is_settled() && forge.read(cx).panel().is_none());
+    let with_own = stored();
+    assert_eq!(with_own.folders.get(&own_id).map(|own| (own.default_issue_scenario.as_deref(), own.writeback_default, own.scenario_prompts.len())), Some((Some("fix"), false, 2)));
+    assert_eq!(with_own.global, everywhere.global, "those for every folder are as they were");
+
+    // Words that are too long are refused in the core's words, and nothing is stored.
+    press(cx, "forge-settings");
+    until(cx, &shell, "the folder's own settings", |_, cx| forge.read(cx).panel().is_some_and(|panel| panel.for_folder && panel.own));
+    // (Pasted: typed a letter at a time, four thousand of them take minutes.)
+    cx.update_window(window, |_, window, cx| forge.update(cx, |forge, cx| forge.paste_standing("长".repeat(4001), window, cx))).unwrap();
+    press(cx, "forge-settings-save");
+    until(cx, &shell, "the refusal of words too long", |_, cx| forge.read(cx).is_settled() && forge.read(cx).said().is_some());
+    let refused = forge.update(cx, |forge, _| forge.said()).unwrap();
+    assert!(refused.0 && refused.1.contains("4000"), "{refused:?}");
+    assert!(shown(cx).is_some() && stored() == with_own, "the form stays, and what is stored is as it was");
+    // Back to following those for every folder: the folder has none of its own any more.
+    press(cx, "forge-source-global");
+    assert_eq!(shown(cx).map(|panel| (panel.own, panel.issue)), Some((false, "fix")));
+    press(cx, "forge-settings-save");
+    until(cx, &shell, "the folder to follow again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).panel().is_none());
+    assert_eq!(stored(), everywhere);
+
+    // A task of the new issue, as the panel has it by itself now: planned first, nothing written back,
+    // and the words for every task and for every plan are part of what the agent is told.
+    type_into(cx, "forge-search", "Empty state", true);
+    until(cx, &shell, "the new issue in the list", |_, cx| forge.read(cx).is_settled() && forge.read(cx).rows().len() == 1 && forge.read(cx).rows()[0].number == 34);
+    click(cx, ("forge-row", 0));
+    until(cx, &shell, "the new issue again", |_, cx| forge.read(cx).is_settled() && forge.read(cx).opened().is_some_and(|opened| opened.number == 34));
     press(cx, "forge-start");
-    assert_eq!(forge.update(cx, |forge, _| forge.starting().map(|start| (start.way, start.writeback))), Some(("fix", true)));
+    assert_eq!(forge.update(cx, |forge, _| forge.starting().map(|start| (start.way, start.writeback))), Some(("plan_first", false)));
     press(cx, "forge-task-create");
     until(cx, &shell, "the issue's task", |_, cx| forge.read(cx).is_settled() && forge.read(cx).task_of(false, 34).is_some());
     let made = tasks(cx);
-    assert_eq!(made.iter().map(|task| task.title.as_str()).filter(|title| title.starts_with("#34")).collect::<Vec<_>>(), ["#34 · Empty state has no hint"]);
+    let of_the_issue: Vec<_> = made.iter().filter(|task| task.title.starts_with("#34")).collect();
+    assert_eq!(of_the_issue.iter().map(|task| task.title.as_str()).collect::<Vec<_>>(), ["#34 · Empty state has no hint"]);
+    assert!(of_the_issue[0].prompt.contains("用中文回复。") && of_the_issue[0].prompt.contains("方案里列出要改的文件。"), "{}", of_the_issue[0].prompt);
+    // Its row says it has a task, and from the item the board is one press away.
     press(cx, "forge-view-task");
     until(cx, &shell, "the board", |shell, _| shell.page_name() == "tasks" && shell.forge_page().is_none());
 

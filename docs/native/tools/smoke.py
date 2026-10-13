@@ -1696,6 +1696,10 @@ def check_forge() -> dict:
     time.sleep(1.0)
     run.screenshot("8-forge-task.png", shots)
     result["written_by_looking"] = any(line.startswith(("POST", "PATCH")) for line in Forge.asked)
+    # The panel's settings: looked at, and like every picture of settings, not kept with the evidence.
+    link("forge", settings=1)
+    time.sleep(1.2)
+    run.screenshot("forge-settings.png")
     result["asked"] = sorted({line.split("?")[0] for line in Forge.asked[asked_by_the_account:]})
     result["token_in_log"] = Forge.TOKEN in run.text()
     result["panics"] = run.count("panicked")

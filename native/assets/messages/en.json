@@ -58,7 +58,8 @@
     "forge": {
       "taskMade": "The task is on the board: it is worked on once it is started there.",
       "taskOf": "Task · {status}",
-      "agent": "Agent"
+      "agent": "Agent",
+      "settingsSaved": "The panel's settings are saved."
     }
   }
 }

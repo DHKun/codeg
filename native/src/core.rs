@@ -2571,6 +2571,18 @@ impl Core {
         found.into_iter().filter_map(|link| Some((keyed.iter().find(|(key, _)| *key == link.source_key)?.1, (link.task_id, status_name(link.status))))).collect()
     }
 
+    /// The repository panel's settings: those for every folder, and those
+    /// of the folders that have their own.
+    pub async fn forge_settings(&self) -> Result<codeg_lib::forge::settings::ForgeSettingsStore, Failure> {
+        codeg_lib::commands::forge::forge_settings_get_core(&self.state.db).await.map_err(failure!())
+    }
+
+    /// Store the panel's settings for a folder, or with `None` for every
+    /// folder. A folder given no settings follows those for every folder again.
+    pub async fn set_forge_settings(&self, folder: Option<i32>, settings: Option<codeg_lib::forge::settings::ForgePanelSettings>) -> Result<codeg_lib::forge::settings::ForgeSettingsStore, Failure> {
+        codeg_lib::commands::forge::forge_settings_set_core(&self.state.db, folder, settings).await.map_err(failure!())
+    }
+
     /// How items of a folder's forge are handled unless told otherwise:
     /// the panel's settings for the folder, or the ones for every folder.
     pub async fn forge_defaults(&self, folder: i32) -> codeg_lib::forge::settings::ForgePanelSettings {

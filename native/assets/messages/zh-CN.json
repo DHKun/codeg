@@ -58,7 +58,8 @@
     "forge": {
       "taskMade": "已创建待办任务：到看板里点「开始」，智能体才会动手。",
       "taskOf": "任务 · {status}",
-      "agent": "智能体"
+      "agent": "智能体",
+      "settingsSaved": "面板设置已保存。"
     }
   }
 }
