@@ -127,6 +127,9 @@ pub enum DevCommand {
     /// form a task is made of the open item in is shown; with `settings`,
     /// the panel's settings are.
     Forge { folder: Option<String>, tab: Option<String>, state: Option<String>, open: Option<i64>, files: Option<usize>, task: bool, settings: bool },
+    /// On the settings page's config of the agents: show the config of the
+    /// agent that goes by this name (or put it away again).
+    AgentConfig { agent: String },
     /// On the settings page's model providers: bind the provider of this id
     /// to its agent (or take the agent off it), and open the form on the
     /// provider of this id.
@@ -243,6 +246,7 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
             task: value("task").is_some(),
             settings: value("settings").is_some(),
         }),
+        "agent-config" => Some(DevCommand::AgentConfig { agent: value("agent")? }),
         "provider" => Some(DevCommand::Provider { bind: value("bind").and_then(|id| id.parse().ok()), edit: value("edit").and_then(|id| id.parse().ok()) }),
         "pack" => Some(DevCommand::Pack { pack: value("pack"), pick: value("pick").and_then(|pick| pick.parse().ok()), give: value("give") }),
         "tasks" => Some(DevCommand::Tasks {
@@ -406,6 +410,8 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/forge?folder=app&tab=prs&open=7"), Some(DevCommand::Forge { folder: Some("app".into()), tab: Some("prs".into()), state: None, open: Some(7), files: None, task: false, settings: false }));
         assert_eq!(dev_command("codeg://dev/account?kind=gitea&server=http%3A%2F%2F127.0.0.1%3A9&token=t"), Some(DevCommand::Account { kind: "gitea".into(), server: "http://127.0.0.1:9".into(), token: "t".into() }));
         assert_eq!(dev_command("codeg://dev/account?kind=gitea"), None);
+        assert_eq!(dev_command("codeg://dev/agent-config?agent=codex"), Some(DevCommand::AgentConfig { agent: "codex".into() }));
+        assert_eq!(dev_command("codeg://dev/agent-config"), None);
         assert_eq!(dev_command("codeg://dev/provider?bind=2"), Some(DevCommand::Provider { bind: Some(2), edit: None }));
         assert_eq!(dev_command("codeg://dev/pack?give=claude_code"), Some(DevCommand::Pack { pack: None, pick: None, give: Some("claude_code".into()) }));
         assert_eq!(dev_command("codeg://dev/tasks"), Some(DevCommand::Tasks { make: None, folder: None, agent: None, start: false, list: false, settings: false }));

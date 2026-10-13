@@ -112,6 +112,8 @@ pub enum Section {
     SkillPacks,
     /// Where else an agent's requests can be sent, and with what key.
     Providers,
+    /// Each agent's own config file.
+    AgentConfig,
     QuickMessages,
     Shortcuts,
     /// Git, and the accounts git servers are signed in to.
@@ -121,10 +123,11 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 14] = [
+    pub const ALL: [Section; 15] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
+        Section::AgentConfig,
         Section::Providers,
         Section::Mcp,
         Section::Skills,
@@ -148,6 +151,7 @@ impl Section {
             Section::Skills => "skills",
             Section::SkillPacks => "skill_packs",
             Section::Providers => "model_providers",
+            Section::AgentConfig => "agent_config",
             Section::Collaboration => "collaboration",
             Section::Browser => "browser",
             Section::QuickMessages => "quick_messages",
@@ -155,6 +159,17 @@ impl Section {
             Section::VersionControl => "version_control",
             Section::System => "system",
             Section::Logs => "logs",
+        }
+    }
+
+    /// The catalog's entry for its name in the list of the settings' parts.
+    /// The config of the agents is not a part of the web front end's page
+    /// (there it is inside each agent's own form), so the list has no name
+    /// for it: it goes by the name those forms give it.
+    pub fn label(self) -> String {
+        match self {
+            Section::AgentConfig => "AcpAgentSettings.configManagement".to_string(),
+            part => format!("SettingsShell.nav.{}", part.key()),
         }
     }
 
@@ -500,6 +515,7 @@ pub struct Shell {
     skills_view: Option<Entity<crate::skills::SkillsView>>,
     packs_view: Option<Entity<crate::packs::PacksView>>,
     providers_view: Option<Entity<crate::providers::ProvidersView>>,
+    agent_config_view: Option<Entity<crate::agent_config::AgentConfigView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
     side: Option<Side>,
     /// The terminals of the panel under the conversation, the one in
@@ -684,6 +700,7 @@ impl Shell {
             skills_view: None,
             packs_view: None,
             providers_view: None,
+            agent_config_view: None,
             mcp_view: None,
             side: None,
             terminals: Vec::new(),
@@ -1272,6 +1289,7 @@ impl Shell {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
                     let packs_view = cx.new(|cx| crate::packs::PacksView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
                     let providers_view = cx.new(|cx| crate::providers::ProvidersView::new(core.clone(), catalog.clone(), window, cx));
+                    let agent_config_view = cx.new(|cx| crate::agent_config::AgentConfigView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
                     let skills_view = cx.new(|cx| crate::skills::SkillsView::new(core.clone(), catalog.clone(), skilled, folders, window, cx));
                     let proxy_view = cx.new(|cx| crate::proxy::ProxyView::new(core.clone(), catalog.clone(), window, cx));
                     let custom_view = cx.new(|cx| crate::custom::CustomAgentsView::new(core.clone(), catalog.clone(), window, cx));
@@ -1309,6 +1327,7 @@ impl Shell {
                             providers_view.update(cx, |view, cx| view.show(cx));
                         }
                         this.providers_view = Some(providers_view);
+                        this.agent_config_view = Some(agent_config_view);
                         this.fonts_view = Some(fonts_view);
                         cx.notify();
                     });
@@ -3588,6 +3607,7 @@ impl Shell {
             DevCommand::Skill { .. } => "skill",
             DevCommand::Pack { .. } => "pack",
             DevCommand::Provider { .. } => "provider",
+            DevCommand::AgentConfig { .. } => "agent-config",
             DevCommand::Account { .. } => "account",
             DevCommand::Forge { .. } => "forge",
             DevCommand::Group { .. } => "group",
@@ -3841,6 +3861,15 @@ impl Shell {
                     if settings {
                         view.update(cx, |view, cx| view.open_settings(cx));
                     }
+                }
+            }
+            DevCommand::AgentConfig { agent } => {
+                if let Some(view) = &self.agent_config_view {
+                    view.update(cx, |view, cx| {
+                        if let Some(agent) = view.agents().into_iter().find(|known| known.as_wire() == agent.as_str()) {
+                            view.choose(agent, cx);
+                        }
+                    });
                 }
             }
             DevCommand::Provider { bind, edit } => {
@@ -4508,6 +4537,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.providers_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.agent_config_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -5456,6 +5489,11 @@ impl Shell {
         if let (Section::Agents, Some(view)) = (section, &self.custom_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::AgentConfig, Some(view)) = (section, &self.agent_config_view) {
+            // The agents that are switched on may have changed since the page was made.
+            let agents = self.skilled_agents();
+            view.update(cx, |view, cx| view.set_agents(agents, cx));
+        }
         if let (Section::VersionControl, Some(view)) = (section, &self.accounts_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -5514,6 +5552,10 @@ impl Shell {
 
     pub fn providers_view(&self) -> Option<Entity<crate::providers::ProvidersView>> {
         self.providers_view.clone()
+    }
+
+    pub fn agent_config_view(&self) -> Option<Entity<crate::agent_config::AgentConfigView>> {
+        self.agent_config_view.clone()
     }
 
     /// The agents whose skills the settings page offers: the ones switched
@@ -5584,7 +5626,7 @@ impl Shell {
                     .small()
                     .w_full()
                     .selected(self.section == part)
-                    .label(self.t(&format!("SettingsShell.nav.{}", part.key())))
+                    .label(self.t(&part.label()))
                     .on_click(cx.listener(move |this, _, _, cx| this.show_settings(part, cx))),
             )
         });
@@ -5607,6 +5649,7 @@ impl Shell {
             Section::Agents => page
                 .children(self.agents.clone().map(|agents| div().max_w(px(860.)).child(agents)))
                 .children(self.custom_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::AgentConfig => page.children(self.agent_config_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Collaboration => page.children(self.tools_setting.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::VersionControl => page.children(self.accounts_view.clone().map(|view| div().max_w(px(860.)).child(view))),
             Section::Browser => page.children(self.browser_view.clone().map(|view| div().max_w(px(860.)).child(view))),

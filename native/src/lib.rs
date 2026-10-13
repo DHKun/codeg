@@ -5,6 +5,7 @@
 //! process of their own, with their own data directory.
 
 pub mod accounts;
+pub mod agent_config;
 pub mod agents;
 pub mod asking;
 pub mod attach;

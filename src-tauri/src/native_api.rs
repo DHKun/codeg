@@ -466,6 +466,47 @@ pub async fn set_agent_env(
     Ok(())
 }
 
+/// `commands::acp::acp_update_agent_config_and_refresh`: write an agent's own
+/// config file through the core, which checks the text and writes it the
+/// way that agent's file is written (merged for Claude Code and Gemini,
+/// whole for the others), then tells the sessions of that agent that are
+/// running that what they were started with is stale. Returns how many
+/// those are. Only the texts and Codex's structured settings that the
+/// native shell has an editor for are taken; the rest of that function's
+/// arguments are passed as "nothing to write".
+#[allow(clippy::too_many_arguments)]
+pub async fn update_agent_config(
+    agent_type: AgentType,
+    config_json: Option<String>,
+    codex_config_toml: Option<String>,
+    codex_sandbox: Option<crate::acp::types::CodexSandboxStructuredConfig>,
+    grok_config_toml: Option<String>,
+    cursor_cli_config_json: Option<String>,
+    db: &AppDatabase,
+    manager: &crate::acp::manager::ConnectionManager,
+    data_dir: &Path,
+    emitter: &EventEmitter,
+) -> Result<usize, AcpError> {
+    crate::commands::acp::acp_update_agent_config_and_refresh(
+        agent_type,
+        config_json,
+        None,
+        None,
+        codex_config_toml,
+        None,
+        codex_sandbox,
+        grok_config_toml,
+        None,
+        cursor_cli_config_json,
+        None,
+        db,
+        manager,
+        data_dir,
+        emitter,
+    )
+    .await
+}
+
 /// The names an agent's environment carries a model provider's address and
 /// key under, for the agents the native shell binds providers to. They
 /// repeat two rows of `commands::acp::agent_env_keys`, which is private;

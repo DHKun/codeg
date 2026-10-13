@@ -38,6 +38,12 @@
 //! binding put there is gone; Codex's provider goes into its config and
 //! its key into its auth file, and both are as they were once it is off.
 //!
+//! An agent's own config file: nothing is read until an agent is chosen;
+//! text that is not what the file has to be is refused before or by the
+//! core and nothing is written; Claude Code's is merged into, with what was
+//! taken out here gone from the file; Codex's two switches are merged into
+//! the file as it is, and its file is otherwise written whole.
+//!
 //! The packs of skills: what the application carries is listed before it
 //! is in the store and cannot be given until it is; written there, a skill
 //! is given to an agent as a link into the store and taken away again; the
@@ -66,6 +72,7 @@ use std::time::{Duration, Instant};
 use codeg_lib::models::AgentType;
 use codeg_lib::db::service::{agent_setting_service, folder_service};
 use codeg_native::accounts::Kind as AccountKind;
+use codeg_native::agent_config::Sandbox as AgentSandbox;
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::browser::{Asked, Outcome, Tool};
 use codeg_native::core::Core;
@@ -1027,6 +1034,73 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     press(cx, "provider-remove-confirm");
     assert_eq!(provider_told(cx, "the provider to go"), (false, "供应商已删除。".to_string()));
     until(cx, &shell, "the list without it", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers().len() == 2);
+
+    // ---- an agent's own config file ------------------------------------------------
+
+    shell.update(cx, |shell, cx| shell.show_settings(Section::AgentConfig, cx));
+    until(cx, &shell, "the config part of the page", |shell, _| shell.agent_config_view().is_some());
+    let config = shell.update(cx, |shell, _| shell.agent_config_view()).unwrap();
+    // Nothing is read until an agent is chosen. The agents offered are those whose file this page knows how to write.
+    let offered = config.update(cx, |config, _| config.agents());
+    assert!(offered.contains(&AgentType::ClaudeCode) && offered.contains(&AgentType::Codex) && !offered.contains(&fake) && !offered.contains(&AgentType::OpenCode), "{offered:?}");
+    assert!(config.update(cx, |config, _| config.agent().is_none() && config.config().is_none()));
+    let config_at = |agent: AgentType| offered.iter().position(|offered| *offered == agent).unwrap();
+    let config_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| config.read(cx).is_settled() && config.read(cx).said().is_some());
+        config.update(cx, |config, _| config.said()).unwrap()
+    };
+    // Claude Code's: the file as it is, as text.
+    click(cx, ("agent-config", config_at(AgentType::ClaudeCode)));
+    until(cx, &shell, "Claude Code's config", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some());
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&config.update(cx, |config, cx| config.typed(cx))).unwrap(), settings_now());
+    assert!(config.update(cx, |config, _| config.config().unwrap().sandbox.is_none() && config.config().unwrap().path.as_deref().is_some_and(|path| path.ends_with(".claude/settings.json"))));
+    // Text that is no JSON object is said to be none, and nothing is written.
+    let before = settings_now();
+    type_into(cx, "agent-config-text", "[1, 2]");
+    press(cx, "agent-config-save");
+    let refused = config.update(cx, |config, _| config.said()).unwrap();
+    assert!(refused.0 && refused.1.starts_with("保存配置管理失败") && refused.1.contains("JSON object"), "{refused:?}");
+    assert_eq!(settings_now(), before);
+    // A value changed, a key taken out, a key added: the file is merged into, and what was taken out here is gone from it.
+    type_into(cx, "agent-config-text", r#"{"effortLevel":"low","env":{},"theme":"dark"}"#);
+    press(cx, "agent-config-save");
+    assert_eq!(config_told(cx, "Claude Code's config to be written"), (false, "配置已保存".to_string()));
+    assert_eq!(settings_now(), serde_json::json!({ "effortLevel": "low", "env": {}, "theme": "dark" }));
+    until(cx, &shell, "the file read again", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some());
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&config.update(cx, |config, cx| config.typed(cx))).unwrap(), settings_now());
+
+    // Codex's: its two switches, which the core merges into the file as it is on disk.
+    click(cx, ("agent-config", config_at(AgentType::Codex)));
+    until(cx, &shell, "Codex's config", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.sandbox.is_some()));
+    let switches = |cx: &mut TestAppContext| config.update(cx, |config, _| config.config().and_then(|config| config.sandbox.clone())).unwrap();
+    assert_eq!(switches(cx), AgentSandbox { approval: Some("on-request".into()), mode: None, network: false });
+    click(cx, ("codex-approval", 3));
+    until(cx, &shell, "Codex never to ask", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.sandbox.as_ref().is_some_and(|sandbox| sandbox.approval.as_deref() == Some("never"))));
+    assert_eq!((codex_config()["approval_policy"].as_str(), codex_config()["projects"]["/work/app"]["trust_level"].as_str()), (Some("never"), Some("trusted")));
+    click(cx, ("codex-mode", 2));
+    until(cx, &shell, "a workspace Codex may write in", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.sandbox.as_ref().is_some_and(|sandbox| sandbox.mode.as_deref() == Some("workspace-write"))));
+    press(cx, "codex-network");
+    until(cx, &shell, "the network there", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.sandbox.as_ref().is_some_and(|sandbox| sandbox.network)));
+    let written = codex_config();
+    assert_eq!((written["sandbox_mode"].as_str(), written["sandbox_workspace_write"]["network_access"].as_bool()), (Some("workspace-write"), Some(true)));
+    // Not set: the key is out of the file, and Codex does what it does by itself.
+    click(cx, ("codex-approval", 0));
+    until(cx, &shell, "Codex's own way of asking", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.sandbox.as_ref().is_some_and(|sandbox| sandbox.approval.is_none())));
+    assert!(codex_config().get("approval_policy").is_none());
+    // The file itself is written whole. What is no TOML the core refuses, and the file is as it was.
+    let before = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+    type_into(cx, "agent-config-text", "model = ");
+    press(cx, "agent-config-save");
+    let refused = config_told(cx, "the refusal of what is no TOML");
+    assert!(refused.0 && refused.1.contains("config.toml"), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(codex_home.join("config.toml")).unwrap(), before);
+    type_into(cx, "agent-config-text", "model = \"gpt-6\"");
+    press(cx, "agent-config-save");
+    assert_eq!(config_told(cx, "Codex's config to be written"), (false, "配置已保存".to_string()));
+    assert_eq!(codex_config(), "model = \"gpt-6\"".parse::<toml::Table>().unwrap());
+    // Chosen again, it is put away.
+    click(cx, ("agent-config", config_at(AgentType::Codex)));
+    assert!(config.update(cx, |config, _| config.agent().is_none() && config.config().is_none()));
 
     // ---- MCP servers --------------------------------------------------------
 

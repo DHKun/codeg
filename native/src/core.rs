@@ -2350,6 +2350,74 @@ impl Core {
         codeg_lib::commands::acp::acp_delete_agent_skill(agent, scope, id, workspace).await.map_err(skill_words)
     }
 
+    // ---- the agents' own config files --------------------------------------------
+
+    /// An agent's own config: its file's text, where the file is, and for
+    /// Codex the two settings that have switches of their own.
+    pub async fn agent_config(&self, agent: AgentType) -> Result<crate::agent_config::AgentConfig, String> {
+        use crate::agent_config::{AgentConfig, Sandbox};
+        self.may_touch_agent_files()?;
+        let agents = native_api::list_agents(&self.state.db).await.map_err(|error| error.to_string())?;
+        let info = agents.into_iter().find(|info| info.agent_type == agent).ok_or_else(|| format!("{agent} is not among the agents"))?;
+        let text = match agent {
+            AgentType::Codex => info.codex_config_toml,
+            AgentType::Grok => info.grok_config_toml,
+            AgentType::Cursor => info.cursor_cli_config_json,
+            _ => info.config_json,
+        };
+        let sandbox = info.codex_sandbox_settings.filter(|_| agent == AgentType::Codex).map(|settings| Sandbox {
+            approval: settings.approval_policy,
+            mode: settings.sandbox_mode,
+            network: settings.workspace_write.network_access,
+        });
+        Ok(AgentConfig { path: info.config_file_path, text: text.unwrap_or_default(), sandbox })
+    }
+
+    /// Write an agent's config file from text: checked and written by the
+    /// core, the way that agent's file is written. `before` is the text as
+    /// it was read, which is what tells a merged file what was taken out.
+    /// Returns how many running sessions are left on what they were started with.
+    pub async fn save_agent_config(&self, agent: AgentType, text: String, before: String) -> Result<usize, String> {
+        use crate::agent_config::{edited, patch_between, Writing};
+        self.may_touch_agent_files()?;
+        let (_, writing) = edited(agent).ok_or_else(|| format!("{agent}'s config is not changed from here"))?;
+        let (mut json, mut codex, mut grok, mut cursor) = (None, None, None, None);
+        match (agent, writing) {
+            (AgentType::Codex, _) => codex = Some(text),
+            (AgentType::Grok, _) => grok = Some(text),
+            (AgentType::Cursor, _) => cursor = Some(text),
+            (_, Writing::Whole) => json = Some(text),
+            (_, Writing::Merged) => {
+                let after: serde_json::Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+                let before: serde_json::Value = serde_json::from_str(&before).unwrap_or_else(|_| serde_json::json!({}));
+                json = Some(patch_between(&before, &after).to_string());
+            }
+        }
+        let state = &self.state;
+        native_api::update_agent_config(agent, json, codex, None, grok, cursor, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// Change when Codex asks before it runs a command, how far its
+    /// sandbox reaches, or whether it may use the network in a workspace
+    /// it may write in. Each is left alone with `None`; the first two are
+    /// taken out of the file with `Some(None)`. The core merges them into
+    /// the file as it is on disk.
+    pub async fn set_codex_sandbox(&self, approval: Option<Option<String>>, mode: Option<Option<String>>, network: Option<bool>) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        // What is `None` is left as the file has it. When Codex asks is one
+        // key of two forms in its file (a word, or a table of finer
+        // choices): taking it out takes out either.
+        let sandbox = codeg_lib::acp::types::CodexSandboxStructuredConfig {
+            granular: approval.as_ref().filter(|approval| approval.is_none()).map(|_| None),
+            approval_policy: approval,
+            sandbox_mode: mode,
+            network_access: network,
+            ..Default::default()
+        };
+        let state = &self.state;
+        native_api::update_agent_config(AgentType::Codex, None, None, Some(sandbox), None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+    }
+
     // ---- the packs of skills ---------------------------------------------------
 
     /// Put the packs the application comes with (the experts, the science

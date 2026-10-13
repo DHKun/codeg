@@ -60,6 +60,14 @@
       "taskOf": "Task · {status}",
       "agent": "Agent",
       "settingsSaved": "The panel's settings are saved."
+    },
+    "agentConfig": {
+      "description": "Each agent's own config file, read and changed here. The core checks the form before anything is written, and text that is not what the file must be is not written; a change holds for sessions started afterwards. The file may hold keys: what is shown is what is on your disk.",
+      "merged": "Saving merges this into the file: a key you take out here is taken out of the file, and what the file holds besides is left.",
+      "whole": "Saving writes this text as the whole file.",
+      "reload": "Read again",
+      "reading": "Reading…",
+      "network": "Allow the network in a workspace it may write in"
     }
   }
 }
