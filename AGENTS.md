@@ -124,7 +124,7 @@ INSTA_UPDATE=auto cargo test --features test-utils     # 自动写新 .snap
 
 ## 原生桌面端（`native/`）
 
-这个 fork 正在用原生 Rust GUI（gpui）替换 Tauri 桌面端。任务说明、进度和架构都在 `docs/native/`，每次会话先读 `docs/native/PROGRESS.md`。
+这个 fork 正在用原生 Rust GUI（gpui）替换 Tauri 桌面端。任务说明、进度和架构都在 `docs/native/`。每次会话先读 `docs/native/HANDOFF.md`（交接说明、当前交给你的任务、不能违反的规矩），再读 `docs/native/PROGRESS.md`。
 
 - `native/` 是独立的包（不在 workspace 里），把 `src-tauri/` 的核心当库链接，关默认 feature，在进程内直接调用，不经过 Tauri 命令层和 HTTP。
 - 上游维护的文件尽量不改，每处改动记入 `docs/native/CORE_PATCHES.md`。需要核心里 `pub(crate)` 的东西时，在 `src-tauri/src/native_api.rs` 里加包装，不改原来的可见性。

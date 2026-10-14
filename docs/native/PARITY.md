@@ -284,11 +284,11 @@
 
 | # | 功能点 | 前端参照 | 后端接口 | 事件 | 状态 |
 |---|---|---|---|---|---|
-| 10.1 | 渠道列表、新建、编辑、删除、连接、测试 | `settings/chat-channel-settings`、`channel-list-tab`、`add-chat-channel-dialog` | `list_chat_channels` 等、`connect_chat_channel`、`test_chat_channel` | `chat-channel://status` | 未开始 |
-| 10.2 | 渠道令牌 | 同上 | `save_chat_channel_token`、`get_chat_channel_has_token` | — | 未开始 |
-| 10.3 | 微信扫码登录 | `settings/weixin-qrcode-dialog` | `weixin_get_qrcode`、`weixin_check_qrcode` | — | 未开始 |
-| 10.4 | 命令前缀、事件过滤、webhook、消息语言 | `settings/channel-commands-tab`、`channel-events-tab`、`channel-other-tab` | `*_chat_command_prefix`、`*_chat_event_filter`、`*_chat_event_webhooks`、`*_chat_message_language` | — | 未开始 |
-| 10.5 | 渠道消息记录 | `settings/channel-list-tab` | `list_chat_channel_messages` | — | 未开始 |
+| 10.1 | 渠道列表、新建、编辑、删除、连接、测试 | `settings/chat-channel-settings`、`channel-list-tab`、`add-chat-channel-dialog` | `list_chat_channels` 等、`connect_chat_channel`、`test_chat_channel` | `chat-channel://status` | 已做（2026-10-14）。设置页「消息渠道」：Telegram（Bot Token、Chat ID、话题群模式）、飞书（App ID、App Secret、Chat ID）、微信（扫码）；新建、编辑（连着时不能改）、启用停用（停用先断开）、连接断开、测试连接、删除（先问）；状态灯随 `chat-channel://status` 更新；每日报告和推送时间。后台 B13 只在程序本身里启动。只对着测试自己的假 iLink 验证过，真的 Telegram / 飞书 / 微信没试过 |
+| 10.2 | 渠道令牌 | 同上 | `save_chat_channel_token`、`get_chat_channel_has_token` | — | 已做（2026-10-14）。掩码输入，交给核心存（安装版进系统钥匙串），列表只显示「未设置令牌」；编辑时不填就保留 |
+| 10.3 | 微信扫码登录 | `settings/weixin-qrcode-dialog` | `weixin_get_qrcode`、`weixin_check_qrcode` | — | 已做，未验证（2026-10-14）。微信渠道连接失败时、或点「扫码登录」时在那一行下面显示二维码，2 秒问一次，5 分钟过期可刷新，确认后自动连接。二维码只能向微信自己要（核心里写死），测试拿不到，只测了「被拒时」的那条路；要你用真微信试 |
+| 10.4 | 命令前缀、事件过滤、webhook、消息语言 | `settings/channel-commands-tab`、`channel-events-tab`、`channel-other-tab` | `*_chat_command_prefix`、`*_chat_event_filter`、`*_chat_event_webhooks`、`*_chat_message_language` | — | 已做（2026-10-14）。指令页：前缀（1–3 个非字母数字）和内置指令列表；事件页：五种事件的开关（「用户消息」默认关）、webhook 的增改删和开关、请求格式和五种事件的示例；其他页：十种消息语言 |
+| 10.5 | 渠道消息记录 | `settings/channel-list-tab` | `list_chat_channel_messages` | — | 已做（2026-10-14）。每个渠道一行「消息记录」，展开看最近 30 条：时间、收到/发出、类型、第一行内容、失败原因（旧版前端其实没有显示它） |
 
 ## 11. 无限画布
 

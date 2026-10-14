@@ -16,7 +16,7 @@
 |---|---|---|---|---|
 | 1 | `src-tauri/src/lib.rs` | 在 `pub mod models;` 后面加了一行 `pub mod native_api;` | 注册下面这个新模块 | 这一行附近如果冲突，保留双方即可 |
 | 2 | `src-tauri/src/native_api.rs` | **新文件** | 见下 | 上游没有这个文件，不会冲突。编译失败说明上游改了某个被包装的函数，按新签名调整包装 |
-| 3 | `CLAUDE.md`、`AGENTS.md` | 在文件末尾各加了一节「原生桌面端（`native/`）」 | 任务说明要求补上原生端的构建和检查命令 | 加在最后，上游改前面的内容不会冲突。上游若在末尾也加了新节，两边都保留 |
+| 3 | `CLAUDE.md`、`AGENTS.md`，新加的 `GEMINI.md` | 在前两个文件末尾各加了一节「原生桌面端（`native/`）」，其中指向 `docs/native/HANDOFF.md`；`GEMINI.md` 是指向 `AGENTS.md` 的符号链接（2026-10-14） | 任务说明要求补上原生端的构建和检查命令；交接给别的 AI 时，Claude Code、Codex、Gemini CLI 各读各的文件名 | 加在最后，上游改前面的内容不会冲突。上游若在末尾也加了新节，两边都保留 |
 | 4 | `src-tauri/Cargo.toml` | 新增 feature `os-keyring = ["dep:keyring"]`；`tauri-runtime` 的列表里原来的 `"dep:keyring"` 换成 `"os-keyring"` | 让原生端也能把账号令牌存进系统密钥环（旧版存的地方），而不必把整个 Tauri 运行时带进来。用户 2026-10-09 定的 | `tauri-runtime` 那个列表上游常改：冲突时保留上游的全部条目，只确认里面是 `"os-keyring"` 而不是 `"dep:keyring"`，并保留 `os-keyring` 这个 feature 的定义 |
 | 5 | `src-tauri/src/keyring_store.rs` | 27 处条件编译：`feature = "tauri-runtime"` 一律换成 `feature = "os-keyring"`（含文件末尾测试模块的那一处）。函数体一个字没动 | 同上：存哪儿由这个新 feature 决定，不再由「是不是桌面版」决定 | 上游若在这个文件里新加了 `#[cfg(feature = "tauri-runtime")]` 的函数，把它也换成 `os-keyring`；漏了的话不带 Tauri 又开了 `os-keyring` 的构建（就是原生端的安装版）会编译失败，能立刻发现 |
 | 6 | `src-tauri/src/commands/folders.rs` | 两处，共多了约 6 行：`prepare_remote_git_cmd_with_remote` 和 `prepare_remote_git_cmd_for_url` 里，没有给凭据、也没有存着的账号对得上时（原来这里什么都不做），调用 `native_api::keep_git_from_asking_the_desktop` | 核心关掉了终端询问，本意是「服务器要凭据时让调用失败，由应用自己问」。但 git 放弃之前还会去问 `SSH_ASKPASS` 指的程序，桌面会话里它是有值的（KDE 是 `ksshaskpass`）：于是弹出的是桌面的对话框，调用一直挂着等人；没人看着的调用（自动化的推送）会永远挂住。见下面「第 6 条」 | 这两个函数上游偶尔会动。冲突时保留上游的写法，只要保证「没有注入任何凭据」的那个分支最后调用了这个函数 |
