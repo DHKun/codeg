@@ -117,6 +117,8 @@ pub unsafe fn companion() -> PathBuf {
     let binary = core.join("target/debug/codeg-mcp");
     let built = std::process::Command::new(env!("CARGO"))
         .args(["build", "--no-default-features", "--features", "mcp-bin", "--bin", "codeg-mcp"])
+        // As check-core.sh builds the core: line tables only.
+        .env("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
         .current_dir(&core)
         .output()
         .expect("cargo runs");

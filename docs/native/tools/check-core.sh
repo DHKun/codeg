@@ -19,6 +19,10 @@ export CARGO_HOME="${CODEG_NATIVE_CARGO_HOME:-$REPO/.native-work/cargo-home}"
 # As in CI: never let a drifted snapshot be rewritten behind our back.
 export INSTA_UPDATE=no
 export RUST_BACKTRACE=short
+# Line tables only in the core's debug builds, as native/Cargo.toml has for
+# its own (src-tauri/Cargo.toml is upstream's): the desktop tests alone
+# filled src-tauri/target/debug with over 100 GB of debug info.
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 
 LOG_DIR="$REPO/.native-work/raw/check-core"
 mkdir -p "$CARGO_HOME" "$LOG_DIR"

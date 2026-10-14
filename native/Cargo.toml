@@ -95,6 +95,14 @@ tempfile = "3"
 # For reading an agent's own config in a test, as the agent would (the core has it already).
 toml = "0.8"
 
+# Debug builds (the tests among them) keep line tables only: a backtrace
+# still names the file and the line, and each test binary is a few hundred
+# MB instead of 1.7 GB. There are fifteen of them, and cargo leaves the old
+# copies in target/ whenever a dependency's features change; with full
+# debug info target/debug had grown past 200 GB.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
