@@ -28,6 +28,7 @@ use codeg_lib::models::system::SystemLanguageSettings;
 use codeg_lib::models::{AgentType, DbConversationSummary, FolderDetail};
 use codeg_lib::native_api::{self, ConversationFilter};
 
+use crate::channels::{Channel, Draft as ChannelDraft, Kind as ChannelKind, Logged, Place, Settings as ChannelSettings, Status as ChannelStatus, Webhook};
 use crate::credentials::{Credentials, Refused};
 use crate::forge::Failure;
 use crate::packs::{Link, Pack, PackLink, PackSkill};
@@ -146,6 +147,11 @@ pub struct Core {
     /// and written through this core where the agents themselves may not
     /// be started: see [`Core::allow_agent_files`].
     agent_files: std::sync::atomic::AtomicBool,
+    /// Whether the chat channels may be connected through this core where
+    /// the agents themselves may not be started: see [`Core::allow_channels`].
+    channels: std::sync::atomic::AtomicBool,
+    /// What runs behind the chat channels has been started (it is started once).
+    channels_started: std::sync::atomic::AtomicBool,
     /// BrowserSkill's command, when it has been named rather than found
     /// (see [`Core::browser_tool`]).
     browser_tool: Mutex<Option<PathBuf>>,
@@ -787,6 +793,8 @@ impl Core {
             default_shell: Mutex::new(default_shell),
             built_in_agents: std::sync::atomic::AtomicBool::new(false),
             agent_files: std::sync::atomic::AtomicBool::new(false),
+            channels: std::sync::atomic::AtomicBool::new(false),
+            channels_started: std::sync::atomic::AtomicBool::new(false),
             browser_tool: Mutex::new(None),
         }))
     }
@@ -2007,6 +2015,8 @@ impl Core {
     /// terminal's shell. For shutdown. Returns how many of each there were.
     pub async fn shut_down(&self) -> (usize, usize) {
         let sessions = self.state.connection_manager.disconnect_all().await;
+        // The bots stop listening with the application.
+        self.state.chat_channel_manager.stop_all().await;
         let terminals = self.state.terminal_manager.kill_all();
         // The core ends the shells; what they were running goes with them here.
         let shells: Vec<i32> = self.terminal_shells.lock().map(|mut shells| shells.drain().map(|(_, pid)| pid).collect()).unwrap_or_default();
@@ -2792,6 +2802,187 @@ impl Core {
     /// comment is written as. Nothing is asked of the forge for it.
     pub async fn forge_identity(&self, folder: i32) -> Option<String> {
         codeg_lib::commands::forge::forge_identity_core(&self.state.db, folder, None).await.ok().map(|who| who.username)
+    }
+
+    // ---- chat channels -------------------------------------------------------------
+
+    /// Let this core connect its chat channels although it may not start
+    /// the agents the application comes knowing.
+    ///
+    /// A channel that is connected speaks to a chat service, and what runs
+    /// behind the channels posts the agents' events to the addresses that
+    /// are stored for them. A test says this when what it has stored
+    /// points at a stand-in of its own; a window opened on anything else
+    /// never does. The program itself need not say it:
+    /// [`Self::allow_built_in_agents`] covers it.
+    pub fn allow_channels(&self) {
+        self.channels.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn may_reach_channels(&self) -> Result<(), String> {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        match self.built_in_agents.load(relaxed) || self.channels.load(relaxed) {
+            true => Ok(()),
+            false => Err("this run does not reach the chat services".into()),
+        }
+    }
+
+    /// Start what runs behind the chat channels, once: the channels that
+    /// are switched on are connected, what they are written is taken as
+    /// commands, the agents' events are told to them and posted to the
+    /// webhooks, and the day's report is sent where one is asked for.
+    pub async fn start_channels(&self) -> Result<(), String> {
+        self.may_reach_channels()?;
+        if self.channels_started.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let state = &self.state;
+        state
+            .chat_channel_manager
+            .start_background(state.event_broadcaster.clone(), state.acp_event_bus.clone(), state.db.conn.clone(), state.data_dir.clone(), state.connection_manager.clone_ref(), state.emitter.clone())
+            .await;
+        Ok(())
+    }
+
+    /// The chat channels that are stored, each with how it is connected
+    /// and whether it has a token. The tokens stay behind in the core.
+    pub async fn channels(&self) -> Result<Vec<Channel>, String> {
+        use codeg_lib::commands::chat_channel as core;
+        let stored = core::list_chat_channels_core(&self.state.db).await.map_err(words!())?;
+        let live = core::get_chat_channel_status_core(&self.state.chat_channel_manager).await.unwrap_or_default();
+        Ok(stored
+            .into_iter()
+            .filter_map(|channel| {
+                let kind = ChannelKind::parse(&channel.channel_type)?;
+                Some(Channel {
+                    status: live.iter().find(|live| live.channel_id == channel.id).map_or(ChannelStatus::Disconnected, |live| ChannelStatus::parse(&live.status)),
+                    has_token: core::get_chat_channel_has_token_core(channel.id).unwrap_or(false),
+                    place: Place::read(kind, &channel.config_json),
+                    daily: channel.daily_report_enabled.then(|| channel.daily_report_time.unwrap_or_else(|| "18:00".to_string())),
+                    id: channel.id,
+                    name: channel.name,
+                    enabled: channel.enabled,
+                })
+            })
+            .collect())
+    }
+
+    /// Store a new channel, switched on, with its token where one is
+    /// given. Returns its id.
+    pub async fn add_channel(&self, draft: ChannelDraft, token: Option<String>) -> Result<i32, String> {
+        use codeg_lib::commands::chat_channel as core;
+        let (kind, place) = (draft.place.kind().wire().to_string(), draft.place.stored());
+        let made = core::create_chat_channel_core(&self.state.db, draft.name, kind, place, true, draft.daily.is_some(), draft.daily).await.map_err(words!())?;
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            core::save_chat_channel_token_core(made.id, &token).map_err(words!())?;
+        }
+        Ok(made.id)
+    }
+
+    /// Change a stored channel. A token of `None` keeps the one there is.
+    pub async fn change_channel(&self, id: i32, draft: ChannelDraft, token: Option<String>) -> Result<(), String> {
+        use codeg_lib::commands::chat_channel as core;
+        let place = draft.place.stored();
+        core::update_chat_channel_core(&self.state.db, id, Some(draft.name), None, Some(place), None, Some(draft.daily.is_some()), Some(draft.daily)).await.map_err(words!())?;
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            core::save_chat_channel_token_core(id, &token).map_err(words!())?;
+        }
+        Ok(())
+    }
+
+    /// Switch a channel on or off. One that is switched off is disconnected first.
+    pub async fn enable_channel(&self, id: i32, enabled: bool) -> Result<(), String> {
+        use codeg_lib::commands::chat_channel as core;
+        if !enabled {
+            core::disconnect_chat_channel_core(&self.state.chat_channel_manager, id).await.map_err(words!())?;
+        }
+        core::update_chat_channel_core(&self.state.db, id, None, Some(enabled), None, None, None, None).await.map(drop).map_err(words!())
+    }
+
+    /// Remove a channel: it is disconnected, and its token and its log go with it.
+    pub async fn remove_channel(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::chat_channel::delete_chat_channel_core(&self.state.db, &self.state.chat_channel_manager, id).await.map_err(words!())
+    }
+
+    /// Connect a channel: its bot begins to listen, and to be told.
+    pub async fn connect_channel(&self, id: i32) -> Result<(), String> {
+        self.may_reach_channels()?;
+        codeg_lib::commands::chat_channel::connect_chat_channel_core(&self.state.db, &self.state.chat_channel_manager, id).await.map_err(words!())
+    }
+
+    pub async fn disconnect_channel(&self, id: i32) -> Result<(), String> {
+        codeg_lib::commands::chat_channel::disconnect_chat_channel_core(&self.state.chat_channel_manager, id).await.map_err(words!())
+    }
+
+    /// Try a channel's token where it speaks, without connecting it.
+    pub async fn test_channel(&self, id: i32) -> Result<(), String> {
+        self.may_reach_channels()?;
+        codeg_lib::commands::chat_channel::test_chat_channel_core(&self.state.db, id).await.map_err(words!())
+    }
+
+    /// The latest of what went through a channel, newest first.
+    pub async fn channel_log(&self, id: i32, lines: u64) -> Result<Vec<Logged>, String> {
+        let logged = codeg_lib::commands::chat_channel::list_chat_channel_messages_core(&self.state.db, id, Some(lines), None).await.map_err(words!())?;
+        Ok(logged
+            .into_iter()
+            .map(|line| Logged { inbound: line.direction == "inbound", kind: line.message_type, text: line.content_preview, status: line.status, error: line.error_detail, at: line.created_at })
+            .collect())
+    }
+
+    /// What holds for all the channels.
+    pub async fn channel_settings(&self) -> Result<ChannelSettings, String> {
+        use codeg_lib::commands::chat_channel as core;
+        let db = &self.state.db;
+        let stored = core::get_chat_event_filter_core(db).await.map_err(words!())?;
+        let webhooks = core::get_chat_event_webhooks_core(db).await.map_err(words!())?;
+        Ok(ChannelSettings {
+            prefix: core::get_chat_command_prefix_core(db).await.map_err(words!())?,
+            language: core::get_chat_message_language_core(db).await.map_err(words!())?,
+            events: crate::channels::events_on(stored.as_deref()),
+            webhooks: webhooks.into_iter().map(|hook| Webhook { address: hook.url, on: hook.enabled }).collect(),
+        })
+    }
+
+    /// What a command written to a channel begins with.
+    pub async fn set_channel_prefix(&self, prefix: String) -> Result<(), String> {
+        codeg_lib::commands::chat_channel::set_chat_command_prefix_core(&self.state.db, prefix).await.map_err(words!())
+    }
+
+    /// The language the channels are written to in.
+    pub async fn set_channel_language(&self, language: String) -> Result<(), String> {
+        codeg_lib::commands::chat_channel::set_chat_message_language_core(&self.state.db, language).await.map_err(words!())
+    }
+
+    /// The events the channels and the webhooks are told of.
+    pub async fn set_channel_events(&self, on: Vec<String>) -> Result<(), String> {
+        codeg_lib::commands::chat_channel::set_chat_event_filter_core(&self.state.db, crate::channels::events_stored(&on)).await.map_err(words!())
+    }
+
+    /// The addresses the events are posted to: all of them, as they are to be.
+    pub async fn set_channel_webhooks(&self, webhooks: Vec<Webhook>) -> Result<(), String> {
+        let webhooks = webhooks.into_iter().map(|hook| codeg_lib::chat_channel::webhook::WebhookConfig { url: hook.address, enabled: hook.on }).collect();
+        codeg_lib::commands::chat_channel::set_chat_event_webhooks_core(&self.state.db, webhooks).await.map_err(words!())
+    }
+
+    /// A code to sign a WeChat channel in with: its name, and its picture
+    /// as the core hands it over. Asked of WeChat itself, at an address
+    /// that is not this run's to choose: only the program asks.
+    pub async fn weixin_code(&self) -> Result<(String, String), String> {
+        if !self.built_in_agents.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("this run does not reach the chat services".into());
+        }
+        let code = codeg_lib::commands::chat_channel::weixin_get_qrcode_core().await.map_err(words!())?;
+        Ok((code.qrcode_id, code.qrcode_img_content))
+    }
+
+    /// Whether the code was scanned: the core's word for how far that has
+    /// come. Once it is `confirmed`, the core has kept the token and the
+    /// address that came of it with the channel.
+    pub async fn weixin_scanned(&self, channel: i32, code: String) -> Result<String, String> {
+        if !self.built_in_agents.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("this run does not reach the chat services".into());
+        }
+        codeg_lib::commands::chat_channel::weixin_check_qrcode_core(&self.state.db, channel, &code).await.map(|scanned| scanned.status).map_err(words!())
     }
 
     // ---- model providers ---------------------------------------------------------

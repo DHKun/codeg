@@ -1709,6 +1709,101 @@ def check_forge() -> dict:
     return result
 
 
+class ILink(http.server.BaseHTTPRequestHandler):
+    """What WeChat's bots are spoken to through, as far as a channel uses
+    it: one user, who writes what `inbox` holds, and what the bot sends."""
+    TOKEN = "wx-smoke-token"
+    inbox: list[str] = []
+    sent: list[str] = []
+    tokens: set[str] = set()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"null") or {}
+        bearer = self.headers.get("Authorization", "")
+        if bearer.startswith("Bearer "):
+            ILink.tokens.add(bearer[len("Bearer "):])
+        if self.path == "/ilink/bot/getupdates":
+            # Asked with no cursor: the connection being checked or tried. Answered at once.
+            first = not body.get("get_updates_buf")
+            if not first and ILink.inbox:
+                written = ILink.inbox.pop(0)
+                reply = {"ret": 0, "get_updates_buf": "c2", "msgs": [{"message_type": 1, "from_user_id": "u1", "context_token": "ctx-1",
+                                                                       "item_list": [{"type": 1, "text_item": {"text": written}}]}]}
+            else:
+                if not first:
+                    time.sleep(0.25)
+                reply = {"ret": 0, "get_updates_buf": "c1", "msgs": []}
+        elif self.path == "/ilink/bot/sendmessage":
+            ILink.sent.append(body["msg"]["item_list"][0]["text_item"]["text"])
+            reply = {"ret": 0}
+        else:
+            reply = {"ret": -1, "errmsg": "no such path"}
+        raw = json.dumps(reply).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # A long poll still held when the application quit.
+
+    def log_message(self, *args):
+        pass
+
+
+def check_channels() -> dict:
+    """The chat channels against an iLink of this script's own: a WeChat
+    channel spoken to there is made, connected, written a command to, and
+    answers it. Nothing is asked of a real chat service."""
+    data = REPO / ".native-work" / "channels-data"
+    shutil.rmtree(data, ignore_errors=True)
+    ILink.inbox, ILink.sent, ILink.tokens = [], [], set()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ILink)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_address[1]}"
+
+    run = Run("channels", env=dict(os.environ, CODEG_NATIVE_DEV="1"), seconds=40, data=data)
+    run.wait_for("[native] sidebar folders=")
+    run.find_window()
+    link = lambda **fields: run.link("codeg://dev/channel?" + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
+    run.link("codeg://dev/settings?section=chat_channels")
+    result: dict = {"listed_empty": run.wait_for("[native] chat channels=0 connected=0", 8)}
+    # Started behind the window with nothing stored: nothing was asked of anyone.
+    result["started_behind"] = "the chat channels were not started" not in run.text()
+    result["asked_before_a_channel"] = len(ILink.tokens)
+    link(name="微信冒烟", address=address, token=ILink.TOKEN)
+    result["made"] = run.wait_for("[native] dev: chat channel made=true", 8)
+    result["listed"] = run.wait_for("[native] chat channels=1 connected=0", 8)
+    link(connect=1)
+    result["connected"] = run.wait_for("[native] chat channels=1 connected=1", 10)
+    ILink.inbox.append("/help")
+    deadline = time.monotonic() + 10
+    while not ILink.sent and time.monotonic() < deadline:
+        time.sleep(0.1)
+    result["answered"] = bool(ILink.sent) and ILink.sent[0].startswith("Codeg Bot Help")
+    link(log=1)
+    result["log"] = run.wait_for("[native] chat channel log lines=2", 8)
+    time.sleep(0.8)
+    # Like every picture of settings, looked at and not kept with the evidence.
+    run.screenshot("channels-settings.png")
+    for tab in ("commands", "events", "other"):
+        link(tab=tab)
+        time.sleep(0.8)
+        run.screenshot(f"channels-{tab}.png")
+    link(tab="channels", new=1)
+    time.sleep(0.8)
+    run.screenshot("channels-form.png")
+    result["tokens_seen_by_the_service"] = sorted(ILink.tokens)
+    result["token_in_log"] = ILink.TOKEN in run.text()
+    result["panics"] = run.count("panicked")
+    result["errors_logged"] = run.count(" ERROR ")
+    run.stop()
+    server.shutdown()
+    return result
+
+
 def check_tasks() -> dict:
     """The board of tasks against the scripted agent and a repository of
     its own: two tasks are made, and one is started, done in a worktree
@@ -1851,7 +1946,7 @@ ON_DISPLAY = {"startup", "wayland", "geometry", "idle", "long"}
 CHECKS = {"guard": check_guard, "instance": check_instance, "startup": check_startup,
           "wayland": check_wayland, "geometry": check_geometry, "idle": check_idle,
           "session": check_session, "long": check_long, "terminal": check_terminal, "changes": check_changes,
-          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "groups": check_groups, "forge": check_forge, "claude": check_claude,
+          "files": check_files, "attach": check_attach, "ask": check_ask, "fonts": check_fonts, "agents": check_agents, "usage": check_usage, "automations": check_automations, "tasks": check_tasks, "groups": check_groups, "forge": check_forge, "channels": check_channels, "claude": check_claude,
           "installed": check_installed}
 
 

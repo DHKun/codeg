@@ -74,6 +74,27 @@
       "open": "读取备份",
       "restart": "退出 Codeg 再打开即可。",
       "browse": "选择…"
+    },
+    "channels": {
+      "note": "渠道连接后，能给机器人发消息的人可以用指令在这台机器上开会话、让智能体干活、批准它要的权限——只接入你自己信任的群和机器人。令牌交给核心保存（安装版在系统钥匙串里），这里只显示有没有。同一个机器人不要同时在两个 Codeg 里连接。",
+      "created": "渠道已创建。",
+      "switchedOn": "渠道已启用。",
+      "switchedOff": "渠道已停用。",
+      "appIdRequired": "请输入 App ID。",
+      "timeInvalid": "推送时间要写成 HH:MM，例如 18:00。",
+      "weixinLater": "微信没有要填的令牌：创建之后点「连接」或「扫码登录」，用微信扫码。",
+      "noPicture": "二维码没能画出来",
+      "noToken": "未设置令牌",
+      "log": "消息记录",
+      "noLog": "还没有消息记录。",
+      "inbound": "收到",
+      "outbound": "发出",
+      "status": {
+        "connected": "已连接",
+        "connecting": "连接中",
+        "disconnected": "未连接",
+        "error": "出错"
+      }
     }
   }
 }

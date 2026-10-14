@@ -134,6 +134,13 @@ pub enum DevCommand {
     /// to its agent (or take the agent off it), and open the form on the
     /// provider of this id.
     Provider { bind: Option<i32>, edit: Option<i32> },
+    /// On the settings page's chat channels: this part of it is shown
+    /// (`channels`, `commands`, `events`, `other`); with a name, an address
+    /// and a token, a WeChat channel is made that is spoken to at that
+    /// address (a stand-in's); the channel of this id is connected, the log
+    /// of the channel of this id is opened, and this address is added to
+    /// the webhooks; with `new`, the form for a new channel is opened.
+    Channel { tab: Option<String>, make: Option<(String, String, String)>, connect: Option<i32>, log: Option<i32>, hook: Option<String>, new: bool },
     /// The board of tasks: shown or hidden; with a title and a description,
     /// a task is made first (for the first agent offered unless one is
     /// named, in this folder); with `start`, the first still to do is started.
@@ -248,6 +255,14 @@ pub fn dev_command(link: &str) -> Option<DevCommand> {
         }),
         "agent-config" => Some(DevCommand::AgentConfig { agent: value("agent")? }),
         "provider" => Some(DevCommand::Provider { bind: value("bind").and_then(|id| id.parse().ok()), edit: value("edit").and_then(|id| id.parse().ok()) }),
+        "channel" => Some(DevCommand::Channel {
+            tab: value("tab"),
+            make: value("name").zip(value("address")).zip(value("token")).map(|((name, address), token)| (name, address, token)),
+            connect: value("connect").and_then(|id| id.parse().ok()),
+            log: value("log").and_then(|id| id.parse().ok()),
+            hook: value("hook"),
+            new: value("new").is_some(),
+        }),
         "pack" => Some(DevCommand::Pack { pack: value("pack"), pick: value("pick").and_then(|pick| pick.parse().ok()), give: value("give") }),
         "tasks" => Some(DevCommand::Tasks {
             make: value("title").zip(value("prompt")),
@@ -413,6 +428,14 @@ mod tests {
         assert_eq!(dev_command("codeg://dev/agent-config?agent=codex"), Some(DevCommand::AgentConfig { agent: "codex".into() }));
         assert_eq!(dev_command("codeg://dev/agent-config"), None);
         assert_eq!(dev_command("codeg://dev/provider?bind=2"), Some(DevCommand::Provider { bind: Some(2), edit: None }));
+        assert_eq!(
+            dev_command("codeg://dev/channel?tab=events&connect=3&new=1"),
+            Some(DevCommand::Channel { tab: Some("events".into()), make: None, connect: Some(3), log: None, hook: None, new: true })
+        );
+        assert_eq!(
+            dev_command("codeg://dev/channel?name=bot&address=http%3A%2F%2F127.0.0.1%3A9&token=t"),
+            Some(DevCommand::Channel { tab: None, make: Some(("bot".into(), "http://127.0.0.1:9".into(), "t".into())), connect: None, log: None, hook: None, new: false })
+        );
         assert_eq!(dev_command("codeg://dev/pack?give=claude_code"), Some(DevCommand::Pack { pack: None, pick: None, give: Some("claude_code".into()) }));
         assert_eq!(dev_command("codeg://dev/tasks"), Some(DevCommand::Tasks { make: None, folder: None, agent: None, start: false, list: false, settings: false }));
         assert_eq!(

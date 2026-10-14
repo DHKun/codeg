@@ -114,6 +114,8 @@ pub enum Section {
     Providers,
     /// Each agent's own config file.
     AgentConfig,
+    /// The bots through which the application is spoken to from a chat.
+    Channels,
     QuickMessages,
     Shortcuts,
     /// Git, and the accounts git servers are signed in to.
@@ -125,7 +127,7 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 16] = [
+    pub const ALL: [Section; 17] = [
         Section::General,
         Section::Appearance,
         Section::Agents,
@@ -136,6 +138,7 @@ impl Section {
         Section::SkillPacks,
         Section::Collaboration,
         Section::Browser,
+        Section::Channels,
         Section::QuickMessages,
         Section::Shortcuts,
         Section::VersionControl,
@@ -157,6 +160,7 @@ impl Section {
             Section::AgentConfig => "agent_config",
             Section::Collaboration => "collaboration",
             Section::Browser => "browser",
+            Section::Channels => "chat_channels",
             Section::QuickMessages => "quick_messages",
             Section::Shortcuts => "shortcuts",
             Section::VersionControl => "version_control",
@@ -521,6 +525,7 @@ pub struct Shell {
     skills_view: Option<Entity<crate::skills::SkillsView>>,
     packs_view: Option<Entity<crate::packs::PacksView>>,
     providers_view: Option<Entity<crate::providers::ProvidersView>>,
+    channels_view: Option<Entity<crate::channels::ChannelsView>>,
     agent_config_view: Option<Entity<crate::agent_config::AgentConfigView>>,
     backup_view: Option<Entity<crate::backup::BackupView>>,
     mcp_view: Option<Entity<crate::mcp::McpView>>,
@@ -707,6 +712,7 @@ impl Shell {
             skills_view: None,
             packs_view: None,
             providers_view: None,
+            channels_view: None,
             agent_config_view: None,
             backup_view: None,
             mcp_view: None,
@@ -766,6 +772,15 @@ impl Shell {
                     }
                 }));
             }
+            // What runs behind the chat channels: the ones switched on are
+            // connected, and the agents' events are told to them and posted
+            // to the webhooks. With none stored, nothing leaves the machine.
+            let channels = core.clone();
+            drop(core.spawn(async move {
+                if let Err(error) = channels.start_channels().await {
+                    tracing::warn!("[native] the chat channels were not started: {error}");
+                }
+            }));
         }
         self.status = Status::Ready;
         self.start_event_pump(&core, cx);
@@ -867,6 +882,12 @@ impl Shell {
         // An automation was changed, or one of its runs began or ended.
         if events.iter().any(|event| event.channel == "automation://changed" || event.channel == RESYNC) {
             if let Some(view) = &self.automations_view {
+                view.update(cx, |view, cx| view.reload(cx));
+            }
+        }
+        // A chat channel was connected, or lost its line.
+        if events.iter().any(|event| event.channel == "chat-channel://status") {
+            if let Some(view) = &self.channels_view {
                 view.update(cx, |view, cx| view.reload(cx));
             }
         }
@@ -1297,6 +1318,7 @@ impl Shell {
                     let view = cx.new(|cx| ShellSettingView::new(core.clone(), catalog.clone(), window, cx));
                     let packs_view = cx.new(|cx| crate::packs::PacksView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
                     let providers_view = cx.new(|cx| crate::providers::ProvidersView::new(core.clone(), catalog.clone(), window, cx));
+                    let channels_view = cx.new(|cx| crate::channels::ChannelsView::new(core.clone(), catalog.clone(), window, cx));
                     let agent_config_view = cx.new(|cx| crate::agent_config::AgentConfigView::new(core.clone(), catalog.clone(), skilled.clone(), window, cx));
                     let backup_view = cx.new(|cx| crate::backup::BackupView::new(core.clone(), catalog.clone(), window, cx));
                     let skills_view = cx.new(|cx| crate::skills::SkillsView::new(core.clone(), catalog.clone(), skilled, folders, window, cx));
@@ -1336,6 +1358,10 @@ impl Shell {
                             providers_view.update(cx, |view, cx| view.show(cx));
                         }
                         this.providers_view = Some(providers_view);
+                        if this.section == Section::Channels {
+                            channels_view.update(cx, |view, cx| view.show(cx));
+                        }
+                        this.channels_view = Some(channels_view);
                         this.agent_config_view = Some(agent_config_view);
                         if this.section == Section::Backup {
                             backup_view.update(cx, |view, cx| view.show(cx));
@@ -3620,6 +3646,7 @@ impl Shell {
             DevCommand::Skill { .. } => "skill",
             DevCommand::Pack { .. } => "pack",
             DevCommand::Provider { .. } => "provider",
+            DevCommand::Channel { .. } => "channel",
             DevCommand::AgentConfig { .. } => "agent-config",
             DevCommand::Account { .. } => "account",
             DevCommand::Forge { .. } => "forge",
@@ -3882,6 +3909,46 @@ impl Shell {
                         if let Some(agent) = view.agents().into_iter().find(|known| known.as_wire() == agent.as_str()) {
                             view.choose(agent, cx);
                         }
+                    });
+                }
+            }
+            DevCommand::Channel { tab, make, connect, log, hook, new } => {
+                if let (Some((name, address, token)), Some(core)) = (make, self.core.clone()) {
+                    // A stand-in's address: what a channel made by hand never has.
+                    let view = self.channels_view.clone();
+                    cx.spawn(async move |_, cx| {
+                        let made = core.spawn({
+                            let core = core.clone();
+                            let draft = crate::channels::Draft { name, place: crate::channels::Place::Weixin { address }, daily: None };
+                            async move { core.add_channel(draft, Some(token)).await }
+                        });
+                        let made = made.await.unwrap_or_else(|error| Err(error.to_string()));
+                        tracing::info!("[native] dev: chat channel made={}", made.is_ok());
+                        if let Some(view) = view {
+                            view.update(cx, |view, cx| view.reload(cx));
+                        }
+                    })
+                    .detach();
+                }
+                if let Some(view) = self.channels_view.clone() {
+                    let _ = self.window.update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            if let Some(tab) = tab.as_deref().and_then(crate::channels::Tab::parse) {
+                                view.set_tab(tab, cx);
+                            }
+                            if new {
+                                view.draft(window, cx);
+                            }
+                            if let Some(id) = connect {
+                                view.connect(id, cx);
+                            }
+                            if let Some(id) = log {
+                                view.toggle_log(id, cx);
+                            }
+                            if let Some(address) = hook {
+                                view.add_hook(address, cx);
+                            }
+                        });
                     });
                 }
             }
@@ -4550,6 +4617,10 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
             if let Some(view) = &self.providers_view {
+                let catalog = self.catalog.clone();
+                view.update(cx, |view, cx| view.set_catalog(catalog, cx));
+            }
+            if let Some(view) = &self.channels_view {
                 let catalog = self.catalog.clone();
                 view.update(cx, |view, cx| view.set_catalog(catalog, cx));
             }
@@ -5539,6 +5610,9 @@ impl Shell {
         if let (Section::Providers, Some(view)) = (section, &self.providers_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
+        if let (Section::Channels, Some(view)) = (section, &self.channels_view) {
+            view.update(cx, |view, cx| view.show(cx));
+        }
         if let (Section::Mcp, Some(view)) = (section, &self.mcp_view) {
             view.update(cx, |view, cx| view.show(cx));
         }
@@ -5572,6 +5646,10 @@ impl Shell {
 
     pub fn providers_view(&self) -> Option<Entity<crate::providers::ProvidersView>> {
         self.providers_view.clone()
+    }
+
+    pub fn channels_view(&self) -> Option<Entity<crate::channels::ChannelsView>> {
+        self.channels_view.clone()
     }
 
     pub fn agent_config_view(&self) -> Option<Entity<crate::agent_config::AgentConfigView>> {
@@ -5681,6 +5759,7 @@ impl Shell {
             Section::Skills => page.children(self.skills_view.clone().map(|view| div().max_w(px(1080.)).child(view))),
             Section::SkillPacks => page.children(self.packs_view.clone().map(|view| div().max_w(px(1080.)).child(view))),
             Section::Providers => page.children(self.providers_view.clone().map(|view| div().max_w(px(860.)).child(view))),
+            Section::Channels => page.children(self.channels_view.clone().map(|view| div().max_w(px(960.)).child(view))),
             Section::System => {
                 let (on, can) = self.autostart();
                 page.children(self.shell_setting.clone().map(|view| div().max_w(px(860.)).child(view)))

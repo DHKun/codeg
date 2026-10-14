@@ -74,6 +74,27 @@
       "open": "Open the backup",
       "restart": "Quit Codeg and open it again.",
       "browse": "Choose…"
+    },
+    "channels": {
+      "note": "Once a channel is connected, whoever can write to its bot can start sessions on this machine with commands, set agents to work and approve what they ask for — connect only groups and bots you trust. Tokens are kept by the core (in the system keyring in the installed build); this page only shows whether there is one. Do not connect the same bot from two Codegs at once.",
+      "created": "Channel created.",
+      "switchedOn": "Channel enabled.",
+      "switchedOff": "Channel disabled.",
+      "appIdRequired": "Please enter the App ID.",
+      "timeInvalid": "Write the time as HH:MM, for example 18:00.",
+      "weixinLater": "WeChat has no token to type: after creating the channel, press Connect or Scan to sign in, and scan the code with WeChat.",
+      "noPicture": "The code could not be drawn",
+      "noToken": "No token",
+      "log": "Messages",
+      "noLog": "No messages yet.",
+      "inbound": "In",
+      "outbound": "Out",
+      "status": {
+        "connected": "Connected",
+        "connecting": "Connecting",
+        "disconnected": "Not connected",
+        "error": "Error"
+      }
     }
   }
 }

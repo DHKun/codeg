@@ -14,6 +14,7 @@ pub mod autostart;
 pub mod backup;
 pub mod browser;
 pub mod changes;
+pub mod channels;
 pub mod compaction;
 pub mod conversation;
 pub mod core;
