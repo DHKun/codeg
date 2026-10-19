@@ -36,6 +36,10 @@ use crate::i18n::Catalog;
 /// Something was written: the page reads the agent's config again.
 pub struct Saved;
 
+/// A command of an agent's own (an interactive setup) to be run in one of
+/// the application's terminals.
+pub struct RunInTerminal(pub String);
+
 /// Grok's ways of asking before it acts, and the catalog's names for them.
 pub const PERMISSIONS: [(&str, &str); 4] = [("default", "permissionDefault"), ("acceptEdits", "permissionAcceptEdits"), ("auto", "permissionAuto"), ("bypassPermissions", "permissionAlwaysApprove")];
 /// How hard Grok reasons.

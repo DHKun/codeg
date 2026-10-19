@@ -2468,10 +2468,12 @@ impl Core {
         };
         // What the core makes of Kimi's file, which is what its listing carries as Kimi's config.
         let kimi = (agent == AgentType::KimiCode).then(|| crate::kimi::managed_of(&text));
+        // Hermes's: what the core makes of its two files, and its config.yaml as text.
+        let hermes = (agent == AgentType::Hermes).then(|| (crate::hermes::projection_of(&text), info.hermes_config_yaml.clone().unwrap_or_default()));
         // A file that is not there yet (each writes its own on first use) has nothing set.
         let grok = (agent == AgentType::Grok).then(|| info.grok_settings.unwrap_or_default());
         let cursor = (agent == AgentType::Cursor).then(|| info.cursor_settings.unwrap_or_default());
-        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi, pi })
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi, pi, hermes })
     }
 
     /// Set one of Codex's switches in its `config.toml`, as the file is on
@@ -2617,6 +2619,13 @@ impl Core {
             return Err(format!("Antigravity {NO_BUILT_IN_AGENTS}"));
         }
         codeg_lib::commands::acp::acp_reclaim_leaked_temp(paths).await.map_err(|error| error.to_string())
+    }
+
+    /// Write Hermes's provider, key, model and address, or its config.yaml whole.
+    pub async fn set_hermes(&self, config: native_api::HermesConfig) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        let emitter = self.state.emitter.clone();
+        tokio::task::spawn_blocking(move || native_api::update_hermes_config(config, &emitter)).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
     }
 
     /// The models a key may use at an endpoint, asked of the endpoint the

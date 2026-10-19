@@ -726,6 +726,31 @@ pub async fn antigravity_sign_out(db: &AppDatabase, manager: &crate::acp::manage
     crate::commands::acp::acp_antigravity_sign_out_core(db, manager).await
 }
 
+/// What the native shell's form for Hermes sends:
+/// `commands::acp::HermesConfigUpdate` (`pub(crate)`), field for field.
+#[derive(Debug, Clone, Default)]
+pub struct HermesConfig {
+    pub provider: String,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub raw_config_yaml: Option<String>,
+}
+
+/// `commands::acp::acp_update_hermes_config_core` (`pub(crate)`): Hermes's
+/// provider and model into its `config.yaml`, its key into its `.env` (or a
+/// custom endpoint's inline), or the `config.yaml` written whole.
+pub fn update_hermes_config(config: HermesConfig, emitter: &EventEmitter) -> Result<(), AcpError> {
+    let update = crate::commands::acp::HermesConfigUpdate {
+        provider: config.provider,
+        api_key: config.api_key,
+        model: config.model,
+        base_url: config.base_url,
+        raw_config_yaml: config.raw_config_yaml,
+    };
+    crate::commands::acp::acp_update_hermes_config_core(update, emitter)
+}
+
 /// The names an agent's environment carries a model provider's address and
 /// key under, for the agents the native shell binds providers to. They
 /// repeat two rows of `commands::acp::agent_env_keys`, which is private;

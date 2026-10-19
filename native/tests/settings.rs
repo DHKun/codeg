@@ -1501,6 +1501,49 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert!(signed_out.0 && signed_out.1.starts_with("退出登录失败") && signed_out.1.contains("not installed"), "{signed_out:?}");
     click(cx, ("agent-config", config_at(AgentType::Antigravity)));
 
+    // Hermes: a provider's key into its .env, the provider and model into its config.yaml.
+    let hermes_home = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".hermes");
+    let hermes_yaml = || std::fs::read_to_string(hermes_home.join("config.yaml")).unwrap_or_default();
+    let hermes_env = || std::fs::read_to_string(hermes_home.join(".env")).unwrap_or_default();
+    click(cx, ("agent-config", config_at(AgentType::Hermes)));
+    until(cx, &shell, "Hermes's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::Hermes) && config.read(cx).config().is_some_and(|config| config.hermes.is_some()));
+    let hermes = config.update(cx, |config, _| config.hermes_form());
+    let hermes_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !hermes.read(cx).is_busy() && hermes.read(cx).said().is_some());
+        hermes.update(cx, |hermes, _| hermes.said()).unwrap()
+    };
+    assert_eq!(hermes.update(cx, |hermes, _| hermes.provider().to_string()), "openrouter");
+    type_into(cx, "hermes-key", "sk-or-test-000");
+    type_into(cx, "hermes-model", "anthropic/claude-sonnet-5");
+    press(cx, "hermes-save");
+    assert_eq!(hermes_told(cx, "Hermes's provider"), (false, "配置已保存".to_string()));
+    assert!(hermes_env().contains("sk-or-test-000"), "the key is in .env");
+    let yaml = hermes_yaml();
+    assert!(yaml.contains("provider: openrouter") && yaml.contains("anthropic/claude-sonnet-5"), "{yaml}");
+    // A custom endpoint: its address and key in config.yaml; the key of before is not wiped from .env.
+    until(cx, &shell, "Hermes read again", |_, cx| config.read(cx).is_settled() && !hermes.read(cx).is_busy());
+    // Another provider: the key typed for OpenRouter is not carried into it; back on OpenRouter, it is shown again.
+    cx.update_window(window, |_, window, cx| hermes.update(cx, |hermes, cx| hermes.set_provider("custom", window, cx))).unwrap();
+    assert_eq!(hermes.update(cx, |hermes, cx| hermes.key(cx)), "");
+    cx.update_window(window, |_, window, cx| hermes.update(cx, |hermes, cx| hermes.set_provider("openrouter", window, cx))).unwrap();
+    assert_eq!(hermes.update(cx, |hermes, cx| hermes.key(cx)), "sk-or-test-000");
+    cx.update_window(window, |_, window, cx| hermes.update(cx, |hermes, cx| hermes.set_provider("custom", window, cx))).unwrap();
+    type_into(cx, "hermes-address", "http://127.0.0.1:1234/v1");
+    type_into(cx, "hermes-key", "sk-custom-test-000");
+    type_into(cx, "hermes-model", "local-model");
+    press(cx, "hermes-save");
+    hermes_told(cx, "Hermes's custom endpoint");
+    let yaml = hermes_yaml();
+    assert!(yaml.contains("provider: custom") && yaml.contains("http://127.0.0.1:1234/v1") && yaml.contains("local-model"), "{yaml}");
+    assert!(hermes_env().contains("sk-or-test-000"));
+    // config.yaml written whole, as typed.
+    until(cx, &shell, "Hermes read again", |_, cx| config.read(cx).is_settled() && !hermes.read(cx).is_busy());
+    type_into(cx, "hermes-raw", "model:\n  provider: openrouter\n  default: written-whole\n");
+    press(cx, "hermes-raw-save");
+    hermes_told(cx, "Hermes's config.yaml whole");
+    assert!(hermes_yaml().contains("default: written-whole"), "{}", hermes_yaml());
+    click(cx, ("agent-config", config_at(AgentType::Hermes)));
+
     // ---- MCP servers --------------------------------------------------------
 
     // Claude Code is set up with one server, with a token in its environment.

@@ -32,6 +32,7 @@ pub mod forge;
 pub mod gitlog;
 pub mod groups;
 pub mod guard;
+pub mod hermes;
 pub mod i18n;
 pub mod importing;
 pub mod instance;

@@ -1362,6 +1362,8 @@ impl Shell {
                             channels_view.update(cx, |view, cx| view.show(cx));
                         }
                         this.channels_view = Some(channels_view);
+                        // An agent's interactive setup (Hermes's) wants a terminal.
+                        cx.subscribe(&agent_config_view, |this, _, crate::agent_forms::RunInTerminal(command), cx| this.run_in_terminal(command.clone(), cx)).detach();
                         this.agent_config_view = Some(agent_config_view);
                         if this.section == Section::Backup {
                             backup_view.update(cx, |view, cx| view.show(cx));
@@ -2600,6 +2602,19 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Run a command in a terminal of its own, started in the home
+    /// directory: an agent's interactive setup, which wants one.
+    pub fn run_in_terminal(&mut self, command: String, cx: &mut Context<Self>) {
+        let home = dirs::home_dir().map(|home| home.to_string_lossy().to_string()).unwrap_or_else(|| "/".into());
+        let before = self.terminals.len();
+        self.new_terminal_in(home, None, cx);
+        if self.terminals.len() > before {
+            if let Some(terminal) = self.terminals.last() {
+                terminal.update(cx, |terminal, _| terminal.type_text(&format!("{command}\r")));
+            }
+        }
     }
 
     /// Run one of the folder's commands: in a terminal of its own, started
