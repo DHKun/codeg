@@ -2460,11 +2460,13 @@ impl Core {
             sign_in = Some(crate::agent_config::sign_in_of(info.codex_auth_json.as_deref().unwrap_or_default(), provider));
             switches = Some(crate::agent_config::switches_of(&text));
         }
-        let env = (crate::agent_env::env_form(agent) || agent == AgentType::Grok).then(|| info.env.clone());
+        let env = (crate::agent_env::env_form(agent) || matches!(agent, AgentType::Grok | AgentType::KimiCode)).then(|| info.env.clone());
+        // What the core makes of Kimi's file, which is what its listing carries as Kimi's config.
+        let kimi = (agent == AgentType::KimiCode).then(|| crate::kimi::managed_of(&text));
         // A file that is not there yet (each writes its own on first use) has nothing set.
         let grok = (agent == AgentType::Grok).then(|| info.grok_settings.unwrap_or_default());
         let cursor = (agent == AgentType::Cursor).then(|| info.cursor_settings.unwrap_or_default());
-        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor })
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi })
     }
 
     /// Set one of Codex's switches in its `config.toml`, as the file is on
@@ -2503,6 +2505,21 @@ impl Core {
         native_api::update_agent_config(AgentType::Cursor, None, None, None, None, None, None, None, None, Some(structured), &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Write Kimi Code's config and the token `kimi acp` wants, the way the
+    /// core does it for its settings page. Returns how many running Kimi
+    /// sessions are left on what they were started with.
+    pub async fn set_kimi(&self, config: native_api::KimiConfig) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        native_api::update_kimi_config(config, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// The models a key may use at an endpoint, asked of the endpoint the
+    /// user typed.
+    pub async fn kimi_models(&self, address: String, key: String) -> Result<Vec<String>, String> {
+        native_api::fetch_kimi_models(&address, &key).await.map_err(|error| error.to_string())
     }
 
     /// Begin signing Codex in with a ChatGPT account: a code for the user

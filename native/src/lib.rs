@@ -35,6 +35,7 @@ pub mod i18n;
 pub mod importing;
 pub mod instance;
 pub mod keys;
+pub mod kimi;
 pub mod link;
 pub mod live;
 pub mod logs;

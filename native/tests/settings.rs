@@ -1319,6 +1319,53 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert!(cursor_json()["sandbox"].get("mode").is_none());
     click(cx, ("agent-config", config_at(AgentType::Cursor)));
 
+    // Kimi Code: a provider and a model of the application's in its file, and the token `kimi acp` wants.
+    let kimi_home = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".kimi-code");
+    let endpoint = kimi_endpoint("sk-kimi-test-000", &["kimi-k2", "kimi-k2-turbo"]);
+    click(cx, ("agent-config", config_at(AgentType::KimiCode)));
+    until(cx, &shell, "Kimi's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::KimiCode) && config.read(cx).config().is_some_and(|config| config.kimi.is_some()));
+    let kimi = config.update(cx, |config, _| config.kimi_form());
+    let kimi_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !kimi.read(cx).is_busy() && kimi.read(cx).said().is_some());
+        kimi.update(cx, |kimi, _| kimi.said()).unwrap()
+    };
+    // Nothing filled in: what is missing is said, and nothing is written.
+    press(cx, "kimi-save");
+    assert_eq!(kimi.update(cx, |kimi, _| kimi.said()), Some((true, "请先修正标红的字段".to_string())));
+    assert!(!kimi_home.join("config.toml").exists());
+    // Kimi's own provider at an endpoint of one's own; what the key may use is asked of it.
+    click(cx, ("kimi-region", 2));
+    type_into(cx, "kimi-address", &format!("{endpoint}/v1"));
+    type_into(cx, "kimi-key", "sk-kimi-test-000");
+    press(cx, "kimi-list-models");
+    until(cx, &shell, "the endpoint's models", |_, cx| !kimi.read(cx).is_busy() && kimi.read(cx).probe().is_some());
+    assert_eq!(kimi.update(cx, |kimi, _| kimi.probe().unwrap().models.clone()), Ok(vec!["kimi-k2".to_string(), "kimi-k2-turbo".to_string()]));
+    click(cx, ("kimi-model-pick", 1));
+    type_into(cx, "kimi-context", "131072");
+    press(cx, "kimi-reasoning");
+    click(cx, ("kimi-effort", 1));
+    click(cx, ("kimi-effort", 3));
+    click(cx, ("kimi-default-effort", 2));
+    press(cx, "kimi-save");
+    assert_eq!(kimi_told(cx, "Kimi's provider to be written"), (false, "Kimi Code 配置已保存".to_string()));
+    let table: toml::Table = std::fs::read_to_string(kimi_home.join("config.toml")).unwrap().parse().unwrap();
+    let (provider, model) = (&table["providers"]["codeg"], &table["models"]["codeg-managed"]);
+    assert_eq!((provider["type"].as_str(), provider["base_url"].as_str(), provider["api_key"].as_str()), (Some("kimi"), Some(format!("{endpoint}/v1").as_str()), Some("sk-kimi-test-000")));
+    assert_eq!((model["model"].as_str(), model["max_context_size"].as_integer(), model["default_effort"].as_str()), (Some("kimi-k2-turbo"), Some(131072), Some("high")));
+    assert_eq!(model["support_efforts"].as_array().unwrap().iter().filter_map(|effort| effort.as_str()).collect::<Vec<_>>(), ["low", "high"]);
+    assert!(kimi_home.join("credentials/kimi-code.json").exists(), "the token kimi acp wants is seeded");
+    // Read back as written.
+    until(cx, &shell, "Kimi read again", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.kimi.as_ref().is_some_and(|kimi| kimi.has_managed_block)));
+    assert_eq!(kimi.update(cx, |kimi, cx| kimi.draft(cx).model), "kimi-k2-turbo");
+    // A Kimi account instead: the application's block and its token go.
+    click(cx, ("kimi-mode", 1));
+    press(cx, "kimi-save");
+    kimi_told(cx, "Kimi on its account");
+    let table: toml::Table = std::fs::read_to_string(kimi_home.join("config.toml")).unwrap_or_default().parse().unwrap();
+    assert!(table.get("providers").is_none_or(|providers| providers.get("codeg").is_none()), "{table:?}");
+    assert!(!kimi_home.join("credentials/kimi-code.json").exists());
+    click(cx, ("agent-config", config_at(AgentType::KimiCode)));
+
     // ---- MCP servers --------------------------------------------------------
 
     // Claude Code is set up with one server, with a token in its environment.
@@ -1615,4 +1662,33 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!((checked.ok, checked.said.as_ref()), (false, "✓ daemon running\n× no browser connected"));
 
     runtime.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// An endpoint that lists models the way OpenAI's API does, for the key it is
+/// given only. Returns its address.
+fn kimi_endpoint(key: &'static str, models: &'static [&'static str]) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut piece = [0u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut piece) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&piece[..read]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&request).to_lowercase();
+            let (status, body) = match (head.starts_with("get /v1/models "), head.contains(&format!("authorization: bearer {key}"))) {
+                (true, true) => ("200 OK", serde_json::json!({ "data": models.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>() })),
+                (true, false) => ("401 Unauthorized", serde_json::json!({ "error": { "message": "invalid key" } })),
+                _ => ("404 Not Found", serde_json::json!({ "error": { "message": "no such path" } })),
+            };
+            let body = body.to_string();
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
 }

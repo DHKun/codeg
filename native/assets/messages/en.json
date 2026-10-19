@@ -72,7 +72,8 @@
       "notSignedIn": "Not signed in",
       "providerFirst": "A model provider is in use. To sign in with a ChatGPT account instead, stop using it on the Model providers page first.",
       "open": "Open",
-      "copy": "Copy"
+      "copy": "Copy",
+      "overwrite": "Overwrite with this text"
     },
     "backup": {
       "title": "Backup and restore",

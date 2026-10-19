@@ -72,7 +72,8 @@
       "notSignedIn": "未登录",
       "providerFirst": "现在用的是模型供应商。想改用 ChatGPT 账号，先到「模型供应商」页把它停用。",
       "open": "打开",
-      "copy": "复制"
+      "copy": "复制",
+      "overwrite": "按原文覆盖保存"
     },
     "backup": {
       "title": "备份与恢复",

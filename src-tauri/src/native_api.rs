@@ -571,6 +571,64 @@ pub async fn update_agent_config(
     .await
 }
 
+/// What the native shell's form for Kimi Code sends: the fields of
+/// `commands::acp::KimiCodeConfigUpdate` (`pub(crate)`), one for one.
+/// `mode` is `apikey` (a codeg-managed provider block, and the gate token
+/// `kimi acp` wants seeded), `login` (both taken out, so a real `kimi
+/// login` governs) or `raw` (`raw_config_toml` written whole).
+#[derive(Debug, Clone, Default)]
+pub struct KimiConfig {
+    pub mode: String,
+    pub interface_type: Option<String>,
+    pub auth_type: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub max_context_size: Option<i64>,
+    pub vertex_project: Option<String>,
+    pub vertex_location: Option<String>,
+    pub raw_config_toml: Option<String>,
+    pub reasoning_enabled: Option<bool>,
+    pub always_thinking: Option<bool>,
+    pub support_efforts: Option<Vec<String>>,
+    pub default_effort: Option<String>,
+}
+
+/// `commands::acp::acp_update_kimi_code_config_and_refresh` (`pub(crate)`):
+/// write Kimi Code's config and gate token as the settings page does, and
+/// say how many running Kimi sessions are left on what they were started with.
+pub async fn update_kimi_config(
+    config: KimiConfig,
+    db: &AppDatabase,
+    manager: &crate::acp::manager::ConnectionManager,
+    data_dir: &Path,
+    emitter: &EventEmitter,
+) -> Result<usize, AcpError> {
+    let update = crate::commands::acp::KimiCodeConfigUpdate {
+        mode: config.mode,
+        interface_type: config.interface_type,
+        auth_type: config.auth_type,
+        base_url: config.base_url,
+        api_key: config.api_key,
+        model: config.model,
+        max_context_size: config.max_context_size,
+        vertex_project: config.vertex_project,
+        vertex_location: config.vertex_location,
+        raw_config_toml: config.raw_config_toml,
+        reasoning_enabled: config.reasoning_enabled,
+        always_thinking: config.always_thinking,
+        support_efforts: config.support_efforts,
+        default_effort: config.default_effort,
+    };
+    crate::commands::acp::acp_update_kimi_code_config_and_refresh(update, db, manager, data_dir, emitter).await
+}
+
+/// `commands::acp::acp_fetch_kimi_models_core` (`pub(crate)`): the models an
+/// API key may use at an endpoint, by asking the endpoint (`<base>/models`).
+pub async fn fetch_kimi_models(base_url: &str, api_key: &str) -> Result<Vec<String>, AcpError> {
+    crate::commands::acp::acp_fetch_kimi_models_core(base_url, api_key).await
+}
+
 /// The names an agent's environment carries a model provider's address and
 /// key under, for the agents the native shell binds providers to. They
 /// repeat two rows of `commands::acp::agent_env_keys`, which is private;

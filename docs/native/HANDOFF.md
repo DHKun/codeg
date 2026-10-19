@@ -13,14 +13,15 @@
 ## 当前交接点
 
 - **起点**：分支 `native-rewrite` 上最后一次改本文件的那个提交（`git log -1 --format=%h -- docs/native/HANDOFF.md`）。那时工作区干净，原生端全量测试和 clippy 都是绿的。开工前先用 `git log --oneline` 确认它之后没有别的提交；有的话，先读那些提交和它们写的交接。
-- **上一位做完的**：第 10 组聊天渠道（见 `PROGRESS.md`「阶段 4 已做的」第一段）；调试构建只留行号表（编译缓存曾涨到 368 GB）。
+- **上一位做完的**：6.2 的一大半（见 `PROGRESS.md`「阶段 4 已做的」最上面几段，和下面的交接记录）。之前是第 10 组聊天渠道；调试构建只留行号表（编译缓存曾涨到 368 GB）。
 - **交给你的任务**，按顺序，**做完一项提交一项**：
-  1. **6.2 各智能体专门的配置面板**。通用的「配置管理」（直接改配置文件）和 Codex 的沙箱开关已经有了（`native/src/agent_config.rs`）。要补的是旧版 `src/components/settings/` 里的这些，一个智能体一个提交：
-     - Codex：模型列表编辑器（`codex-model-list-editor.tsx`）、设备码登录（核心 `codex_*_device_code`）。
-     - OpenCode：`opencode-behavior-section`、`opencode-permissions-section`、`opencode-plugins-modal`、`opencode-connect-dialog`（核心 `opencode_*`）。
-     - 依次：`kimi-code-config-panel`、`pi-config-panel`、`deepseek-config-panel` 加 `deepseek-model-list-editor`、`codebuddy-config-panel`、`antigravity-config-panel`（含登录，核心 `acp_antigravity_login_*`）、`cursor-config-panel`、`qoder-config-panel`，Grok 的结构化开关。
-     - 每个面板旁边的 `*.test.tsx` 写着它该有的行为，是很好的验收清单。
-     - **这些面板写的是用户真实的智能体配置文件**（`~/.codex/config.toml` 之类）。读写都要过 `Core::may_touch_agent_files()` 这道门，测试必须在 `Sandbox` 里（见下面「硬规矩」）。
+  1. **6.2 各智能体专门的配置面板，还剩这些**（已做的：Codex 的账号登录、四个开关、供应商的模型列表；CodeBuddy、DeepSeek 的环境变量表单；Grok、Cursor 的结构化表单；Kimi Code 的完整表单——做法都在 `ARCHITECTURE.md`「配置管理」，照着做）：
+     - Pi（`pi-config-panel.tsx`，核心 `acp_update_pi_config_core`、`acp_pi_*_trust_*`、`acp_install_pi_binary_core` 等，都是 `pub(crate)`，要在 `native_api.rs` 加包装）。
+     - Antigravity（`antigravity-config-panel.tsx`，含登录 `acp_antigravity_login_*`：要对外联网，只给程序本身，照 Codex 设备码登录的门做）。
+     - OpenCode：`opencode-behavior-section`、`opencode-permissions-section`、`opencode-plugins-modal`、`opencode-connect-dialog`（核心 `opencode_*`）。注意它的配置文件允许注释，不能整份重写。
+     - Hermes（`config.yaml`）、Cline、DeepSeek 的模型列表（`deepseek-model-list-editor.tsx`）、Cursor 和 Qoder 的登录状态（要运行它们的 CLI：只给程序本身）、Codex 的「自定义接口」方式。
+     - 旧版每个面板旁边的 `*.test.tsx` 写着它该有的行为，是很好的验收清单。
+     - **这些面板写的是用户真实的智能体配置文件**。读写都要过 `Core::may_touch_agent_files()`，测试必须在 `Sandbox` 里；对外的网络请求在测试里用自己起的替身（照 `tests/settings.rs` 末尾的 `kimi_endpoint`）。
   2. 6.2 做完后，做 `PROGRESS.md`「打算的下一步顺序」里 ⑤ 的零碎项：数学公式和 mermaid（1.9）、导出为图片、文件夹拖动排序、分栏拆分、三栏合并编辑器、图片对比和与分支对比、MCP 市场、从 ACP 注册表选智能体（6.3）、用量看板的筛选（13.1）。挑一项做一项。
   3. 画布（第 11 组）最后做。它要设计（自绘画布、在画布里嵌消息列表和终端），动手前先在 `ARCHITECTURE.md` 写清楚做法。
 - **不要做的**：桌宠（用户说先不做）；computer use（暂不做）；服务器模式、内嵌 Web 服务、远程工作区（暂不做）；内嵌浏览器（用户定了走 BrowserSkill）；应用内自动更新（用户定了不做）。
@@ -111,3 +112,4 @@
 | 日期 | 谁 | 提交范围 | 做了什么 |
 |---|---|---|---|
 | 2026-10-14 | Claude Code（Opus 5.5） | 从头到本文件第一次提交 | 第 1 到第 9 组、第 12、13 组的大部分，安装（阶段 5），第 10 组聊天渠道；调试构建只留行号表；写本文件 |
+| 2026-10-19 | Claude Code（Opus 5.5），交接后没人接手，自己接着做 | `e41780ed` 之后 | 6.2 的一大半：Codex 账号登录和开关、Codex 供应商的模型列表、CodeBuddy、DeepSeek、Grok、Cursor、Kimi Code 的表单；`smoke.py` 离屏时拒绝别的显示器 |
