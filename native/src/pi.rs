@@ -17,6 +17,13 @@
 //! directories optionally elsewhere. Checking a command runs it (to ask its
 //! version), so only the program does that.
 //!
+//! Whether the `pi` on the `PATH` is there is asked of it (its version),
+//! and it can be installed into the global npm directory or taken out of it;
+//! what pi says of its models (which reason, at which levels) is asked of it
+//! too. All three run programs of the user's machine, so only the program
+//! does them. The directories pi has been told to trust are listed from its
+//! `trust.json`, and a decision can be taken back.
+//!
 //! The key is the user's own, typed masked, handed to the core, and not
 //! shown again: the form says only that one is saved.
 
@@ -24,7 +31,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use codeg_lib::commands::acp::{PiCommandValidation, PiConfigProjection, PiModelReasoningSpec};
+use codeg_lib::commands::acp::{PiCatalogStatus, PiCommandValidation, PiConfigProjection, PiModelCatalog, PiModelReasoningSpec};
 use codeg_lib::native_api::PiConfig;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -250,6 +257,15 @@ pub struct PiForm {
     agent_dir: Entity<InputState>,
     session_dir: Entity<InputState>,
     checked: Option<Result<PiCommandValidation, String>>,
+    /// Whether the `pi` on the `PATH` is there.
+    binary: Option<Result<PiCommandValidation, String>>,
+    /// It is being looked for, installed or taken out.
+    binary_busy: bool,
+    asking_uninstall: bool,
+    /// The directories pi was told to trust or not.
+    trust: Option<Result<Vec<(String, bool)>, String>>,
+    /// What pi says of its models.
+    models_told: Option<Result<PiModelCatalog, String>>,
     busy: bool,
     said: Option<(SharedString, bool)>,
 }
@@ -289,6 +305,11 @@ impl PiForm {
             agent_dir,
             session_dir,
             checked: None,
+            binary: None,
+            binary_busy: false,
+            asking_uninstall: false,
+            trust: None,
+            models_told: None,
             busy: false,
             said: None,
         }
@@ -323,6 +344,107 @@ impl PiForm {
         self.checked.as_ref()
     }
 
+    pub fn binary(&self) -> Option<&Result<PiCommandValidation, String>> {
+        self.binary.as_ref()
+    }
+
+    pub fn trust(&self) -> Option<&Result<Vec<(String, bool)>, String>> {
+        self.trust.as_ref()
+    }
+
+    pub fn models_told(&self) -> Option<&Result<PiModelCatalog, String>> {
+        self.models_told.as_ref()
+    }
+
+    /// Ask again whether pi is there, what it says of its models, and what it was told to trust.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.binary = None;
+        self.binary_busy = true;
+        self.trust = None;
+        self.models_told = None;
+        let core = self.core.clone();
+        let asked = self.core.spawn(async move { (core.check_pi_command("pi".into()).await, core.pi_trust().await, core.pi_catalog().await) });
+        cx.spawn(async move |this, cx| {
+            let (binary, trust, catalog) = asked.await.unwrap_or_else(|error| (Err(error.to_string()), Err(error.to_string()), Err(error.to_string())));
+            let _ = this.update(cx, |this, cx| {
+                tracing::info!("[native] pi found={} trusted dirs={}", binary.as_ref().is_ok_and(|found| found.found), trust.as_ref().map_or(0, Vec::len));
+                this.binary_busy = false;
+                (this.binary, this.trust, this.models_told) = (Some(binary), Some(trust), Some(catalog));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn ask_uninstall(&mut self, cx: &mut Context<Self>) {
+        self.asking_uninstall = true;
+        cx.notify();
+    }
+
+    pub fn keep_installed(&mut self, cx: &mut Context<Self>) {
+        self.asking_uninstall = false;
+        cx.notify();
+    }
+
+    /// Install pi into the global npm directory, or take it out.
+    pub fn install(&mut self, install: bool, cx: &mut Context<Self>) {
+        if self.binary_busy {
+            return;
+        }
+        self.binary_busy = true;
+        self.asking_uninstall = false;
+        self.said = None;
+        let core = self.core.clone();
+        let done = self.core.spawn(async move { core.install_pi(install).await });
+        cx.spawn(async move |this, cx| {
+            let done = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.binary_busy = false;
+                let (ok, failed) = if install { ("toasts.piBinaryInstalled", "toasts.piBinaryInstallFailed") } else { ("toasts.piBinaryUninstalled", "toasts.piBinaryUninstallFailed") };
+                this.said = Some(match done {
+                    Ok(()) => (this.t(ok), false),
+                    Err(error) => (format!("{}: {error}", this.t(failed)).into(), true),
+                });
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Take back what pi was told about a directory.
+    pub fn revoke(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let core = self.core.clone();
+        let done = self.core.spawn(async move { core.revoke_pi_trust(path).await });
+        cx.spawn(async move |this, cx| {
+            let done = done.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                if let Err(error) = done {
+                    this.said = Some((format!("{}: {error}", this.t("toasts.savePiTrustFailed")).into(), true));
+                }
+                let core = this.core.clone();
+                let read = this.core.spawn(async move { core.pi_trust().await });
+                cx.spawn(async move |this, cx| {
+                    let read = read.await.unwrap_or_else(|error| Err(error.to_string()));
+                    let _ = this.update(cx, |this, cx| {
+                        this.trust = Some(read);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Show what pi's files say, and its environment.
     pub fn set(&mut self, projection: &PiConfigProjection, env: &Env, window: &mut Window, cx: &mut Context<Self>) {
         self.projection = Some(projection.clone());
@@ -338,7 +460,7 @@ impl PiForm {
             input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
         self.checked = None;
-        cx.notify();
+        self.refresh(cx);
     }
 
     /// The provider of one's own of this name, as pi's `models.json` has it.
@@ -549,11 +671,29 @@ impl Render for PiForm {
                 menu
             })
         };
+        // What pi says of the model chosen, where it said anything.
+        let told = match &self.models_told {
+            Some(Ok(catalog)) if catalog.status == PiCatalogStatus::Ok => Some(catalog.models.iter().find(|entry| entry.provider == provider_name && entry.id == model)),
+            _ => None,
+        };
+        let told_levels: Option<Vec<&str>> = told.flatten().map(|entry| if entry.reasoning { levels_from_map(Some(&entry.thinking_level_map)) } else { vec!["off"] });
         // The levels the model can be run at, as far as this form can tell.
         let available: Vec<&str> = match (&custom, self.reasoning.enabled) {
             (Some(_), true) => self.reasoning.levels.iter().filter_map(|level| LEVELS.iter().find(|known| *known == level).copied()).collect(),
             (Some(_), false) => vec!["off"],
             (None, _) => LEVELS.to_vec(),
+        };
+        let level_name = |level: &str| t(&format!("thinking.{level}")).to_string();
+        let catalog_hint: Option<SharedString> = match (&custom, model.is_empty(), told, &told_levels) {
+            (Some(_), _, _, _) | (_, true, _, _) => None,
+            (None, false, None, _) => Some(t("catalogUnavailable")),
+            (None, false, Some(None), _) => Some(t("modelNotListed")),
+            (None, false, Some(Some(_)), Some(levels)) if levels == &vec!["off"] => Some(self.catalog.tf("AcpAgentSettings.pi.modelNoThinking", &[("model", model.as_str().into())]).into()),
+            (None, false, Some(Some(_)), Some(levels)) => {
+                let names = levels.iter().map(|level| level_name(level)).collect::<Vec<_>>().join("、");
+                Some(self.catalog.tf("AcpAgentSettings.pi.modelLevels", &[("model", model.as_str().into()), ("levels", names.into())]).into())
+            }
+            _ => None,
         };
         let level_now = self.level.clone();
         let levels = std::iter::once(None).chain(available.iter().map(|level| Some(*level))).enumerate().map(|(index, level)| {
@@ -571,9 +711,69 @@ impl Render for PiForm {
         let wire = LEVELS.iter().zip(&self.wire).enumerate().filter(|(_, (level, _))| offered.iter().any(|offered| offered == *level)).map(|(index, (level, input))| {
             h_flex().gap_2().items_center().child(div().w_20().text_xs().font_family(mono.clone()).child(*level)).child(div().id(("pi-wire", index)).test_support().w_48().child(Input::new(input).xsmall()))
         });
-        let clamped = match (&self.level, custom.is_none()) {
-            (Some(level), false) => (clamp(level, &available) != *level).then(|| self.catalog.tf("AcpAgentSettings.pi.levelClamped", &[("model", model.as_str().into()), ("level", level.as_str().into()), ("effective", clamp(level, &available).into())])),
+        // A level pi's own model lacks: what pi runs it at instead (it clamps; it does not refuse).
+        let clamped = match (&self.level, &told_levels, custom.is_none()) {
+            (Some(level), Some(levels), true) => {
+                let effective = clamp(level, levels);
+                (effective != *level).then(|| self.catalog.tf("AcpAgentSettings.pi.levelClamped", &[("model", model.as_str().into()), ("level", level_name(level).into()), ("effective", level_name(&effective).into())]))
+            }
             _ => None,
+        };
+        let binary = match (&self.binary, self.binary_busy) {
+            (_, true) => div().text_xs().text_color(muted).child(t("binaryChecking")).into_any_element(),
+            (Some(Ok(found)), false) if found.found => div().id("pi-binary-found").test_support().text_xs().text_color(success).child(SharedString::from(format!(
+                "{}{} {}",
+                t("binaryInstalled"),
+                found.version.as_ref().map(|version| format!(" · {version}")).unwrap_or_default(),
+                found.resolved_path.clone().unwrap_or_default()
+            )))
+            .into_any_element(),
+            (Some(Ok(_)), false) => div().id("pi-binary-missing").test_support().text_xs().text_color(muted).child(t("binaryMissing")).into_any_element(),
+            (Some(Err(why)), false) => div().id("pi-binary-unknown").test_support().text_xs().text_color(muted).child(SharedString::from(why.clone())).into_any_element(),
+            (None, false) => div().into_any_element(),
+        };
+        let found = matches!(&self.binary, Some(Ok(found)) if found.found);
+        let binary_actions = h_flex()
+            .gap_2()
+            .child(div().id("pi-binary-recheck").test_support().child(Button::new("pi-binary-recheck-button").ghost().xsmall().label(t("recheck")).disabled(self.binary_busy).on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))))
+            .when(!found && !self.asking_uninstall, |row| {
+                row.child(div().id("pi-binary-install").test_support().child(
+                    Button::new("pi-binary-install-button").outline().xsmall().label(t(if self.binary_busy { "installing" } else { "installBinary" })).disabled(self.binary_busy).on_click(cx.listener(|this, _, _, cx| this.install(true, cx))),
+                ))
+            })
+            .when(found && !self.asking_uninstall, |row| {
+                row.child(div().id("pi-binary-uninstall").test_support().child(
+                    Button::new("pi-binary-uninstall-button").ghost().xsmall().label(self.t("actions.uninstall")).disabled(self.binary_busy).on_click(cx.listener(|this, _, _, cx| this.ask_uninstall(cx))),
+                ))
+            })
+            .when(self.asking_uninstall, |row| {
+                row.child(div().text_xs().text_color(danger).child(self.t("dialogs.confirmUninstallDescription")))
+                    .child(div().id("pi-binary-uninstall-confirm").test_support().child(
+                        Button::new("pi-binary-uninstall-confirm-button").danger().xsmall().label(self.t("actions.confirmUninstall")).on_click(cx.listener(|this, _, _, cx| this.install(false, cx))),
+                    ))
+                    .child(Button::new("pi-binary-keep-button").ghost().xsmall().label(self.t("actions.cancel")).on_click(cx.listener(|this, _, _, cx| this.keep_installed(cx))))
+            });
+        let trust_rows: Vec<AnyElement> = match &self.trust {
+            None => vec![label(t("projectTrustLoading")).into_any_element()],
+            Some(Err(why)) => vec![div().text_xs().text_color(danger).child(SharedString::from(why.clone())).into_any_element()],
+            Some(Ok(entries)) if entries.is_empty() => vec![label(t("projectTrustEmpty")).into_any_element()],
+            Some(Ok(entries)) => entries
+                .iter()
+                .enumerate()
+                .map(|(index, (path, trusted))| {
+                    let path = path.clone();
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).child(SharedString::from(path.clone())))
+                        .child(div().flex_none().text_color(if *trusted { success } else { muted }).child(t(if *trusted { "projectTrustTrusted" } else { "projectTrustDenied" })))
+                        .child(div().id(("pi-trust-revoke", index)).test_support().child(
+                            Button::new(("pi-trust-revoke-button", index)).ghost().xsmall().label(t("projectTrustRevoke")).disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.revoke(path.clone(), cx))),
+                        ))
+                        .into_any_element()
+                })
+                .collect(),
         };
         let checked = self.checked.as_ref().map(|checked| match checked {
             Ok(found) if found.found => div()
@@ -597,6 +797,7 @@ impl Render for PiForm {
                     .child(div().id("pi-runtime-custom").test_support().child(chip("pi-runtime-custom-button".into(), custom_runtime, t("modeCustom")).on_click(cx.listener(|this, _, _, cx| this.set_custom_runtime(true, cx))))),
             )
             .child(label(t(if custom_runtime { "modeCustomHint" } else { "modeDefaultHint" })))
+            .when(!custom_runtime, |runtime| runtime.child(div().text_xs().font_weight(FontWeight::MEDIUM).child(t("binaryTitle"))).child(label(t("binaryDescription"))).child(binary).child(binary_actions))
             .when(custom_runtime, |runtime| {
                 runtime
                     .child(field("pi-command", t("commandLabel"), &self.command))
@@ -645,12 +846,16 @@ impl Render for PiForm {
             })
             .child(label(t("thinkingLabel")))
             .child(h_flex().gap_1().flex_wrap().children(levels))
+            .children(catalog_hint.map(|hint| div().id("pi-catalog-hint").test_support().text_xs().text_color(muted).child(hint)))
             .children(clamped.map(|clamped| div().text_xs().text_color(warning).child(clamped)))
             .child(h_flex().child(div().id("pi-save").test_support().child(
                 Button::new("pi-save-button").primary().small().label(t("saveConfig")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )))
             .children(self.said.clone().map(|(said, failed)| div().id("pi-said").test_support().text_xs().text_color(if failed { danger } else { success }).child(said)))
             .child(runtime)
+            .child(div().pt_2().text_xs().font_weight(FontWeight::MEDIUM).child(t("projectTrustTitle")))
+            .child(label(t("projectTrustDescription")))
+            .children(trust_rows)
     }
 }
 
@@ -736,12 +941,16 @@ mod tests {
             "runtimeDescription", "modeDefault", "modeDefaultHint", "modeCustom", "modeCustomHint", "commandLabel", "commandHint", "relativeCommandPath", "relativeAgentDir", "commandNotFound", "validate", "advanced",
             "configDirLabel", "sessionDirLabel", "flagsHint", "customIncomplete", "saveRuntime", "providerPlaceholder", "customProvider", "providerIdLabel", "apiProtocolLabel", "baseUrlLabel", "customProviderHint",
             "baseUrlRequired", "configDirSkillsNote", "dirHistoryNote", "reasoningTitle", "reasoningEnableLabel", "reasoningDescription", "levelsLabel", "levelsHint", "levelsEmptyError", "wireValuesTitle", "wireValuesHint",
-            "defaultLevelUnlisted", "levelClamped",
+            "defaultLevelUnlisted", "levelClamped", "binaryTitle", "binaryDescription", "binaryInstalled", "binaryMissing", "binaryChecking", "installBinary", "installing", "recheck", "projectTrustTitle",
+            "projectTrustDescription", "projectTrustLoading", "projectTrustEmpty", "projectTrustTrusted", "projectTrustDenied", "projectTrustRevoke", "modelLevels", "modelNoThinking", "modelNotListed", "catalogUnavailable",
         ] {
             assert!(catalog.has(&format!("AcpAgentSettings.pi.{key}")), "{key}");
         }
-        for key in ["piSaved", "savePiFailed", "piRuntimeSaved", "savePiRuntimeFailed"] {
+        for key in ["piSaved", "savePiFailed", "piRuntimeSaved", "savePiRuntimeFailed", "piBinaryInstalled", "piBinaryInstallFailed", "piBinaryUninstalled", "piBinaryUninstallFailed", "savePiTrustFailed"] {
             assert!(catalog.has(&format!("AcpAgentSettings.toasts.{key}")), "{key}");
+        }
+        for key in ["actions.uninstall", "actions.confirmUninstall", "actions.cancel", "dialogs.confirmUninstallDescription", "grok.optionDefault"] {
+            assert!(catalog.has(&format!("AcpAgentSettings.{key}")), "{key}");
         }
     }
 }

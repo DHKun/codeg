@@ -1370,9 +1370,24 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     // Pi: its provider, model, level and key in its own files; a provider of one's own and what its model reasons at.
     let pi_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".pi/agent");
     let pi_json = |name: &str| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(pi_dir.join(name)).unwrap_or_default()).unwrap_or_default();
+    std::fs::create_dir_all(&pi_dir).unwrap();
+    std::fs::write(pi_dir.join("trust.json"), r#"{"/work/a": true, "/work/b": false, "/work/c": null}"#).unwrap();
     click(cx, ("agent-config", config_at(AgentType::Pi)));
     until(cx, &shell, "Pi's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::Pi) && config.read(cx).config().is_some_and(|config| config.pi.is_some()));
     let pi = config.update(cx, |config, _| config.pi_form());
+    // What pi was told to trust, listed; a decision taken back.
+    until(cx, &shell, "Pi's trust list", |_, cx| pi.read(cx).trust().is_some());
+    assert_eq!(pi.update(cx, |pi, _| pi.trust().cloned()), Some(Ok(vec![("/work/a".to_string(), true), ("/work/b".to_string(), false)])));
+    click(cx, ("pi-trust-revoke", 0));
+    until(cx, &shell, "the decision taken back", |_, cx| pi.read(cx).trust().is_some_and(|trust| trust.as_ref().is_ok_and(|entries| entries.len() == 1)));
+    assert_eq!(pi_json("trust.json").get("/work/a"), None);
+    // Whether pi is there, and what it says of its models, is asked of pi itself: a test runs neither.
+    assert!(pi.update(cx, |pi, _| pi.binary().is_some_and(|binary| binary.as_ref().is_err_and(|why| why.contains("is not installed")))));
+    assert!(pi.update(cx, |pi, _| pi.models_told().is_some_and(|told| told.is_err())));
+    // Nor does it install pi.
+    press(cx, "pi-binary-install");
+    until(cx, &shell, "the install to be refused", |_, cx| pi.read(cx).said().is_some());
+    assert!(pi.update(cx, |pi, _| pi.said()).is_some_and(|(failed, said)| failed && said.starts_with("pi 安装失败")));
     let pi_told = |cx: &mut TestAppContext, what: &str| {
         until(cx, &shell, what, |_, cx| !pi.read(cx).is_busy() && pi.read(cx).said().is_some());
         pi.update(cx, |pi, _| pi.said()).unwrap()

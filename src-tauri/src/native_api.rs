@@ -672,6 +672,29 @@ pub fn validate_pi_command(command: String) -> crate::commands::acp::PiCommandVa
     crate::commands::acp::acp_validate_pi_command_core(command)
 }
 
+/// `commands::acp::acp_pi_list_trust_entries_core` (`pub(crate)`): the
+/// directories pi has been told to trust or not, from its `trust.json`.
+pub async fn pi_trust_entries(db: &AppDatabase) -> Result<Vec<crate::commands::acp::PiTrustEntry>, AcpError> {
+    crate::commands::acp::acp_pi_list_trust_entries_core(db).await
+}
+
+/// `commands::acp::acp_pi_set_project_trust_core` (`pub(crate)`): trust a
+/// directory, refuse it, or with `None` take the decision back.
+pub async fn set_pi_trust(db: &AppDatabase, workspace: String, trusted: Option<bool>) -> Result<(), AcpError> {
+    crate::commands::acp::acp_pi_set_project_trust_core(db, workspace, trusted).await
+}
+
+/// `commands::acp::acp_install_pi_binary_core` and
+/// `acp_uninstall_pi_binary_core` (`pub(crate)`): the pi package installed
+/// into the global npm directory, or taken out of it, reported on the
+/// agents' install channel under `task_id`.
+pub async fn install_pi_binary(install: bool, task_id: String, emitter: &EventEmitter) -> Result<(), AcpError> {
+    match install {
+        true => crate::commands::acp::acp_install_pi_binary_core(task_id, emitter).await,
+        false => crate::commands::acp::acp_uninstall_pi_binary_core(task_id, emitter).await,
+    }
+}
+
 /// The names an agent's environment carries a model provider's address and
 /// key under, for the agents the native shell binds providers to. They
 /// repeat two rows of `commands::acp::agent_env_keys`, which is private;

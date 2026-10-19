@@ -2536,6 +2536,37 @@ impl Core {
         tokio::task::spawn_blocking(move || native_api::validate_pi_command(command)).await.map_err(|error| error.to_string())
     }
 
+    /// The directories pi has been told to trust (`true`) or not, by path.
+    pub async fn pi_trust(&self) -> Result<Vec<(String, bool)>, String> {
+        self.may_touch_agent_files()?;
+        let entries = native_api::pi_trust_entries(&self.state.db).await.map_err(|error| error.to_string())?;
+        Ok(entries.into_iter().map(|entry| (entry.path, entry.trusted)).collect())
+    }
+
+    /// Take back pi's decision about a directory.
+    pub async fn revoke_pi_trust(&self, path: String) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        native_api::set_pi_trust(&self.state.db, path, None).await.map_err(|error| error.to_string())
+    }
+
+    /// Install pi into the global npm directory, or take it out. Only the program does.
+    pub async fn install_pi(&self, install: bool) -> Result<(), String> {
+        if !self.may_use(AgentType::Pi) {
+            return Err(format!("Pi {NO_BUILT_IN_AGENTS}"));
+        }
+        let task = format!("pi-binary-{}", chrono::Utc::now().timestamp_millis());
+        native_api::install_pi_binary(install, task, &self.state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// What pi says of its models: which reason and at which levels. That
+    /// runs pi: only the program does.
+    pub async fn pi_catalog(&self) -> Result<codeg_lib::commands::acp::PiModelCatalog, String> {
+        if !self.may_use(AgentType::Pi) {
+            return Err(format!("Pi {NO_BUILT_IN_AGENTS}"));
+        }
+        Ok(codeg_lib::commands::acp::list_pi_model_catalog_core(&self.state.db, &self.state.data_dir).await)
+    }
+
     /// The models a key may use at an endpoint, asked of the endpoint the
     /// user typed.
     pub async fn kimi_models(&self, address: String, key: String) -> Result<Vec<String>, String> {
