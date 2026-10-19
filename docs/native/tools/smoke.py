@@ -146,6 +146,8 @@ class Offscreen:
 
     DIR = REPO / ".native-work" / "offscreen"
     SOCKET = "wayland-offscreen"
+    #: Set while one is up: nothing is then started on any other display.
+    ACTIVE = False
 
     def __init__(self, width: int = 1600, height: int = 1000, scale: float = 1.25):
         shutil.rmtree(self.DIR, ignore_errors=True)
@@ -178,8 +180,10 @@ class Offscreen:
         os.environ.pop("DISPLAY", None)
         os.environ.update(XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY=self.SOCKET,
                           DBUS_SESSION_BUS_ADDRESS=bus_file.read_text())
+        Offscreen.ACTIVE = True
 
     def stop(self) -> None:
+        Offscreen.ACTIVE = False
         for sig in (signal.SIGTERM, signal.SIGKILL):
             if not sh(["pgrep", "-s", str(self.proc.pid)]).split():
                 break
@@ -201,6 +205,12 @@ class Run:
     def __init__(self, tag: str, args: list[str] | None = None, env: dict | None = None, seconds: float = 20,
                  data: Path = DATA, binary: Path = BINARY):
         RAW.mkdir(parents=True, exist_ok=True)
+        # An environment taken before the off-screen compositor came up still
+        # names the real desktop: the window would open there, in front of
+        # whoever is using it. Refused rather than started.
+        given = env or dict(os.environ)
+        if Offscreen.ACTIVE and (given.get("WAYLAND_DISPLAY") != Offscreen.SOCKET or given.get("DISPLAY")):
+            raise RuntimeError(f"{tag}: the environment names another display than the off-screen one")
         self.log_path = RAW / f"{tag}.log"
         self.log = open(self.log_path, "wb")
         self.data = data
