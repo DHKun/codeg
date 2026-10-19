@@ -781,13 +781,20 @@ pub async fn unbind_model_provider(
         // Codex keeps a provider in two files of its own, neither of them
         // JSON to merge a patch into: both are read, the provider is taken
         // out of each, and they are written back with the model catalog the
-        // provider had generated forgotten.
+        // provider had generated forgotten. The root `model` binding wrote
+        // is the provider's default, worked out as binding works it out
+        // (`default_slug_for_env`): a provider for Codex stores a list of
+        // models, of which a bare name is the older form.
         let provider_model = match stored.model_provider_id {
             Some(id) => crate::db::service::model_provider_service::get_by_id(&db.conn, id)
                 .await
                 .ok()
                 .flatten()
-                .and_then(|provider| provider.model),
+                .and_then(|provider| provider.model)
+                .and_then(|model| {
+                    let models = crate::acp::codex_model_catalog::parse_model_config(Some(&model));
+                    crate::acp::codex_model_catalog::default_slug_for_env(&models)
+                }),
             None => None,
         };
         let (auth, config) = codex_files(db).await?;

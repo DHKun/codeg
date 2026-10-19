@@ -53,7 +53,7 @@
       "bound": "{agent} 已改用「{name}」",
       "unbound": "{agent} 已不再使用模型供应商",
       "codexLater": "启用时核心会重写 ~/.codex/config.toml：内容都在，但注释和排版会被重排。",
-      "listed": "{count} 个自定义模型（旧版里编辑的结构化列表，这里原样保留）"
+      "codexModels": "{customs} 个自定义模型，去掉了 {removed} 个官方模型"
     },
     "forge": {
       "taskMade": "已创建待办任务：到看板里点「开始」，智能体才会动手。",

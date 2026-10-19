@@ -638,23 +638,59 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     // The key does not come back: what is listed is its two ends.
     assert!(gateway.key_masked.starts_with("sk-t") && gateway.key_masked.ends_with("6789") && !gateway.key_masked.contains("secret"), "{}", gateway.key_masked);
 
-    // One for Gemini and one for Codex: each asks for one model by name. The list can be narrowed to an agent's.
-    for (agent, name, model) in [(2, "Gemini 网关", "gemini-3-pro"), (1, "Codex 网关", "gpt-6-luna")] {
-        press(cx, "providers-new");
-        click(cx, ("provider-agent", agent));
-        type_into(cx, "provider-name", name);
-        type_into(cx, "provider-address", "https://other.example/v1");
-        type_into(cx, "provider-key", "another-key-000000");
-        type_into(cx, "provider-model", model);
-        press(cx, "provider-save");
-        until(cx, &shell, "another provider", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers().iter().any(|provider| provider.name == name));
-    }
+    // One for Gemini, which asks for one model by name.
+    press(cx, "providers-new");
+    click(cx, ("provider-agent", 2));
+    type_into(cx, "provider-name", "Gemini 网关");
+    type_into(cx, "provider-address", "https://other.example/v1");
+    type_into(cx, "provider-key", "another-key-000000");
+    type_into(cx, "provider-model", "gemini-3-pro");
+    press(cx, "provider-save");
+    until(cx, &shell, "Gemini's provider", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers().iter().any(|provider| provider.name == "Gemini 网关"));
+    // And one for Codex, which offers a list: Codex's own models (those the application comes knowing,
+    // here: nothing has asked the installed Codex), less one taken out, and one of the user's making.
+    press(cx, "providers-new");
+    click(cx, ("provider-agent", 1));
+    let codex_models = providers.update(cx, |providers, _| providers.codex_editor());
+    until(cx, &shell, "Codex's own models", |_, cx| codex_models.read(cx).is_loaded() && !codex_models.read(cx).models().is_empty());
+    let officials = codex_models.update(cx, |editor, _| codeg_native::codex_models::officials(editor.models()));
+    assert!(officials.len() >= 2, "{officials:?}");
+    type_into(cx, "provider-name", "Codex 网关");
+    type_into(cx, "provider-address", "https://other.example/v1");
+    type_into(cx, "provider-key", "another-key-000000");
+    click(cx, ("codex-official-remove", 1));
+    press(cx, "codex-custom-add-compat");
+    type_at(cx, ("codex-custom-slug", 0), "gpt-6-luna");
+    type_at(cx, ("codex-custom-name", 0), "Luna");
+    type_at(cx, ("codex-custom-context", 0), "200000");
+    // The first of the user's models is the default without being chosen: nothing is stored for it.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("codex-custom-default", 0usize)).is_none() && window.try_find(("codex-official-default", 0usize)).is_some());
+    })
+    .unwrap();
+    // Asking the installed Codex again runs it: only the program does.
+    press(cx, "codex-models-refresh");
+    until(cx, &shell, "the refusal to run Codex", |_, cx| codex_models.read(cx).is_loaded() && codex_models.read(cx).failure().is_some());
+    press(cx, "provider-save");
+    until(cx, &shell, "Codex's provider", |_, cx| providers.read(cx).is_settled() && providers.read(cx).providers().iter().any(|provider| provider.name == "Codex 网关"));
     let all = stored_providers(cx);
     assert_eq!(all.iter().map(|provider| (provider.name.as_str(), provider.agent, provider.models.clone())).collect::<Vec<_>>(), [
         ("网关", AgentType::ClaudeCode, gateway.models.clone()),
         ("Gemini 网关", AgentType::Gemini, ProviderModels::Plain("gemini-3-pro".into())),
-        ("Codex 网关", AgentType::Codex, ProviderModels::Plain("gpt-6-luna".into())),
+        ("Codex 网关", AgentType::Codex, ProviderModels::Codex { customs: 1, removed: 1, default: None }),
     ]);
+    // Stored in the web front end's form: the model of the user's making speaks plain OpenAI Responses.
+    let stored: serde_json::Value = serde_json::from_str(all[2].stored.as_deref().unwrap()).unwrap();
+    assert_eq!((stored["customs"][0]["slug"].as_str(), stored["customs"][0]["displayName"].as_str(), stored["customs"][0]["contextWindow"].as_u64()), (Some("gpt-6-luna"), Some("Luna"), Some(200000)));
+    assert_eq!((stored["excludedOfficials"][0].as_str(), stored.get("default")), (Some(officials[1].slug.as_str()), None));
+    let base = codex_models.update(cx, |editor, _| editor.models().iter().find(|model| model["slug"] == stored["customs"][0]["base"]).cloned()).unwrap();
+    assert!(codeg_native::codex_models::is_compat(stored["customs"][0]["overrides"].as_object().unwrap_or(&serde_json::Map::new()), &base));
+    // Opened again, the list is what was stored.
+    click(cx, ("provider-edit", 2));
+    until(cx, &shell, "the list in the form", |_, cx| codex_models.read(cx).is_loaded());
+    assert_eq!(codex_models.update(cx, |editor, cx| editor.stored(cx)), all[2].stored.clone());
+    press(cx, "provider-cancel");
     let codex_provider = all[2].id;
     click(cx, ("providers-filter", 2));
     assert_eq!(providers.update(cx, |providers, _| providers.listed().iter().map(|provider| provider.id).collect::<Vec<_>>()), [codex_provider]);

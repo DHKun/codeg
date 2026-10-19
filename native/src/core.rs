@@ -3091,6 +3091,7 @@ impl Core {
                 Some(Provider {
                     bound: settings.get(&agent).is_some_and(|setting| setting.model_provider_id == Some(provider.id)),
                     models: crate::providers::models_of(agent, provider.model.as_deref()),
+                    stored: provider.model,
                     id: provider.id,
                     name: provider.name,
                     address: provider.api_url,
@@ -3099,6 +3100,20 @@ impl Core {
                 })
             })
             .collect())
+    }
+
+    /// Codex's catalog of models: what the installed Codex printed when it
+    /// was last asked (kept under the application's home), else the list the
+    /// application comes with. With `again`, the installed Codex is run and
+    /// asked; only the program runs it.
+    pub async fn codex_models(&self, again: bool) -> Result<Vec<serde_json::Value>, String> {
+        if again {
+            if !self.may_use(AgentType::Codex) {
+                return Err(format!("Codex {NO_BUILT_IN_AGENTS}"));
+            }
+            return Ok(codeg_lib::acp::codex_catalog_source::runtime_catalog(true).await);
+        }
+        tokio::task::spawn_blocking(codeg_lib::acp::codex_catalog_source::cached_or_bundled_snapshot).await.map_err(|error| error.to_string())
     }
 
     /// Store a new model provider. Returns its id.

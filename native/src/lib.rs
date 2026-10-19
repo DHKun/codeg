@@ -15,6 +15,7 @@ pub mod backup;
 pub mod browser;
 pub mod changes;
 pub mod channels;
+pub mod codex_models;
 pub mod compaction;
 pub mod conversation;
 pub mod core;

@@ -15,7 +15,9 @@
 //! For Codex the provider goes into `~/.codex/config.toml` (a
 //! `model_provider` named `codeg`, with its table) and its key into
 //! `auth.json`; the core rewrites the first of them whole, which loses its
-//! comments, and that is said on the row before it is switched on.
+//! comments, and that is said on the row before it is switched on. What a
+//! provider for Codex offers of models is a list (`codex_models.rs`): Codex's
+//! own, less those taken out, and models of the user's making.
 //!
 //! A key is typed into a masked box and handed to the core. It never comes
 //! back: what is listed carries its masked form, and nothing here logs it.
@@ -30,6 +32,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Se
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::codex_models::CodexModelsEditor;
 use crate::core::Core;
 use crate::i18n::Catalog;
 
@@ -58,9 +61,10 @@ pub enum Models {
     Claude(Vec<(String, String)>),
     /// One model, by its name. Empty when none is given.
     Plain(String),
-    /// Codex, as the web front end's editor stores it: a list of this many
-    /// models of the user's making. Shown, and left as it is.
-    Listed(usize),
+    /// Codex's: how many models of the user's making, how many of Codex's
+    /// own are taken out, and the default where one is chosen. (The whole
+    /// list is in the provider's stored text, for the editor.)
+    Codex { customs: usize, removed: usize, default: Option<String> },
 }
 
 /// A provider as it is listed. The key is not here.
@@ -72,6 +76,8 @@ pub struct Provider {
     pub key_masked: String,
     pub agent: AgentType,
     pub models: Models,
+    /// What the provider stores of models, as it stores it.
+    pub stored: Option<String>,
     /// The agent it is for is bound to it.
     pub bound: bool,
 }
@@ -93,9 +99,10 @@ pub fn models_of(agent: AgentType, stored: Option<&str>) -> Models {
             let given = |key: &str| object.as_ref()?.get(key)?.as_str().map(str::trim).filter(|model| !model.is_empty()).map(str::to_string);
             Models::Claude(CLAUDE_MODELS.iter().filter_map(|(key, _)| Some((key.to_string(), given(key)?))).collect())
         }
-        AgentType::Codex if object.is_some() => {
-            let listed = object.as_ref().and_then(|object| object.get("customs").or_else(|| object.get("models"))).and_then(|list| list.as_array());
-            Models::Listed(listed.map_or(0, Vec::len))
+        // Read as the core reads it: a bare name, as an older form stored it, is one model of the user's.
+        AgentType::Codex => {
+            let config = codeg_lib::acp::codex_model_catalog::parse_model_config(Some(stored));
+            Models::Codex { customs: config.customs.len(), removed: config.excluded_officials.len(), default: config.default }
         }
         _ => Models::Plain(stored.to_string()),
     }
@@ -119,7 +126,7 @@ pub fn summary(models: &Models) -> Option<String> {
         Models::Claude(given) => Some(given.iter().map(|(key, model)| format!("{key}: {model}")).collect::<Vec<_>>().join(" · ")),
         Models::Plain(model) if model.is_empty() => None,
         Models::Plain(model) => Some(model.clone()),
-        Models::Listed(_) => None,
+        Models::Codex { .. } => None,
     }
 }
 
@@ -148,6 +155,8 @@ pub struct ProvidersView {
     model: Entity<InputState>,
     /// Claude Code's, one for each of [`CLAUDE_MODELS`].
     claude: Vec<Entity<InputState>>,
+    /// Codex's list of models.
+    codex: Entity<CodexModelsEditor>,
     /// The provider that asks whether it is really to be removed.
     removing: Option<i32>,
     busy: bool,
@@ -165,6 +174,7 @@ impl ProvidersView {
         let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(t("apiKeyPlaceholder")));
         let model = cx.new(|cx| InputState::new(window, cx));
         let claude = CLAUDE_MODELS.iter().map(|_| cx.new(|cx| InputState::new(window, cx))).collect();
+        let codex = cx.new(|_| CodexModelsEditor::new(core.clone(), catalog.clone()));
         Self {
             core,
             catalog,
@@ -178,6 +188,7 @@ impl ProvidersView {
             key,
             model,
             claude,
+            codex,
             removing: None,
             busy: false,
             said: None,
@@ -186,8 +197,14 @@ impl ProvidersView {
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
+        self.codex.update(cx, |editor, cx| editor.set_catalog(catalog.clone(), cx));
         self.catalog = catalog;
         cx.notify();
+    }
+
+    /// The editor of Codex's models, in the form.
+    pub fn codex_editor(&self) -> Entity<CodexModelsEditor> {
+        self.codex.clone()
     }
 
     pub fn is_settled(&self) -> bool {
@@ -260,7 +277,8 @@ impl ProvidersView {
         cx.notify();
     }
 
-    fn fill(&mut self, name: &str, address: &str, models: &Models, window: &mut Window, cx: &mut Context<Self>) {
+    fn fill(&mut self, name: &str, address: &str, models: &Models, stored: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.codex.update(cx, |editor, cx| editor.set(stored, window, cx));
         let mut set = |input: &Entity<InputState>, value: String| input.update(cx, |state, cx| state.set_value(value, window, cx));
         set(&self.name, name.to_string());
         set(&self.address, address.to_string());
@@ -278,7 +296,7 @@ impl ProvidersView {
     /// Start a new provider: for the agent the list is narrowed to, or the first.
     pub fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let agent = self.filter.unwrap_or(AGENTS[0]);
-        self.fill("", "", &Models::Plain(String::new()), window, cx);
+        self.fill("", "", &Models::Plain(String::new()), None, window, cx);
         self.form = Some(Form::New(agent));
         self.removing = None;
         self.said = None;
@@ -296,7 +314,7 @@ impl ProvidersView {
     /// Change a stored provider.
     pub fn edit(&mut self, id: i32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(provider) = self.providers.iter().find(|provider| provider.id == id).cloned() else { return };
-        self.fill(&provider.name, &provider.address, &provider.models, window, cx);
+        self.fill(&provider.name, &provider.address, &provider.models, provider.stored.as_deref(), window, cx);
         self.form = Some(Form::Edit(id));
         self.removing = None;
         self.said = None;
@@ -309,17 +327,17 @@ impl ProvidersView {
         cx.notify();
     }
 
-    /// The agent the form's provider is for, and with a stored one, its models as they are.
-    fn form_agent(&self) -> Option<(AgentType, Option<&Models>)> {
+    /// The agent the form's provider is for.
+    fn form_agent(&self) -> Option<AgentType> {
         match self.form? {
-            Form::New(agent) => Some((agent, None)),
-            Form::Edit(id) => self.providers.iter().find(|provider| provider.id == id).map(|provider| (provider.agent, Some(&provider.models))),
+            Form::New(agent) => Some(agent),
+            Form::Edit(id) => self.providers.iter().find(|provider| provider.id == id).map(|provider| provider.agent),
         }
     }
 
     /// Store what the form holds.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        let (Some(form), Some((agent, stored)), false) = (self.form, self.form_agent(), self.busy) else { return };
+        let (Some(form), Some(agent), false) = (self.form, self.form_agent(), self.busy) else { return };
         let t = |key: &str| self.catalog.t(&format!("ModelProviderSettings.{key}"));
         let typed = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let (name, address, key) = (typed(&self.name), typed(&self.address), typed(&self.key));
@@ -334,10 +352,10 @@ impl ProvidersView {
             cx.notify();
             return;
         }
-        // A list made elsewhere is not something this form can write: left as it is.
-        let models = match (agent, stored) {
-            (_, Some(Models::Listed(_))) => None,
-            (AgentType::ClaudeCode, _) => Some(claude_models(&CLAUDE_MODELS.iter().zip(&self.claude).map(|((key, _), input)| (*key, typed(input))).collect::<Vec<_>>())),
+        let models = match agent {
+            AgentType::ClaudeCode => Some(claude_models(&CLAUDE_MODELS.iter().zip(&self.claude).map(|((key, _), input)| (*key, typed(input))).collect::<Vec<_>>())),
+            // Nothing that differs from Codex's own catalog is nothing stored.
+            AgentType::Codex => Some(self.codex.read(cx).stored(cx).unwrap_or_default()),
             _ => Some(typed(&self.model)),
         };
         self.busy = true;
@@ -455,7 +473,7 @@ impl ProvidersView {
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("ModelProviderSettings.{key}")).into() };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let (agent, stored) = self.form_agent().unwrap_or((AGENTS[0], None));
+        let agent = self.form_agent().unwrap_or(AGENTS[0]);
         let label = |text: SharedString| div().flex_none().w_40().text_xs().text_color(muted).child(text);
         let row = |id: &'static str, text: SharedString, input: &Entity<InputState>| {
             h_flex().gap_2().items_center().child(label(text)).child(div().id(id).test_support().flex_1().child(Input::new(input).small()))
@@ -475,11 +493,9 @@ impl ProvidersView {
                     .on_click(cx.listener(move |this, _, _, cx| this.choose_agent(choice, cx))),
             )
         });
-        let models = match (agent, stored) {
-            (_, Some(Models::Listed(count))) => v_flex().child(
-                h_flex().gap_2().items_center().child(label(t("model"))).child(div().flex_1().text_xs().text_color(muted).child(self.catalog.tf("Native.providers.listed", &[("count", (*count).into())]))),
-            ),
-            (AgentType::ClaudeCode, _) => v_flex()
+        let models = match agent {
+            AgentType::Codex => v_flex().gap_1().child(label(t("model"))).child(div().id("provider-codex-models").test_support().child(self.codex.clone())),
+            AgentType::ClaudeCode => v_flex()
                 .gap_2()
                 .children(CLAUDE_MODELS.iter().zip(&self.claude).enumerate().map(|(index, ((_, name), input))| {
                     h_flex().gap_2().items_center().child(label(t(name))).child(div().id(("provider-claude", index)).test_support().flex_1().child(Input::new(input).small()))
@@ -522,7 +538,10 @@ impl ProvidersView {
         let mono = theme.mono_font_family.clone();
         let id = provider.id;
         let models: Option<SharedString> = match &provider.models {
-            Models::Listed(count) => Some(self.catalog.tf("Native.providers.listed", &[("count", (*count).into())]).into()),
+            Models::Codex { customs, removed, default } => {
+                let counts = self.catalog.tf("Native.providers.codexModels", &[("customs", (*customs).into()), ("removed", (*removed).into())]);
+                Some(default.as_ref().map_or(counts.clone(), |default| format!("{default} · {counts}")).into())
+            }
             models => summary(models).map(SharedString::from),
         };
         let binds = codeg_lib::native_api::binds_model_providers(provider.agent);
@@ -641,11 +660,13 @@ mod tests {
         }
         // The others: a name. Codex may hold a list made by the other front end's editor.
         assert_eq!(models_of(AgentType::Gemini, Some(" gemini-3-pro ")), Models::Plain("gemini-3-pro".into()));
-        assert_eq!(models_of(AgentType::Codex, Some("gpt-6-luna")), Models::Plain("gpt-6-luna".into()));
-        assert_eq!(models_of(AgentType::Codex, None), Models::Plain(String::new()));
-        assert_eq!(models_of(AgentType::Codex, Some(r#"{"customs":[{"slug":"a","base":"b"},{"slug":"c","base":"b"}],"excludedOfficials":[]}"#)), Models::Listed(2));
-        assert_eq!(models_of(AgentType::Codex, Some(r#"{"models":[{"slug":"a","base":"b"}]}"#)), Models::Listed(1));
-        assert_eq!(models_of(AgentType::Codex, Some("{}")), Models::Listed(0));
+        // Codex's is a list, read as the core reads it: a bare name is one model of the user's, and the default.
+        let codex = |customs, removed, default: Option<&str>| Models::Codex { customs, removed, default: default.map(str::to_string) };
+        assert_eq!(models_of(AgentType::Codex, Some("gpt-6-luna")), codex(1, 0, Some("gpt-6-luna")));
+        assert_eq!(models_of(AgentType::Codex, None), codex(0, 0, None));
+        assert_eq!(models_of(AgentType::Codex, Some(r#"{"customs":[{"slug":"a","base":"b"},{"slug":"c","base":"b"}],"excludedOfficials":["x"]}"#)), codex(2, 1, None));
+        assert_eq!(models_of(AgentType::Codex, Some(r#"{"models":[{"slug":"a","base":"b"}]}"#)), codex(1, 0, None));
+        assert_eq!(models_of(AgentType::Codex, Some("{}")), codex(0, 0, None));
     }
 
     #[test]
@@ -668,7 +689,7 @@ mod tests {
         for (_, label) in CLAUDE_MODELS {
             assert!(catalog.has(&format!("ModelProviderSettings.{label}")), "{label}");
         }
-        for key in ["note", "use", "inUse", "useHint", "stopUsing", "bound", "unbound", "codexLater", "listed"] {
+        for key in ["note", "use", "inUse", "useHint", "stopUsing", "bound", "unbound", "codexLater", "codexModels"] {
             assert!(catalog.has(&format!("Native.providers.{key}")), "{key}");
         }
         let bound: Vec<bool> = AGENTS.into_iter().map(codeg_lib::native_api::binds_model_providers).collect();

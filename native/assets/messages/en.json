@@ -53,7 +53,7 @@
       "bound": "{agent} now uses \"{name}\"",
       "unbound": "{agent} no longer uses a model provider",
       "codexLater": "Switching it on has the core rewrite ~/.codex/config.toml: nothing is lost, but comments and layout are reflowed.",
-      "listed": "{count} custom models (a structured list made in the other version; left as it is)"
+      "codexModels": "{customs} models of your own, {removed} official ones taken out"
     },
     "forge": {
       "taskMade": "The task is on the board: it is worked on once it is started there.",
