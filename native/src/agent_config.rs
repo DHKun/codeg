@@ -47,6 +47,7 @@ use gpui_kit::*;
 
 use crate::agent_forms::{CursorForm, GrokForm, RunInTerminal, Saved};
 use crate::cline::ClineForm;
+use crate::deepseek_models::{DeepSeekModels, LAUNCH_MODEL_ENV};
 use crate::hermes::HermesForm;
 use crate::kimi::KimiForm;
 use crate::openclaw::OpenClawForm;
@@ -125,6 +126,8 @@ pub struct AgentConfig {
     pub hermes: Option<(crate::hermes::Projection, String)>,
     /// For Cline: what its store has, for the provider it uses and the others.
     pub cline: Option<crate::cline::Stored>,
+    /// For DeepSeek: its list of models, as the core reads it.
+    pub deepseek: Option<codeg_lib::commands::deepseek_settings::DeepSeekModelCatalog>,
 }
 
 /// How Codex signs in, as its files and the settings say.
@@ -382,6 +385,7 @@ pub struct AgentConfigView {
     hermes: Entity<HermesForm>,
     cline: Entity<ClineForm>,
     openclaw: Entity<OpenClawForm>,
+    deepseek: Entity<DeepSeekModels>,
     /// Codex being signed in to a ChatGPT account.
     login: Option<Login>,
     /// Each sign-in begun, so that one given up asks no more.
@@ -414,7 +418,9 @@ impl AgentConfigView {
         cx.subscribe(&cline, |_, _, RunInTerminal(command): &RunInTerminal, cx| cx.emit(RunInTerminal(command.clone()))).detach();
         let openclaw = cx.new(|cx| OpenClawForm::new(core.clone(), catalog.clone(), window, cx));
         cx.subscribe(&openclaw, |this, _, _: &Saved, cx| this.reload(cx)).detach();
-        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, grok, cursor, kimi, pi, antigravity, hermes, cline, openclaw, login: None, logins: 0 }
+        let deepseek = cx.new(|_| DeepSeekModels::new(core.clone(), catalog.clone()));
+        cx.subscribe(&deepseek, |this, _, _: &Saved, cx| this.reload(cx)).detach();
+        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, grok, cursor, kimi, pi, antigravity, hermes, cline, openclaw, deepseek, login: None, logins: 0 }
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
@@ -426,6 +432,7 @@ impl AgentConfigView {
         self.hermes.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.cline.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.openclaw.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
+        self.deepseek.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.catalog = catalog;
         cx.notify();
     }
@@ -468,6 +475,11 @@ impl AgentConfigView {
     /// OpenClaw's form.
     pub fn openclaw_form(&self) -> Entity<OpenClawForm> {
         self.openclaw.clone()
+    }
+
+    /// DeepSeek's list of models.
+    pub fn deepseek_models(&self) -> Entity<DeepSeekModels> {
+        self.deepseek.clone()
     }
 
     /// The agents there are to choose from have changed.
@@ -563,6 +575,10 @@ impl AgentConfigView {
                             }
                             if let Some(stored) = &config.cline {
                                 this.cline.update(cx, |form, cx| form.set(stored, window, cx));
+                            }
+                            if let Some(read) = &config.deepseek {
+                                let launch = config.env.as_ref().and_then(|env| env.get(LAUNCH_MODEL_ENV)).map(String::as_str);
+                                this.deepseek.update(cx, |form, cx| form.set(read, launch, window, cx));
                             }
                             if let (AgentType::OpenClaw, Some(env)) = (agent, &config.env) {
                                 this.openclaw.update(cx, |form, cx| form.set(env, &config.text, window, cx));
@@ -1028,6 +1044,8 @@ impl Render for AgentConfigView {
             (Some(AgentType::Hermes), Some(config)) if config.hermes.is_some() => Some(self.hermes.clone().into_any_element()),
             (Some(AgentType::Cline), Some(config)) if config.cline.is_some() => Some(self.cline.clone().into_any_element()),
             (Some(AgentType::OpenClaw), Some(config)) if config.env.is_some() => Some(self.openclaw.clone().into_any_element()),
+            // DeepSeek's list of models, under its form.
+            (Some(AgentType::DeepSeek), Some(config)) if config.deepseek.is_some() => Some(self.deepseek.clone().into_any_element()),
             _ => None,
         };
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.{key}")).into() };

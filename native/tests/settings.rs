@@ -1231,6 +1231,66 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert_eq!(config_told(cx, "DeepSeek's key and endpoint"), (false, "配置已保存".to_string()));
     let env = env_of(AgentType::DeepSeek);
     assert_eq!((env.get("DEEPSEEK_BASE_URL").map(String::as_str), env.get("DEEPSEEK_API_KEY").map(String::as_str), env.get("DEEPSEEK_ACP_PROVIDER")), (Some("https://gw.example/v1"), Some("ds-key-000"), None));
+    // Its list of models: the agent's own while none is stored, pinned with one more, refused when wrong, and the agent's own again.
+    let dsh = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".dsh/settings.yaml");
+    std::fs::create_dir_all(dsh.parent().unwrap()).unwrap();
+    std::fs::write(&dsh, "# the harness's own\nllm-deepseek:\n  baseURL: https://gw.example/v1\n").unwrap();
+    let models = config.update(cx, |config, _| config.deepseek_models());
+    config.update(cx, |config, cx| config.reload(cx));
+    until(cx, &shell, "DeepSeek's list of models", |_, cx| config.read(cx).is_settled() && models.read(cx).read().is_some_and(|read| read.exists));
+    let models_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !models.read(cx).is_busy() && models.read(cx).said().is_some() && config.read(cx).is_settled());
+        models.update(cx, |models, _| models.said()).unwrap()
+    };
+    let can_save = |cx: &mut TestAppContext| models.update(cx, |models, cx| models.can_save(cx));
+    let own = models.update(cx, |models, _| models.read().unwrap().models.len());
+    assert!(own >= 1 && models.update(cx, |models, _| !models.read().unwrap().configured));
+    assert!(can_save(cx), "the agent's own list can be pinned");
+    // A row with no id: said, and nothing to save.
+    press(cx, "deepseek-model-add");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("deepseek-models-issue").is_some());
+    })
+    .unwrap();
+    assert!(!can_save(cx));
+    type_at(cx, ("deepseek-model-id", own), "my-model");
+    type_at(cx, ("deepseek-model-name", own), "My model");
+    type_at(cx, ("deepseek-model-context", own), "128000");
+    // Images on, with a limit of nought: refused.
+    click(cx, ("deepseek-model-more", own));
+    click(cx, ("deepseek-model-images", own));
+    type_at(cx, ("deepseek-model-bytes", own), "0");
+    assert!(!can_save(cx));
+    type_at(cx, ("deepseek-model-bytes", own), "2097152");
+    assert!(can_save(cx));
+    press(cx, "deepseek-models-save");
+    assert_eq!(models_told(cx, "DeepSeek's list saved"), (false, "模型列表已保存".to_string()));
+    let yaml = std::fs::read_to_string(&dsh).unwrap();
+    assert!(yaml.contains("# the harness's own") && yaml.contains("baseURL: https://gw.example/v1") && yaml.contains("my-model") && yaml.contains("2097152"), "{yaml}");
+    let read = models.update(cx, |models, _| models.read().cloned().unwrap());
+    assert!(read.configured && read.invalid.is_none() && read.models.len() == own + 1);
+    assert_eq!(read.models[own].input_modalities.as_deref(), Some(&["text".to_string(), "image".to_string()][..]));
+    // Read again it is as stored: nothing to save; two of one id: said.
+    assert!(!can_save(cx));
+    type_at(cx, ("deepseek-model-id", own), "deepseek-flash");
+    assert!(!can_save(cx));
+    // Only one model, not the one sessions start on: both said.
+    type_at(cx, ("deepseek-model-id", own), "my-model");
+    for _ in 0..own {
+        click(cx, ("deepseek-model-remove", 0));
+    }
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("deepseek-models-launch-missing").is_some() && window.try_find("deepseek-models-issue").is_none());
+    })
+    .unwrap();
+    // The agent's own again: the key taken out, the rest of the document kept.
+    press(cx, "deepseek-models-restore");
+    assert_eq!(models_told(cx, "DeepSeek's own list again"), (false, "已改用代理内置模型列表".to_string()));
+    let yaml = std::fs::read_to_string(&dsh).unwrap();
+    assert!(!yaml.contains("my-model") && yaml.contains("# the harness's own") && yaml.contains("baseURL"), "{yaml}");
+    assert!(models.update(cx, |models, _| !models.read().unwrap().configured && models.read().unwrap().models.len() == own));
     click(cx, ("agent-config", config_at(AgentType::DeepSeek)));
 
     // Grok: its settings merged into its own file, its key and how it signs in in its environment.

@@ -25,6 +25,7 @@ pub mod conversation;
 pub mod core;
 pub mod credentials;
 pub mod custom;
+pub mod deepseek_models;
 pub mod details;
 pub mod diff;
 pub mod files;

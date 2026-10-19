@@ -15,9 +15,9 @@
 - **起点**：分支 `native-rewrite` 上最后一次改本文件的那个提交（`git log -1 --format=%h -- docs/native/HANDOFF.md`）。那时工作区干净，原生端全量测试和 clippy 都是绿的。开工前先用 `git log --oneline` 确认它之后没有别的提交；有的话，先读那些提交和它们写的交接。
 - **上一位做完的**：6.2 的一大半（见 `PROGRESS.md`「阶段 4 已做的」最上面几段，和下面的交接记录）。之前是第 10 组聊天渠道；调试构建只留行号表（编译缓存曾涨到 368 GB）。
 - **交给你的任务**，按顺序，**做完一项提交一项**：
-  1. **6.2 各智能体专门的配置面板，还剩这些**（已做的：Codex 的账号登录、四个开关、供应商的模型列表；CodeBuddy、DeepSeek 的环境变量表单；Grok、Cursor 的结构化表单；Kimi Code、Pi、Antigravity、Hermes、Cline、OpenClaw 的表单——做法都在 `ARCHITECTURE.md`「配置管理」，照着做）：
+  1. **6.2 各智能体专门的配置面板，还剩这些**（已做的：Codex 的账号登录、四个开关、供应商的模型列表；CodeBuddy、DeepSeek 的环境变量表单；Grok、Cursor 的结构化表单；Kimi Code、Pi、Antigravity、Hermes、Cline、OpenClaw 的表单；DeepSeek 的模型列表——做法都在 `ARCHITECTURE.md`「配置管理」，照着做）：
      - OpenCode：`opencode-behavior-section`、`opencode-permissions-section`、`opencode-plugins-modal`、`opencode-connect-dialog`（核心 `opencode_*`）。注意它的配置文件允许注释，不能整份重写。
-     - DeepSeek 的模型列表（`deepseek-model-list-editor.tsx`）、Cursor 和 Qoder 的登录状态（要运行它们的 CLI：只给程序本身）、Codex 的「自定义接口」方式。
+     - Cursor 和 Qoder 的登录状态（要运行它们的 CLI：只给程序本身）、Codex 的「自定义接口」方式。
      - 旧版每个面板旁边的 `*.test.tsx` 写着它该有的行为，是很好的验收清单。
      - **这些面板写的是用户真实的智能体配置文件**。读写都要过 `Core::may_touch_agent_files()`，测试必须在 `Sandbox` 里；对外的网络请求在测试里用自己起的替身（照 `tests/settings.rs` 末尾的 `kimi_endpoint`）。
   2. 6.2 做完后，做 `PROGRESS.md`「打算的下一步顺序」里 ⑤ 的零碎项：数学公式和 mermaid（1.9）、导出为图片、文件夹拖动排序、分栏拆分、三栏合并编辑器、图片对比和与分支对比、MCP 市场、从 ACP 注册表选智能体（6.3）、用量看板的筛选（13.1）。挑一项做一项。

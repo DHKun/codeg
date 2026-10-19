@@ -2470,6 +2470,11 @@ impl Core {
         let kimi = (agent == AgentType::KimiCode).then(|| crate::kimi::managed_of(&text));
         // Hermes's: what the core makes of its two files, and its config.yaml as text.
         let hermes = (agent == AgentType::Hermes).then(|| (crate::hermes::projection_of(&text), info.hermes_config_yaml.clone().unwrap_or_default()));
+        // DeepSeek's list of models, which the core reads from the harness's settings document.
+        let deepseek = match agent {
+            AgentType::DeepSeek => Some(tokio::task::spawn_blocking(codeg_lib::commands::deepseek_settings::load_deepseek_model_catalog_core).await.map_err(|error| error.to_string())?),
+            _ => None,
+        };
         // Cline's: the provider it uses as the core reads it, and each in its store as the file has it.
         let cline = (agent == AgentType::Cline).then(|| crate::cline::Stored {
             projection: crate::cline::projection_of(&text),
@@ -2478,7 +2483,7 @@ impl Core {
         // A file that is not there yet (each writes its own on first use) has nothing set.
         let grok = (agent == AgentType::Grok).then(|| info.grok_settings.unwrap_or_default());
         let cursor = (agent == AgentType::Cursor).then(|| info.cursor_settings.unwrap_or_default());
-        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi, pi, hermes, cline })
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi, pi, hermes, cline, deepseek })
     }
 
     /// Set one of Codex's switches in its `config.toml`, as the file is on
@@ -2633,6 +2638,15 @@ impl Core {
         self.may_touch_agent_files()?;
         let state = &self.state;
         native_api::update_agent_config(AgentType::Cline, Some(config), None, None, None, None, None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// Store DeepSeek's list of models, or with `None` take it out, so that
+    /// the agent's own is used again. The core checks it by the agent's rules
+    /// and leaves the rest of the document as it is.
+    pub async fn set_deepseek_models(&self, models: Option<Vec<codeg_lib::commands::deepseek_settings::DeepSeekCatalogModel>>) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        let emitter = self.state.emitter.clone();
+        tokio::task::spawn_blocking(move || codeg_lib::commands::deepseek_settings::update_deepseek_model_catalog_core(models, &emitter)).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
     }
 
     /// Write Hermes's provider, key, model and address, or its config.yaml whole.
