@@ -529,12 +529,16 @@ pub async fn stage_restore(
 /// running that what they were started with is stale. Returns how many
 /// those are. Only the texts and Codex's structured settings that the
 /// native shell has an editor for are taken; the rest of that function's
-/// arguments are passed as "nothing to write".
+/// arguments are passed as "nothing to write". `codex_auth_json` replaces
+/// Codex's `auth.json` whole (a sign-in); `codex_model_catalog` is the
+/// compact list of Codex's models the core expands into its catalog file.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_agent_config(
     agent_type: AgentType,
     config_json: Option<String>,
+    codex_auth_json: Option<String>,
     codex_config_toml: Option<String>,
+    codex_model_catalog: Option<String>,
     codex_sandbox: Option<crate::acp::types::CodexSandboxStructuredConfig>,
     grok_config_toml: Option<String>,
     cursor_cli_config_json: Option<String>,
@@ -547,9 +551,9 @@ pub async fn update_agent_config(
         agent_type,
         config_json,
         None,
-        None,
+        codex_auth_json,
         codex_config_toml,
-        None,
+        codex_model_catalog,
         codex_sandbox,
         grok_config_toml,
         None,

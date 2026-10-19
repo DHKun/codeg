@@ -67,7 +67,12 @@
       "whole": "Saving writes this text as the whole file.",
       "reload": "Read again",
       "reading": "Reading…",
-      "network": "Allow the network in a workspace it may write in"
+      "network": "Allow the network in a workspace it may write in",
+      "apiKeySignIn": "Custom endpoint (an API key in auth.json)",
+      "notSignedIn": "Not signed in",
+      "providerFirst": "A model provider is in use. To sign in with a ChatGPT account instead, stop using it on the Model providers page first.",
+      "open": "Open",
+      "copy": "Copy"
     },
     "backup": {
       "title": "Backup and restore",

@@ -579,10 +579,13 @@ agent 觉得对话太长时会丢掉前面的部分、只留一份摘要。各�
 - 能改的是核心有现成写入路径的六个：Claude Code、Gemini（`settings.json`）、Cursor（`cli-config.json`）、Qoder（`settings.json`）、Codex、Grok（`config.toml`）。读用的是核心列智能体时顺带读出来的文本，写用 `acp_update_agent_config_and_refresh`（经 `native_api::update_agent_config`）：**格式由核心校验，不合格不写入**；JSON 另在界面上先查一遍「是不是一个对象」。
 - **两种写法，照核心原有的来**：Claude Code 和 Gemini 是「合并进文件」——核心拿到一份补丁，逐键合并，值为 null 的键删掉。直接把编辑框里的文本交过去的话，你删掉的键还会留在文件里；所以原生端交的是「编辑后的内容，加上每个被删掉的键对应的一个 null」（`patch_between`，逐层比较读到的文本和改后的文本）。其余四个是整份写入。
 - **Codex 的沙箱与审批**是开关：审批策略（未设置 / 按需询问 / 仅信任只读 / 从不询问）、沙箱模式（未设置 / 只读 / 可写工作区 / 完全放开）、可写工作区里是否允许联网。点一下就由核心合并进磁盘上当前的 `config.toml`（不依赖编辑框里的内容），然后重读文件。「未设置」是把那个键从文件里拿掉。
+- **Codex 的四个开关**（启用 WebSocket、启用 Skills、默认模式下允许提问、启用 Fast）是 `config.toml` 里的键，原生端自己用 `toml_edit` 改（`agent_config::switched`，和核心同一个版本的库），改的时候读磁盘上现在的文件，只动那一个开关的键，别的内容连注释一起保留，再整份交给核心写。读法照旧版前端（`switches_of`）：三个 `[features]` 键和根上的 `service_tier = "fast"`；WebSocket 先看正在用的供应商表里的 `supports_websockets`，没有再看 `features.responses_websockets_v2`。关掉时把键拿掉，不写 `false`（不写就是关），和旧版一样。**和旧版的两处不同**：旧版每改一次都顺手写上 `disable_response_storage = true`，这里不写；打开 WebSocket 时，旧版在文件没指定供应商的情况下会给它加上 `model_provider = "codeg"` 和一张 `base_url` 为空的供应商表，这里不加，只在已有供应商表时写进表里，再加上那个 feature。
+- **Codex 的登录方式**显示在开关上面：绑着模型供应商的显示供应商名（这时不提供账号登录，先去「模型供应商」页停用）；`auth.json` 里有 `tokens.access_token` 的是「官网订阅 · 账号已登录」；有自己的 API Key 的是「自定义接口」；都没有是「未登录」。
+- **用 ChatGPT 账号登录**走设备码：核心向 OpenAI 要一个码和网址（`codex_request_device_code`），页面显示网址（可在浏览器打开）和码（可复制），按 OpenAI 给的间隔问一次好了没有（`codex_poll_device_code`），15 分钟没好就算超时。好了以后**令牌不出核心**：`Core::codex_device_poll` 在核心里直接按旧版前端的格式写 `auth.json`（`auth_mode = chatgpt`、`OPENAI_API_KEY` 为空、四个令牌、`last_refresh`），并把 Codex 环境变量里的 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 拿掉（它们会让 Codex 去别的地址），页面只知道「还在等 / 好了 / 被拒绝」。问的过程中网络出错不算失败，接着问。**向 OpenAI 要码只有程序本身能做**（地址写死在核心里，测试没法换成替身），测试里点「使用 ChatGPT 登录」会得到「this run does not sign agents in」。
 - 保存后重读文件，显示的总是磁盘上现在的内容。正在跑的会话用的是启动时的配置，核心会算出有几个受影响，这时提示「已有会话需要重新打开才能生效」。
 - 和测试的隔离同「技能」：读和写都过 `allow_agent_files` 这道闸。配置文件里可能有密钥，界面显示的就是用户自己磁盘上的那份；不进日志。
 
-没做的：各智能体的结构化表单（见 `PARITY.md` 6.2）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
+没做的：各智能体其余的结构化表单（见 `PARITY.md` 6.2），Codex 的「自定义接口」方式（地址加 API Key，现在可以在模型供应商页建一个供应商代替）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
 
 ## 备份与恢复
 

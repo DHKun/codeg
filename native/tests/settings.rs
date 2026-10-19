@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 use codeg_lib::models::AgentType;
 use codeg_lib::db::service::{agent_setting_service, folder_service};
 use codeg_native::accounts::Kind as AccountKind;
-use codeg_native::agent_config::Sandbox as AgentSandbox;
+use codeg_native::agent_config::{Login, Sandbox as AgentSandbox, SignIn, Switch, Switches, Tokens};
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::browser::{Asked, Outcome, Tool};
 use codeg_native::core::Core;
@@ -1087,6 +1087,51 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     click(cx, ("codex-approval", 0));
     until(cx, &shell, "Codex's own way of asking", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.sandbox.as_ref().is_some_and(|sandbox| sandbox.approval.is_none())));
     assert!(codex_config().get("approval_policy").is_none());
+    // How it signs in: an id token and no access token is no sign-in.
+    assert_eq!(config.update(cx, |config, _| config.config().unwrap().sign_in.clone()), Some(SignIn::Nobody));
+    // Its four switches: each is set in the file as it is on disk, and nothing else of the file with it.
+    let codex_switches = |cx: &mut TestAppContext| config.update(cx, |config, _| config.config().and_then(|config| config.switches)).unwrap();
+    assert_eq!(codex_switches(cx), Switches::default());
+    let before = codex_config();
+    for (index, switch) in Switch::ALL.into_iter().enumerate() {
+        click(cx, ("codex-switch", index));
+        until(cx, &shell, "a switch to be on", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.switches.is_some_and(|switches| switches.get(switch))));
+    }
+    let written = codex_config();
+    let features = written["features"].as_table().unwrap();
+    assert_eq!(
+        (features["responses_websockets_v2"].as_bool(), features["skills"].as_bool(), features["default_mode_request_user_input"].as_bool(), written["service_tier"].as_str()),
+        (Some(true), Some(true), Some(true), Some("fast"))
+    );
+    let mut rest = written.clone();
+    rest.remove("features");
+    rest.remove("service_tier");
+    assert_eq!(rest, before);
+    // Off again: the keys are taken out, not written as false, and the file is what it was.
+    for (index, switch) in Switch::ALL.into_iter().enumerate() {
+        click(cx, ("codex-switch", index));
+        until(cx, &shell, "a switch to be off", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.switches.is_some_and(|switches| !switches.get(switch))));
+    }
+    assert_eq!(codex_config(), before);
+    // A ChatGPT sign-in asks OpenAI for a code: only the program does.
+    press(cx, "codex-login");
+    until(cx, &shell, "the sign-in to be refused", |_, cx| matches!(config.read(cx).login(), Some(Login::Failed(_))));
+    assert_eq!(config.update(cx, |config, _| config.login().cloned()), Some(Login::Failed("this run does not sign agents in".into())));
+    press(cx, "codex-login-retry");
+    until(cx, &shell, "the sign-in to be refused again", |_, cx| matches!(config.read(cx).login(), Some(Login::Failed(_))));
+    // What a sign-in hands over is kept by the core: auth.json as the web front end writes it,
+    // and a key in Codex's environment that would send it elsewhere taken out.
+    runtime.block_on(core.set_agent_env_var(AgentType::Codex, "OPENAI_API_KEY".into(), Some("sk-elsewhere-000".into()))).unwrap();
+    let tokens = Tokens { id: "id-token-test".into(), access: "access-token-test".into(), refresh: "refresh-token-test".into(), account: Some("account-test".into()) };
+    runtime.block_on(core.keep_codex_sign_in(tokens)).unwrap();
+    let auth = codex_auth();
+    assert_eq!((auth["auth_mode"].as_str(), &auth["OPENAI_API_KEY"]), (Some("chatgpt"), &serde_json::Value::Null));
+    assert_eq!(auth["tokens"], serde_json::json!({ "id_token": "id-token-test", "access_token": "access-token-test", "refresh_token": "refresh-token-test", "account_id": "account-test" }));
+    assert!(auth["last_refresh"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()));
+    assert!(!runtime.block_on(core.agent_envs()).get(&AgentType::Codex).is_some_and(|env| env.contains_key("OPENAI_API_KEY")));
+    assert_eq!(codex_config(), before);
+    config.update(cx, |config, cx| config.reload(cx));
+    until(cx, &shell, "Codex to be signed in", |_, cx| config.read(cx).config().is_some_and(|config| config.sign_in == Some(SignIn::ChatGpt)));
     // The file itself is written whole. What is no TOML the core refuses, and the file is as it was.
     let before = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
     type_into(cx, "agent-config-text", "model = ");

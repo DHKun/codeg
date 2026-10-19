@@ -67,7 +67,12 @@
       "whole": "保存时按这里的原文整份写入文件。",
       "reload": "重新读取",
       "reading": "正在读取…",
-      "network": "可写工作区里允许联网"
+      "network": "可写工作区里允许联网",
+      "apiKeySignIn": "自定义接口（auth.json 里有 API Key）",
+      "notSignedIn": "未登录",
+      "providerFirst": "现在用的是模型供应商。想改用 ChatGPT 账号，先到「模型供应商」页把它停用。",
+      "open": "打开",
+      "copy": "复制"
     },
     "backup": {
       "title": "备份与恢复",

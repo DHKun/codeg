@@ -88,6 +88,9 @@ alacritty_terminal = "0.26"
 tracing = "0.1"
 dirs = "6"
 libc = "0.2"
+# Codex's switches are keys of its config.toml, changed where they are and
+# nothing else of the file with them (the version the core edits it with).
+toml_edit = "0.19"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.7.1", features = ["test-support"] }

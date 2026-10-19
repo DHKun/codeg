@@ -2444,7 +2444,98 @@ impl Core {
             mode: settings.sandbox_mode,
             network: settings.workspace_write.network_access,
         });
-        Ok(AgentConfig { path: info.config_file_path, text: text.unwrap_or_default(), sandbox })
+        let text = text.unwrap_or_default();
+        let (mut sign_in, mut switches) = (None, None);
+        if agent == AgentType::Codex {
+            // The provider it is bound to, by name; the key in `auth.json` stays where it is.
+            let provider = match info.model_provider_id {
+                Some(id) => codeg_lib::commands::model_provider::list_model_providers_core(&self.state.db)
+                    .await
+                    .map_err(words!())?
+                    .into_iter()
+                    .find(|provider| provider.id == id)
+                    .map(|provider| provider.name),
+                None => None,
+            };
+            sign_in = Some(crate::agent_config::sign_in_of(info.codex_auth_json.as_deref().unwrap_or_default(), provider));
+            switches = Some(crate::agent_config::switches_of(&text));
+        }
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches })
+    }
+
+    /// Set one of Codex's switches in its `config.toml`, as the file is on
+    /// disk now. Returns how many running sessions are left on what they
+    /// were started with.
+    pub async fn set_codex_switch(&self, switch: crate::agent_config::Switch, on: bool) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        let agents = native_api::list_agents(&state.db).await.map_err(|error| error.to_string())?;
+        let now = agents.into_iter().find(|info| info.agent_type == AgentType::Codex).and_then(|info| info.codex_config_toml).unwrap_or_default();
+        let text = crate::agent_config::switched(&now, switch, on)?;
+        native_api::update_agent_config(AgentType::Codex, None, None, Some(text), None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Begin signing Codex in with a ChatGPT account: a code for the user
+    /// to type at an address of OpenAI's, the name the sign-in goes by, and
+    /// how many seconds to wait between askings whether it was done. Asked
+    /// of OpenAI itself, at an address that is not this run's to choose:
+    /// only the program asks.
+    pub async fn codex_device_code(&self) -> Result<(String, String, String, u64), String> {
+        if !self.built_in_agents.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("this run does not sign agents in".into());
+        }
+        let code = codeg_lib::commands::acp::codex_request_device_code().await.map_err(|error| error.to_string())?;
+        Ok((code.user_code, code.verification_url, code.device_auth_id, code.interval))
+    }
+
+    /// Whether the user has typed the code yet. Once they have, what came
+    /// of it is already in Codex's `auth.json`: the tokens never leave the
+    /// core. An error is a line that did not get through, to be asked again.
+    pub async fn codex_device_poll(&self, device: String, code: String) -> Result<crate::agent_config::Polled, String> {
+        use crate::agent_config::Polled;
+        if !self.built_in_agents.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("this run does not sign agents in".into());
+        }
+        let polled = codeg_lib::commands::acp::codex_poll_device_code(device, code).await.map_err(|error| error.to_string())?;
+        match polled.status.as_str() {
+            "success" => {
+                let tokens = crate::agent_config::Tokens {
+                    id: polled.id_token.unwrap_or_default(),
+                    access: polled.access_token.unwrap_or_default(),
+                    refresh: polled.refresh_token.unwrap_or_default(),
+                    account: polled.account_id,
+                };
+                Ok(match self.keep_codex_sign_in(tokens).await {
+                    Ok(_) => Polled::Done,
+                    Err(error) => Polled::Refused(error),
+                })
+            }
+            "error" => Ok(Polled::Refused(polled.message.unwrap_or_else(|| "the sign-in was refused".into()))),
+            _ => Ok(Polled::Waiting),
+        }
+    }
+
+    /// Keep what a ChatGPT sign-in handed over: Codex's `auth.json` is
+    /// written as the web front end writes it, and a key and an address of
+    /// its own are taken out of Codex's environment here (they would send
+    /// it elsewhere than the account). Returns how many running sessions
+    /// are left on what they were started with.
+    pub async fn keep_codex_sign_in(&self, tokens: crate::agent_config::Tokens) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let auth = crate::agent_config::signed_in_auth(&tokens, &chrono::Utc::now().to_rfc3339());
+        for name in ["OPENAI_API_KEY", "OPENAI_BASE_URL"] {
+            if self.agent_envs().await.get(&AgentType::Codex).is_some_and(|env| env.contains_key(name)) {
+                self.set_agent_env_var(AgentType::Codex, name.to_string(), None).await?;
+            }
+        }
+        let state = &self.state;
+        let stale = native_api::update_agent_config(AgentType::Codex, None, Some(auth), None, None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
+            .await
+            .map_err(|error| error.to_string())?;
+        tracing::info!("[native] codex signed in with a ChatGPT account; sessions left stale={stale}");
+        Ok(stale)
     }
 
     /// Write an agent's config file from text: checked and written by the
@@ -2468,7 +2559,7 @@ impl Core {
             }
         }
         let state = &self.state;
-        native_api::update_agent_config(agent, json, codex, None, grok, cursor, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+        native_api::update_agent_config(agent, json, None, codex, None, None, grok, cursor, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
     }
 
     /// Change when Codex asks before it runs a command, how far its
@@ -2489,7 +2580,7 @@ impl Core {
             ..Default::default()
         };
         let state = &self.state;
-        native_api::update_agent_config(AgentType::Codex, None, None, Some(sandbox), None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+        native_api::update_agent_config(AgentType::Codex, None, None, None, None, Some(sandbox), None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
     }
 
     // ---- the packs of skills ---------------------------------------------------
@@ -3486,7 +3577,7 @@ impl Core {
 
     /// The environment stored for each agent, as the application keeps it
     /// (not what the agent's own config files add to it).
-    async fn agent_envs(&self) -> std::collections::HashMap<AgentType, BTreeMap<String, String>> {
+    pub async fn agent_envs(&self) -> std::collections::HashMap<AgentType, BTreeMap<String, String>> {
         codeg_lib::db::service::agent_setting_service::list_map_by_agent_type(&self.state.db.conn)
             .await
             .unwrap_or_default()
