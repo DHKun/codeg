@@ -2460,13 +2460,18 @@ impl Core {
             sign_in = Some(crate::agent_config::sign_in_of(info.codex_auth_json.as_deref().unwrap_or_default(), provider));
             switches = Some(crate::agent_config::switches_of(&text));
         }
-        let env = (crate::agent_env::env_form(agent) || matches!(agent, AgentType::Grok | AgentType::KimiCode)).then(|| info.env.clone());
+        let env = (crate::agent_env::env_form(agent) || matches!(agent, AgentType::Grok | AgentType::KimiCode | AgentType::Pi)).then(|| info.env.clone());
+        // What pi's files say, read from the directory its runtime points at.
+        let pi = match agent {
+            AgentType::Pi => Some(native_api::load_pi_config(&self.state.db).await.map_err(|error| error.to_string())?),
+            _ => None,
+        };
         // What the core makes of Kimi's file, which is what its listing carries as Kimi's config.
         let kimi = (agent == AgentType::KimiCode).then(|| crate::kimi::managed_of(&text));
         // A file that is not there yet (each writes its own on first use) has nothing set.
         let grok = (agent == AgentType::Grok).then(|| info.grok_settings.unwrap_or_default());
         let cursor = (agent == AgentType::Cursor).then(|| info.cursor_settings.unwrap_or_default());
-        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi })
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi, pi })
     }
 
     /// Set one of Codex's switches in its `config.toml`, as the file is on
@@ -2514,6 +2519,21 @@ impl Core {
         self.may_touch_agent_files()?;
         let state = &self.state;
         native_api::update_kimi_config(config, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// Write Pi's provider, model, thinking level and key, through the core.
+    pub async fn set_pi(&self, config: native_api::PiConfig) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        native_api::update_pi_config(config, &self.state.db, &self.state.emitter).await.map_err(|error| error.to_string())
+    }
+
+    /// Whether a command for Pi is found, and what version it says it is.
+    /// That runs it: only the program does.
+    pub async fn check_pi_command(&self, command: String) -> Result<codeg_lib::commands::acp::PiCommandValidation, String> {
+        if !self.built_in_agents.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(format!("Pi {NO_BUILT_IN_AGENTS}"));
+        }
+        tokio::task::spawn_blocking(move || native_api::validate_pi_command(command)).await.map_err(|error| error.to_string())
     }
 
     /// The models a key may use at an endpoint, asked of the endpoint the

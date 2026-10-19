@@ -42,6 +42,7 @@ pub mod logs;
 pub mod mcp;
 pub mod notify;
 pub mod packs;
+pub mod pi;
 pub mod picture;
 pub mod pointer;
 pub mod providers;

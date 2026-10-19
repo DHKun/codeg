@@ -629,6 +629,49 @@ pub async fn fetch_kimi_models(base_url: &str, api_key: &str) -> Result<Vec<Stri
     crate::commands::acp::acp_fetch_kimi_models_core(base_url, api_key).await
 }
 
+/// What the native shell's form for Pi sends: `commands::acp::PiConfigUpdate`
+/// (`pub(crate)`), field for field.
+#[derive(Debug, Clone, Default)]
+pub struct PiConfig {
+    pub provider: String,
+    pub model: String,
+    pub thinking_level: Option<String>,
+    pub api_key: Option<String>,
+    pub custom_base_url: Option<String>,
+    pub custom_api: Option<String>,
+    pub model_reasoning: Option<crate::commands::acp::PiModelReasoningSpec>,
+}
+
+/// `commands::acp::acp_update_pi_config_core` (`pub(crate)`): Pi's provider,
+/// model and thinking level into its `settings.json`, a key into its
+/// `auth.json`, a provider of one's own into its `models.json`, in the
+/// directory its runtime points at.
+pub async fn update_pi_config(config: PiConfig, db: &AppDatabase, emitter: &EventEmitter) -> Result<(), AcpError> {
+    let update = crate::commands::acp::PiConfigUpdate {
+        provider: config.provider,
+        model: config.model,
+        thinking_level: config.thinking_level,
+        api_key: config.api_key,
+        custom_base_url: config.custom_base_url,
+        custom_api: config.custom_api,
+        model_reasoning: config.model_reasoning,
+    };
+    crate::commands::acp::acp_update_pi_config_core(update, db, emitter).await
+}
+
+/// `commands::acp::load_pi_config_for_db` (`pub(crate)`): what Pi's files
+/// say, read from the directory its runtime points at.
+pub async fn load_pi_config(db: &AppDatabase) -> Result<crate::commands::acp::PiConfigProjection, AcpError> {
+    crate::commands::acp::load_pi_config_for_db(db).await
+}
+
+/// `commands::acp::acp_validate_pi_command_core` (`pub(crate)`): whether a
+/// command for Pi is found, where, and what version it says it is (which
+/// runs it).
+pub fn validate_pi_command(command: String) -> crate::commands::acp::PiCommandValidation {
+    crate::commands::acp::acp_validate_pi_command_core(command)
+}
+
 /// The names an agent's environment carries a model provider's address and
 /// key under, for the agents the native shell binds providers to. They
 /// repeat two rows of `commands::acp::agent_env_keys`, which is private;

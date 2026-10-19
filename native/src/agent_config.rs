@@ -47,6 +47,7 @@ use gpui_kit::*;
 
 use crate::agent_forms::{CursorForm, GrokForm, Saved};
 use crate::kimi::KimiForm;
+use crate::pi::PiForm;
 use crate::agent_env::{codebuddy_address_ok, codebuddy_env, deepseek_address_ok, deepseek_env, env_form, region_of, Env, Region, CODEBUDDY_ADDRESS, CODEBUDDY_KEY, DEEPSEEK_ADDRESS, DEEPSEEK_DEFAULT_ADDRESS, DEEPSEEK_KEY};
 use crate::core::Core;
 use crate::i18n::Catalog;
@@ -69,7 +70,7 @@ pub enum Writing {
 
 /// Whether an agent has a part of this page: a config file, or a form over its environment.
 pub fn shown(agent: AgentType) -> bool {
-    edited(agent).is_some() || env_form(agent) || agent == AgentType::KimiCode
+    edited(agent).is_some() || env_form(agent) || matches!(agent, AgentType::KimiCode | AgentType::Pi)
 }
 
 /// Whether this page changes an agent's config file, and if so, the form
@@ -114,6 +115,8 @@ pub struct AgentConfig {
     pub cursor: Option<codeg_lib::acp::types::CursorSettings>,
     /// For Kimi Code: what the core makes of its file.
     pub kimi: Option<crate::kimi::Managed>,
+    /// For Pi: what its files say.
+    pub pi: Option<codeg_lib::commands::acp::PiConfigProjection>,
 }
 
 /// How Codex signs in, as its files and the settings say.
@@ -366,6 +369,7 @@ pub struct AgentConfigView {
     grok: Entity<GrokForm>,
     cursor: Entity<CursorForm>,
     kimi: Entity<KimiForm>,
+    pi: Entity<PiForm>,
     /// Codex being signed in to a ChatGPT account.
     login: Option<Login>,
     /// Each sign-in begun, so that one given up asks no more.
@@ -384,13 +388,16 @@ impl AgentConfigView {
         cx.subscribe(&cursor, |this, _, _: &Saved, cx| this.reload(cx)).detach();
         let kimi = cx.new(|cx| KimiForm::new(core.clone(), catalog.clone(), window, cx));
         cx.subscribe(&kimi, |this, _, _: &Saved, cx| this.reload(cx)).detach();
-        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, grok, cursor, kimi, login: None, logins: 0 }
+        let pi = cx.new(|cx| PiForm::new(core.clone(), catalog.clone(), window, cx));
+        cx.subscribe(&pi, |this, _, _: &Saved, cx| this.reload(cx)).detach();
+        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, grok, cursor, kimi, pi, login: None, logins: 0 }
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
         self.grok.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.cursor.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.kimi.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
+        self.pi.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.catalog = catalog;
         cx.notify();
     }
@@ -408,6 +415,11 @@ impl AgentConfigView {
     /// Kimi Code's form.
     pub fn kimi_form(&self) -> Entity<KimiForm> {
         self.kimi.clone()
+    }
+
+    /// Pi's form.
+    pub fn pi_form(&self) -> Entity<PiForm> {
+        self.pi.clone()
     }
 
     /// The agents there are to choose from have changed.
@@ -491,6 +503,9 @@ impl AgentConfigView {
                             }
                             if let (Some(managed), Some(env)) = (&config.kimi, &config.env) {
                                 this.kimi.update(cx, |form, cx| form.set(managed, env, window, cx));
+                            }
+                            if let (Some(projection), Some(env)) = (&config.pi, &config.env) {
+                                this.pi.update(cx, |form, cx| form.set(projection, env, window, cx));
                             }
                             if let (Some(env), true) = (&config.env, env_form(agent)) {
                                 let (key, address) = match agent {
@@ -946,6 +961,7 @@ impl Render for AgentConfigView {
             (Some(AgentType::Grok), Some(config)) if config.grok.is_some() => Some(self.grok.clone().into_any_element()),
             (Some(AgentType::Cursor), Some(config)) if config.cursor.is_some() => Some(self.cursor.clone().into_any_element()),
             (Some(AgentType::KimiCode), Some(config)) if config.kimi.is_some() => Some(self.kimi.clone().into_any_element()),
+            (Some(AgentType::Pi), Some(config)) if config.pi.is_some() => Some(self.pi.clone().into_any_element()),
             _ => None,
         };
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.{key}")).into() };

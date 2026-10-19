@@ -75,6 +75,7 @@ use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::agent_config::{Login, Sandbox as AgentSandbox, SignIn, Switch, Switches, Tokens};
 use codeg_native::agent_env::Region;
 use codeg_native::agent_forms::GrokAuth;
+use codeg_native::pi::{Provider as PiProvider, Reasoning as PiReasoning};
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::browser::{Asked, Outcome, Tool};
 use codeg_native::core::Core;
@@ -1365,6 +1366,78 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     assert!(table.get("providers").is_none_or(|providers| providers.get("codeg").is_none()), "{table:?}");
     assert!(!kimi_home.join("credentials/kimi-code.json").exists());
     click(cx, ("agent-config", config_at(AgentType::KimiCode)));
+
+    // Pi: its provider, model, level and key in its own files; a provider of one's own and what its model reasons at.
+    let pi_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".pi/agent");
+    let pi_json = |name: &str| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(pi_dir.join(name)).unwrap_or_default()).unwrap_or_default();
+    click(cx, ("agent-config", config_at(AgentType::Pi)));
+    until(cx, &shell, "Pi's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::Pi) && config.read(cx).config().is_some_and(|config| config.pi.is_some()));
+    let pi = config.update(cx, |config, _| config.pi_form());
+    let pi_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !pi.read(cx).is_busy() && pi.read(cx).said().is_some());
+        pi.update(cx, |pi, _| pi.said()).unwrap()
+    };
+    let pi_provider = |cx: &mut TestAppContext, provider: PiProvider| {
+        cx.update_window(window, |_, window, cx| pi.update(cx, |pi, cx| pi.set_provider(provider, window, cx))).unwrap();
+    };
+    press(cx, "pi-save");
+    assert_eq!(pi.update(cx, |pi, _| pi.said()), Some((true, "提供方和模型为必填".to_string())));
+    // One of pi's own providers.
+    pi_provider(cx, PiProvider::Named("openai".into()));
+    type_into(cx, "pi-model", "gpt-6");
+    type_into(cx, "pi-key", "sk-pi-test-000");
+    click(cx, ("pi-level", 4));
+    press(cx, "pi-save");
+    assert_eq!(pi_told(cx, "Pi's provider to be written"), (false, "Pi 配置已保存".to_string()));
+    let settings = pi_json("settings.json");
+    assert_eq!((settings["defaultProvider"].as_str(), settings["defaultModel"].as_str(), settings["defaultThinkingLevel"].as_str()), (Some("openai"), Some("gpt-6"), Some("medium")));
+    assert_eq!(pi_json("auth.json")["openai"]["key"].as_str(), Some("sk-pi-test-000"));
+    // A provider of one's own, whose model reasons at two levels, one sent as Google-style text.
+    until(cx, &shell, "Pi read again", |_, cx| config.read(cx).is_settled() && !pi.read(cx).is_busy());
+    pi_provider(cx, PiProvider::Own);
+    type_into(cx, "pi-own-id", "gw");
+    type_into(cx, "pi-address", "https://gw.example/v1");
+    click(cx, ("pi-api", 1));
+    type_into(cx, "pi-model", "gw-model");
+    press(cx, "pi-reasoning");
+    press(cx, "pi-save");
+    assert_eq!(pi.update(cx, |pi, _| pi.said()), Some((true, "至少选一个档位——一个都不选时 pi 只会退回 Off。".to_string())));
+    click(cx, ("pi-offer", 2));
+    click(cx, ("pi-offer", 4));
+    type_at(cx, ("pi-wire", 2), "LOW");
+    click(cx, ("pi-level", 2));
+    press(cx, "pi-save");
+    assert_eq!(pi_told(cx, "Pi's own provider to be written"), (false, "Pi 配置已保存".to_string()));
+    let provider = &pi_json("models.json")["providers"]["gw"];
+    assert_eq!((provider["baseUrl"].as_str(), provider["api"].as_str()), (Some("https://gw.example/v1"), Some("openai-responses")));
+    let model = provider["models"].as_array().unwrap().iter().find(|model| model["id"] == "gw-model").unwrap();
+    assert_eq!(model["reasoning"].as_bool(), Some(true));
+    assert_eq!(model["thinkingLevelMap"], serde_json::json!({ "off": null, "minimal": null, "low": "LOW", "medium": null, "xhigh": null, "max": null }));
+    assert_eq!(pi_json("settings.json")["defaultThinkingLevel"].as_str(), Some("high"));
+    // Read back as written.
+    until(cx, &shell, "Pi's own provider read again", |_, cx| config.read(cx).is_settled() && pi.read(cx).provider() == &PiProvider::Named("gw".into()));
+    assert_eq!(pi.update(cx, |pi, _| pi.reasoning().clone()), PiReasoning { enabled: true, levels: vec!["low".into(), "high".into()], wire: [("low".to_string(), "LOW".to_string())].into_iter().collect() });
+    // Which pi runs: a command of one's own, which must be a whole path; asking it its version runs it, which a test does not.
+    press(cx, "pi-runtime-custom");
+    type_into(cx, "pi-command", "bin/pi");
+    press(cx, "pi-runtime-save");
+    assert_eq!(pi.update(cx, |pi, _| pi.said()), Some((true, "请使用 Pi 命令的绝对路径或 PATH 中的命令名。".to_string())));
+    type_into(cx, "pi-command", "/opt/pi/bin/pi");
+    type_into(cx, "pi-agent-dir", "~/.pi-alt");
+    press(cx, "pi-check-command");
+    until(cx, &shell, "the check to be refused", |_, cx| !pi.read(cx).is_busy() && pi.read(cx).checked().is_some());
+    assert!(pi.update(cx, |pi, _| pi.checked().unwrap().as_ref().is_err_and(|why| why.contains("is not installed"))));
+    press(cx, "pi-runtime-save");
+    assert_eq!(pi_told(cx, "Pi's runtime"), (false, "Pi 运行时已保存".to_string()));
+    let env = env_of(AgentType::Pi);
+    assert_eq!((env.get("PI_ACP_PI_COMMAND").map(String::as_str), env.get("PI_CODING_AGENT_DIR").map(String::as_str)), (Some("/opt/pi/bin/pi"), Some("~/.pi-alt")));
+    until(cx, &shell, "Pi read again", |_, cx| config.read(cx).is_settled() && !pi.read(cx).is_busy());
+    press(cx, "pi-runtime-default");
+    press(cx, "pi-runtime-save");
+    pi_told(cx, "Pi's own runtime again");
+    let env = env_of(AgentType::Pi);
+    assert!(!env.contains_key("PI_ACP_PI_COMMAND") && !env.contains_key("PI_CODING_AGENT_DIR"), "{env:?}");
+    click(cx, ("agent-config", config_at(AgentType::Pi)));
 
     // ---- MCP servers --------------------------------------------------------
 
