@@ -29,6 +29,10 @@
 //! A config file can hold a key or a token. What is shown is the user's
 //! own file, at the user's asking; none of it is logged.
 //!
+//! CodeBuddy and DeepSeek have no file of theirs here: they are set up
+//! through the environment they are started with, and their part of the
+//! page is a form over the names of it they read (`agent_env.rs`).
+//!
 //! Nothing is read until an agent is chosen.
 
 use std::rc::Rc;
@@ -36,11 +40,12 @@ use std::sync::Arc;
 
 use codeg_lib::models::AgentType;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::agent_env::{codebuddy_address_ok, codebuddy_env, deepseek_address_ok, deepseek_env, env_form, region_of, Env, Region, CODEBUDDY_ADDRESS, CODEBUDDY_KEY, DEEPSEEK_ADDRESS, DEEPSEEK_DEFAULT_ADDRESS, DEEPSEEK_KEY};
 use crate::core::Core;
 use crate::i18n::Catalog;
 
@@ -58,6 +63,11 @@ pub enum Writing {
     Merged,
     /// In place of what the file holds.
     Whole,
+}
+
+/// Whether an agent has a part of this page: a config file, or a form over its environment.
+pub fn shown(agent: AgentType) -> bool {
+    edited(agent).is_some() || env_form(agent)
 }
 
 /// Whether this page changes an agent's config file, and if so, the form
@@ -94,6 +104,8 @@ pub struct AgentConfig {
     pub sign_in: Option<SignIn>,
     /// For Codex: its switches, as its file has them.
     pub switches: Option<Switches>,
+    /// For an agent set up through its environment: that environment, as the application keeps it.
+    pub env: Option<Env>,
 }
 
 /// How Codex signs in, as its files and the settings say.
@@ -337,6 +349,12 @@ pub struct AgentConfigView {
     window: AnyWindowHandle,
     /// Each reading, so that an older one that ends later does not write over a newer.
     loads: usize,
+    /// The key typed for an agent set up through its environment.
+    key: Entity<InputState>,
+    /// And the address it is sent to.
+    address: Entity<InputState>,
+    /// CodeBuddy's build.
+    region: Region,
     /// Codex being signed in to a ChatGPT account.
     login: Option<Login>,
     /// Each sign-in begun, so that one given up asks no more.
@@ -346,7 +364,9 @@ pub struct AgentConfigView {
 impl AgentConfigView {
     pub fn new(core: Arc<Core>, catalog: Rc<Catalog>, agents: Vec<(AgentType, SharedString)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(10, 28));
-        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| edited(*agent).is_some()).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, login: None, logins: 0 }
+        let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("sk-..."));
+        let address = cx.new(|cx| InputState::new(window, cx));
+        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, login: None, logins: 0 }
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
@@ -356,7 +376,7 @@ impl AgentConfigView {
 
     /// The agents there are to choose from have changed.
     pub fn set_agents(&mut self, agents: Vec<(AgentType, SharedString)>, cx: &mut Context<Self>) {
-        self.agents = agents.into_iter().filter(|(agent, _)| edited(*agent).is_some()).collect();
+        self.agents = agents.into_iter().filter(|(agent, _)| shown(*agent)).collect();
         cx.notify();
     }
 
@@ -427,6 +447,21 @@ impl AgentConfigView {
                     match read {
                         Ok(config) => {
                             this.editor.update(cx, |state, cx| state.set_value(config.text.clone(), window, cx));
+                            if let Some(env) = &config.env {
+                                let (key, address) = match agent {
+                                    AgentType::CodeBuddy => (CODEBUDDY_KEY, CODEBUDDY_ADDRESS),
+                                    _ => (DEEPSEEK_KEY, DEEPSEEK_ADDRESS),
+                                };
+                                let value = |name: &str| env.get(name).cloned().unwrap_or_default();
+                                this.key.update(cx, |state, cx| state.set_value(value(key), window, cx));
+                                this.address.update(cx, |state, cx| state.set_value(value(address), window, cx));
+                                let hint: SharedString = match agent {
+                                    AgentType::CodeBuddy => this.catalog.t("AcpAgentSettings.codebuddy.baseUrlPlaceholder").into(),
+                                    _ => DEEPSEEK_DEFAULT_ADDRESS.into(),
+                                };
+                                this.address.update(cx, |state, cx| state.set_placeholder(hint, window, cx));
+                                this.region = region_of(env);
+                            }
                             this.config = Some(config);
                         }
                         Err(error) => this.failure = Some(error.into()),
@@ -488,6 +523,55 @@ impl AgentConfigView {
         let core = self.core.clone();
         let written = self.core.spawn(async move { core.set_codex_sandbox(None, None, Some(!network)).await });
         self.after(written, cx);
+    }
+
+    /// Which of CodeBuddy's builds it is.
+    pub fn set_region(&mut self, region: Region, cx: &mut Context<Self>) {
+        self.region = region;
+        cx.notify();
+    }
+
+    pub fn region(&self) -> Region {
+        self.region
+    }
+
+    /// Write what the form of an agent set up through its environment holds
+    /// into that environment.
+    pub fn save_env(&mut self, cx: &mut Context<Self>) {
+        let (Some(agent), Some(before), false) = (self.agent, self.config.as_ref().and_then(|config| config.env.clone()), self.busy) else { return };
+        let (key, address) = (self.key.read(cx).value().to_string(), self.address.read(cx).value().to_string());
+        let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.{key}")).into() };
+        let (env, refused, done, failed) = match agent {
+            AgentType::CodeBuddy => (
+                codebuddy_env(&before, &key, self.region, &address),
+                (self.region == Region::OwnServer && !codebuddy_address_ok(&address)).then(|| t("codebuddy.baseUrlInvalid")),
+                t("toasts.codeBuddySaved"),
+                t("toasts.saveCodeBuddyFailed"),
+            ),
+            _ => (deepseek_env(&before, &key, &address), (!deepseek_address_ok(&address)).then(|| t("deepseek.baseUrlInvalid")), t("toasts.configSaved"), t("toasts.saveDeepSeekFailed")),
+        };
+        if let Some(refused) = refused {
+            self.said = Some((refused, true));
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.said = None;
+        let core = self.core.clone();
+        let written = self.core.spawn(async move { core.set_agent_env(agent, env).await });
+        cx.spawn(async move |this, cx| {
+            let written = written.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.said = Some(match written {
+                    Ok(()) => (done, false),
+                    Err(error) => (format!("{failed}: {error}").into(), true),
+                });
+                this.reload(cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Set one of Codex's switches to what it is not now.
@@ -639,16 +723,14 @@ impl AgentConfigView {
             // The provider decides; the account is not offered over it.
             (None, SignIn::Provider(_)) => Some(div().text_xs().text_color(muted).child(own("providerFirst")).into_any_element()),
             (None | Some(Login::Done), _) => Some(
-                div()
-                    .id("codex-login")
-                    .test_support()
-                    .child(
+                h_flex()
+                    .child(div().id("codex-login").test_support().child(
                         Button::new("codex-login-button")
                             .outline()
                             .xsmall()
                             .label(if *sign_in == SignIn::ChatGpt { t("loginRelogin") } else { t("loginButton") })
                             .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
-                    )
+                    ))
                     .into_any_element(),
             ),
             (Some(Login::Asking), _) => Some(div().text_xs().text_color(muted).child(t("loginRequesting")).into_any_element()),
@@ -723,6 +805,48 @@ impl AgentConfigView {
             .child(div().pt_1().flex().flex_col().gap_1().children(rows))
     }
 
+    /// The form of an agent set up through its environment.
+    fn render_env(&self, agent: AgentType, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.{key}")).into() };
+        let muted = cx.theme().muted_foreground;
+        let codebuddy = agent == AgentType::CodeBuddy;
+        let own = codebuddy && self.region == Region::OwnServer;
+        let ns = if codebuddy { "codebuddy" } else { "deepseek" };
+        let label = |key: &str| div().text_xs().text_color(muted).child(t(&format!("{ns}.{key}")));
+        let regions = Region::ALL.into_iter().enumerate().map(|(index, region)| {
+            let on = self.region == region;
+            div().id(("codebuddy-region", index)).test_support().child(
+                Button::new(("codebuddy-region-button", index))
+                    .xsmall()
+                    .selected(on)
+                    .when(on, |button| button.outline())
+                    .when(!on, |button| button.ghost())
+                    .label(t(&format!("codebuddy.{}", region.label())))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_region(region, cx))),
+            )
+        });
+        let key = v_flex().gap_1().child(label("apiKeyLabel")).child(div().id("agent-form-key").test_support().child(Input::new(&self.key).small())).child(label(if own { "apiKeyHintSelfHosted" } else { "apiKeyHint" }));
+        let address = || v_flex().gap_1().child(label("baseUrlLabel")).child(div().id("agent-form-address").test_support().child(Input::new(&self.address).small())).child(label("baseUrlHint"));
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(t(&format!("{ns}.configManagement"))))
+            .child(label("configDescription"))
+            // DeepSeek's endpoint comes first, as on the web front end; CodeBuddy's key.
+            .when(!codebuddy, |form| form.child(address()))
+            .child(key)
+            .when(codebuddy, |form| {
+                form.child(label("environmentLabel"))
+                    .child(h_flex().gap_1().flex_wrap().children(regions))
+                    .when(!own, |form| form.child(label("environmentHint")))
+                    .when(own, |form| form.child(address()))
+                    .child(label("loginHint"))
+            })
+            .child(h_flex().child(div().id("agent-form-save").test_support().child(
+                Button::new("agent-form-save-button").primary().small().label(t("actions.saveConfigManagement")).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.save_env(cx))),
+            )))
+    }
+
     fn render_sandbox(&self, sandbox: &Sandbox, cx: &mut Context<Self>) -> impl IntoElement {
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.codex.{key}")).into() };
         let muted = cx.theme().muted_foreground;
@@ -771,6 +895,7 @@ impl Render for AgentConfigView {
         // Codex's parts first: drawing them takes the context whole.
         let codex = self.config.as_ref().and_then(|config| Some((config.sign_in.clone()?, config.switches?))).map(|(sign_in, switches)| self.render_codex(&sign_in, switches, cx).into_any_element());
         let sandbox = self.config.as_ref().and_then(|config| config.sandbox.clone()).map(|sandbox| self.render_sandbox(&sandbox, cx).into_any_element());
+        let env = self.agent.filter(|_| self.config.as_ref().is_some_and(|config| config.env.is_some())).map(|agent| self.render_env(agent, cx).into_any_element());
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.{key}")).into() };
         let own = |key: &str| -> SharedString { self.catalog.t(&format!("Native.agentConfig.{key}")).into() };
         let theme = cx.theme();
@@ -819,6 +944,7 @@ impl Render for AgentConfigView {
             .child(h_flex().gap_1().flex_wrap().children(agents))
             .when(self.agent.is_some() && self.config.is_none() && self.failure.is_none(), |page| page.child(div().text_xs().text_color(muted).child(own("reading"))))
             .children(self.failure.clone().map(|why| div().id("agent-config-failure").test_support().text_xs().text_color(danger).child(why)))
+            .children(env)
             .children(codex)
             .children(sandbox)
             .children(file)

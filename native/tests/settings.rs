@@ -73,6 +73,7 @@ use codeg_lib::models::AgentType;
 use codeg_lib::db::service::{agent_setting_service, folder_service};
 use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::agent_config::{Login, Sandbox as AgentSandbox, SignIn, Switch, Switches, Tokens};
+use codeg_native::agent_env::Region;
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::browser::{Asked, Outcome, Tool};
 use codeg_native::core::Core;
@@ -1079,6 +1080,7 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     // Nothing is read until an agent is chosen. The agents offered are those whose file this page knows how to write.
     let offered = config.update(cx, |config, _| config.agents());
     assert!(offered.contains(&AgentType::ClaudeCode) && offered.contains(&AgentType::Codex) && !offered.contains(&fake) && !offered.contains(&AgentType::OpenCode), "{offered:?}");
+    assert!(offered.contains(&AgentType::CodeBuddy) && offered.contains(&AgentType::DeepSeek), "{offered:?}");
     assert!(config.update(cx, |config, _| config.agent().is_none() && config.config().is_none()));
     let config_at = |agent: AgentType| offered.iter().position(|offered| *offered == agent).unwrap();
     let config_told = |cx: &mut TestAppContext, what: &str| {
@@ -1182,6 +1184,50 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     // Chosen again, it is put away.
     click(cx, ("agent-config", config_at(AgentType::Codex)));
     assert!(config.update(cx, |config, _| config.agent().is_none() && config.config().is_none()));
+
+    // CodeBuddy and DeepSeek are set up through their environment: a form over the names they read.
+    let env_of = |agent: AgentType| runtime.block_on(core.agent_envs()).remove(&agent).unwrap_or_default();
+    runtime.block_on(core.set_agent_env_var(AgentType::CodeBuddy, "UNRELATED".into(), Some("kept".into()))).unwrap();
+    click(cx, ("agent-config", config_at(AgentType::CodeBuddy)));
+    until(cx, &shell, "CodeBuddy's form", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.env.is_some()));
+    assert_eq!(config.update(cx, |config, _| config.region()), Region::Overseas);
+    type_into(cx, "agent-form-key", "cb-key-000");
+    click(cx, ("codebuddy-region", 1));
+    press(cx, "agent-form-save");
+    assert_eq!(config_told(cx, "CodeBuddy's key and build"), (false, "CodeBuddy 配置已保存".to_string()));
+    let env = env_of(AgentType::CodeBuddy);
+    assert_eq!((env.get("CODEBUDDY_API_KEY").map(String::as_str), env.get("CODEBUDDY_INTERNET_ENVIRONMENT").map(String::as_str), env.get("UNRELATED").map(String::as_str)), (Some("cb-key-000"), Some("internal"), Some("kept")));
+    // A server of one's own needs an address that is one; then the build is no longer named.
+    click(cx, ("codebuddy-region", 3));
+    type_into(cx, "agent-form-address", "cb.example");
+    press(cx, "agent-form-save");
+    assert_eq!(config.update(cx, |config, _| config.said()), Some((true, "请输入合法的 http(s) 地址。".to_string())));
+    type_into(cx, "agent-form-address", "https://cb.example/");
+    press(cx, "agent-form-save");
+    config_told(cx, "CodeBuddy's own server");
+    let env = env_of(AgentType::CodeBuddy);
+    assert_eq!((env.get("CODEBUDDY_BASE_URL").map(String::as_str), env.get("CODEBUDDY_INTERNET_ENVIRONMENT")), (Some("https://cb.example"), None));
+    until(cx, &shell, "the form read again", |_, cx| config.read(cx).is_settled() && config.read(cx).region() == Region::OwnServer);
+    // Back overseas with no key: neither name is left, not even empty.
+    click(cx, ("codebuddy-region", 0));
+    type_into(cx, "agent-form-key", " ");
+    press(cx, "agent-form-save");
+    config_told(cx, "CodeBuddy overseas");
+    assert_eq!(env_of(AgentType::CodeBuddy).into_iter().collect::<Vec<_>>(), [("UNRELATED".to_string(), "kept".to_string())]);
+    // DeepSeek: the endpoint first; one with a query is refused, as the adapter would mangle it.
+    runtime.block_on(core.set_agent_env_var(AgentType::DeepSeek, "DEEPSEEK_ACP_PROVIDER".into(), Some("https://api.deepseek.com".into()))).unwrap();
+    click(cx, ("agent-config", config_at(AgentType::DeepSeek)));
+    until(cx, &shell, "DeepSeek's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::DeepSeek) && config.read(cx).config().is_some_and(|config| config.env.is_some()));
+    type_into(cx, "agent-form-address", "https://gw.example/v1?api-version=1");
+    press(cx, "agent-form-save");
+    assert!(config.update(cx, |config, _| config.said()).is_some_and(|(failed, said)| failed && said.starts_with("请填写完整的 http(s) 地址")));
+    type_into(cx, "agent-form-address", "https://gw.example/v1/");
+    type_into(cx, "agent-form-key", "ds-key-000");
+    press(cx, "agent-form-save");
+    assert_eq!(config_told(cx, "DeepSeek's key and endpoint"), (false, "配置已保存".to_string()));
+    let env = env_of(AgentType::DeepSeek);
+    assert_eq!((env.get("DEEPSEEK_BASE_URL").map(String::as_str), env.get("DEEPSEEK_API_KEY").map(String::as_str), env.get("DEEPSEEK_ACP_PROVIDER")), (Some("https://gw.example/v1"), Some("ds-key-000"), None));
+    click(cx, ("agent-config", config_at(AgentType::DeepSeek)));
 
     // ---- MCP servers --------------------------------------------------------
 

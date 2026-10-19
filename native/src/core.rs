@@ -2460,7 +2460,8 @@ impl Core {
             sign_in = Some(crate::agent_config::sign_in_of(info.codex_auth_json.as_deref().unwrap_or_default(), provider));
             switches = Some(crate::agent_config::switches_of(&text));
         }
-        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches })
+        let env = crate::agent_env::env_form(agent).then(|| info.env.clone());
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env })
     }
 
     /// Set one of Codex's switches in its `config.toml`, as the file is on
@@ -3603,6 +3604,12 @@ impl Core {
                 (agent, env)
             })
             .collect()
+    }
+
+    /// Set the whole environment an agent is started with. Sessions that are
+    /// open keep what they started with.
+    pub async fn set_agent_env(&self, agent: AgentType, env: BTreeMap<String, String>) -> Result<(), String> {
+        native_api::set_agent_env(agent, env, &self.state.db, &self.state.emitter).await.map_err(|error| error.to_string())
     }
 
     /// Set a variable of the environment an agent is started with, or with

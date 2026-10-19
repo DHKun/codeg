@@ -42,7 +42,8 @@ native/
     packs.rs            设置页：技能包（共享库里的专家、科研和自定义技能，按智能体开关）
     providers.rs        设置页：模型供应商（地址、密钥、模型），以及让哪个智能体用它
     codex_models.rs     Codex 供应商的模型列表：官方模型去掉哪些、加哪些自己的
-    agent_config.rs     设置页：智能体自己的配置文件（看、改、校验后写回），Codex 的沙箱与审批
+    agent_config.rs     设置页：智能体自己的配置文件（看、改、校验后写回），Codex 的沙箱与审批、登录和开关
+    agent_env.rs        只靠环境变量配置的智能体（CodeBuddy、DeepSeek）：读、写那几个变量的规则
     backup.rs           设置页：备份与恢复
     channels.rs         设置页：消息渠道（Telegram、飞书、微信的机器人；指令前缀、事件、webhook、消息语言）
     forge.rs            仓库面板：文件夹所在仓库的议题和拉取请求
@@ -586,7 +587,9 @@ agent 觉得对话太长时会丢掉前面的部分、只留一份摘要。各�
 - 保存后重读文件，显示的总是磁盘上现在的内容。正在跑的会话用的是启动时的配置，核心会算出有几个受影响，这时提示「已有会话需要重新打开才能生效」。
 - 和测试的隔离同「技能」：读和写都过 `allow_agent_files` 这道闸。配置文件里可能有密钥，界面显示的就是用户自己磁盘上的那份；不进日志。
 
-没做的：各智能体其余的结构化表单（见 `PARITY.md` 6.2），Codex 的「自定义接口」方式（地址加 API Key，现在可以在模型供应商页建一个供应商代替）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
+- **CodeBuddy 和 DeepSeek** 没有配置文件可改，它们只读启动时的环境变量，所以「配置管理」里给它们的是一张表单（`agent_env.rs` 管规则，写入走应用为每个智能体存的环境变量，`native_api::set_agent_env`）。只动表单负责的那几个变量，别的原样保留；某一栏留空就把变量拿掉，不写空字符串（对它们来说空不等于默认）。CodeBuddy：API Key 和「哪个版本」——海外版不设 `CODEBUDDY_INTERNET_ENVIRONMENT`，中国版设 `internal`，iOA 设 `ioa`，私有化部署改写 `CODEBUDDY_BASE_URL`（必须是 http(s) 地址，去掉末尾的斜杠）并且不设版本。DeepSeek：端点和 API Key；端点可以留空（用它自己的），带 `?`、`#` 或用户名的拒收（适配器把路径直接拼在后面）；旧版前端曾把地址错写进 `DEEPSEEK_ACP_PROVIDER`，那会让会话起不来，保存时把这种值去掉，真的路由名留着。都和旧版的 `buildCodeBuddyEnv`、`buildDeepSeekEnv` 一致，单元测试逐条对过。
+
+没做的：各智能体其余的结构化表单（见 `PARITY.md` 6.2），DeepSeek 的模型列表（`settings.yaml` 里的 `llm-deepseek.models`），Codex 的「自定义接口」方式（地址加 API Key，现在可以在模型供应商页建一个供应商代替）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
 
 ## 备份与恢复
 
