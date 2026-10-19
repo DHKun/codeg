@@ -695,6 +695,37 @@ pub async fn install_pi_binary(install: bool, task_id: String, emitter: &EventEm
     }
 }
 
+/// `commands::acp::acp_sync_antigravity_settings_core` (`pub(crate)`): write
+/// the sign-in method Antigravity's environment records into the
+/// `settings.json` its server reads, and say whether that was done.
+pub async fn sync_antigravity_settings(db: &AppDatabase) -> Result<crate::acp::connection::AntigravitySyncReport, AcpError> {
+    crate::commands::acp::acp_sync_antigravity_settings_core(db).await
+}
+
+/// `commands::acp::acp_antigravity_login_start_core` (`pub(crate)`): begin a
+/// Google sign-in for Antigravity whose link can be opened anywhere.
+pub async fn antigravity_login_start(db: &AppDatabase, method: String) -> Result<crate::acp::antigravity_login::AntigravityLoginStart, AcpError> {
+    crate::commands::acp::acp_antigravity_login_start_core(db, method).await
+}
+
+/// `commands::acp::acp_antigravity_login_finish_core` (`pub(crate)`): deliver
+/// the address the user's browser was sent to.
+pub async fn antigravity_login_finish(handle: String, redirect: String) -> Result<crate::acp::antigravity_login::AntigravityLoginOutcome, AcpError> {
+    crate::commands::acp::acp_antigravity_login_finish_core(handle, redirect).await
+}
+
+/// `commands::acp::acp_antigravity_login_cancel_core` (`pub(crate)`).
+pub async fn antigravity_login_cancel(handle: String) -> Result<(), AcpError> {
+    crate::commands::acp::acp_antigravity_login_cancel_core(handle).await
+}
+
+/// `commands::acp::acp_antigravity_sign_out_core` (`pub(crate)`): the saved
+/// credential taken away, after the Antigravity sessions that would write it
+/// back are ended.
+pub async fn antigravity_sign_out(db: &AppDatabase, manager: &crate::acp::manager::ConnectionManager) -> Result<crate::acp::connection::AntigravitySyncReport, AcpError> {
+    crate::commands::acp::acp_antigravity_sign_out_core(db, manager).await
+}
+
 /// The names an agent's environment carries a model provider's address and
 /// key under, for the agents the native shell binds providers to. They
 /// repeat two rows of `commands::acp::agent_env_keys`, which is private;

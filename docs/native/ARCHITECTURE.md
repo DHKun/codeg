@@ -47,6 +47,7 @@ native/
     agent_forms.rs      Grok、Cursor 的表单：由核心合并进它们配置文件的那几项
     kimi.rs             Kimi Code 的表单：受管的供应商和模型、门控令牌、推理档位、整份改写
     pi.rs               Pi 的表单：供应商、模型、思考档位、Key、自定义供应商的推理声明、运行时
+    antigravity.rs      Antigravity 的表单：认证方式和凭据、无浏览器登录、退出登录、残留临时文件
     backup.rs           设置页：备份与恢复
     channels.rs         设置页：消息渠道（Telegram、飞书、微信的机器人；指令前缀、事件、webhook、消息语言）
     forge.rs            仓库面板：文件夹所在仓库的议题和拉取请求
@@ -597,6 +598,8 @@ agent 觉得对话太长时会丢掉前面的部分、只留一份摘要。各�
 - **Kimi Code**（`kimi.rs`）。`kimi acp` 只在找到已存的登录令牌时才开会话，不认单独的 API Key；所以「API Key」方式下，核心在 `~/.kimi-code/config.toml` 写一个应用自己的供应商（`[providers.codeg]`）和模型（`[models.codeg-managed]`），再放一个应用自己的门控令牌；「Kimi 账号登录」方式把两样都拿掉，让真正的 `kimi login` 说了算。两种方式只有一种生效，由核心保证（`acp_update_kimi_code_config_and_refresh`，经包装文件的 `update_kimi_config`），核心每次还会清掉环境变量里的 `KIMI_MODEL_*`（Kimi 先读它们，会盖过文件；页面上有就提醒）。表单从核心对这个文件的「投影」读回（智能体列表里 Kimi 的 `config_json` 就是这份 JSON），字段名照旧版前端。六种供应商类型（Kimi 自己的分国际、中国、自定义三个接入点；OpenAI 两种 API；Anthropic；Gemini；Vertex AI 不用 Key 要 GCP 项目），Key 内联或放进供应商的 env 子表，模型、上下文（Kimi 的 schema 必填，默认 262144）、推理开关、可选档位和默认档位、「始终推理」。保存前按旧版的规则查错（只在点过保存之后才标红），查到就不写。「测试并获取模型」向用户填的接入点要 `<地址>/models`（包装文件的 `fetch_kimi_models`），列出来可以点选，选的模型不在列表里会提醒。「直接编辑 config.toml」是第三种写法，按原文整份覆盖。
 
 - **Pi**（`pi.rs`）。Pi 的设置在它自己的 agent 目录里（默认 `~/.pi/agent`）：`settings.json` 存供应商、模型、思考档位，`auth.json` 存各供应商的 Key，`models.json` 存自定义供应商。读写都是核心的（包装文件的 `load_pi_config`、`update_pi_config`）。供应商从下拉里选：Pi 自己认单个 Key 的 28 家、已经写过的自定义供应商、或新建一个（ID、Base URL、四种 API 协议）。自定义供应商还要为选中的模型声明推理：Pi 对没声明的模型只给 `off`，问什么档位都压回 `off`；声明写进 `thinkingLevelMap`，规则（哪些档位要显式写、`off` 发 `none`、`xhigh`/`max` 不写就没有、没勾的写 `null`）照旧版的 `pi-thinking.ts` 一条条搬过来，读回再写一字不差（单元测试守着）。思考档位的选项跟着可用档位走；Pi 自己的供应商缺某个档位时提示会被压到哪一档，不拒绝（压档是 Pi 每次选模型时自己做的）。保存前按旧版的规则拒绝：相对的 agent 目录、没填供应商或模型、自定义供应商没地址、开了推理却一个档位都没勾、默认档位不在勾的里面。Key 存进去就不再显示，只说「已保存」。**运行时**是环境变量：默认 pi（三个变量都拿掉，用 PATH 上的 pi），或自定义命令（`PI_ACP_PI_COMMAND`，必须是绝对路径或 PATH 里的命令名），外加可选的 agent 目录和会话目录。「验证」会运行那个命令问版本，所以**只有程序本身能点**。默认 pi 时显示 PATH 上的 `pi` 装没装（问它版本）、可以「安装 pi」（`npm install -g` 那个包，经包装文件的 `install_pi_binary`）或卸载（先确认）；思考档位旁边显示 Pi 自己说这个模型有哪些档位（`list_pi_model_catalog_core`，会运行 pi），选的档位它没有时提示会以哪档运行。这三样都要运行用户机器上的程序，**只有程序本身做**，测试里都被拒。**项目信任**列出 pi 的 `trust.json` 里信任或不信任的目录（值为 null 的不列），可以撤销（包装文件的 `pi_trust_entries`、`set_pi_trust`）。
+
+- **Antigravity**（`antigravity.rs`）。它的 ACP 服务端只从自己的 `settings.json`（`$GEMINI_HOME/antigravity-acp/`）里的 `auth.type` 读认证方式。应用把选择记在 Antigravity 的环境变量里（`AGY_AUTH_METHOD`），连同这个方式要用的凭据（Gemini API Key；Agent Platform 的 Google API Key，或项目加区域；企业版的项目加区域），**别的方式的凭据一律拿掉**（留着会让它以没选的方式登录），再由核心写进那个文件（包装文件的 `sync_antigravity_settings`）；核心不肯动那个文件时（比如文件是用户自己写的），页面说出文件位置和原因。缺什么会让会话起不来，照服务端的说法提示。**无浏览器登录**：核心在带外跑同一次 Google 登录，给出链接（可复制、可在浏览器打开），用户在任何设备上登录后把浏览器最终跳到的地址粘回来，核心替它投递（`antigravity_login_start/finish/cancel`）；粘错了且还能用同一个链接时提示重贴。**退出登录**先确认，结束 Antigravity 的会话再删凭据。**残留临时文件**：扫描系统临时目录里旧版本留下的解包文件，逐条列出大小和时间，勾选后确认删除（核心删前会再检查一遍）。登录、扫描和删除都伸到本次运行自己的目录之外，**只有程序本身做**。
 
 没做的：各智能体其余的结构化表单（见 `PARITY.md` 6.2），Cursor 的登录状态和模型列表（要运行 `cursor-agent`），DeepSeek 的模型列表（`settings.yaml` 里的 `llm-deepseek.models`），Codex 的「自定义接口」方式（地址加 API Key，现在可以在模型供应商页建一个供应商代替）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
 

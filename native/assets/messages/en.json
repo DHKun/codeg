@@ -73,7 +73,8 @@
       "providerFirst": "A model provider is in use. To sign in with a ChatGPT account instead, stop using it on the Model providers page first.",
       "open": "Open",
       "copy": "Copy",
-      "overwrite": "Overwrite with this text"
+      "overwrite": "Overwrite with this text",
+      "asking": "Getting the sign-in link…"
     },
     "backup": {
       "title": "Backup and restore",

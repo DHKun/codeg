@@ -2460,7 +2460,7 @@ impl Core {
             sign_in = Some(crate::agent_config::sign_in_of(info.codex_auth_json.as_deref().unwrap_or_default(), provider));
             switches = Some(crate::agent_config::switches_of(&text));
         }
-        let env = (crate::agent_env::env_form(agent) || matches!(agent, AgentType::Grok | AgentType::KimiCode | AgentType::Pi)).then(|| info.env.clone());
+        let env = (crate::agent_env::env_form(agent) || matches!(agent, AgentType::Grok | AgentType::KimiCode | AgentType::Pi | AgentType::Antigravity)).then(|| info.env.clone());
         // What pi's files say, read from the directory its runtime points at.
         let pi = match agent {
             AgentType::Pi => Some(native_api::load_pi_config(&self.state.db).await.map_err(|error| error.to_string())?),
@@ -2565,6 +2565,58 @@ impl Core {
             return Err(format!("Pi {NO_BUILT_IN_AGENTS}"));
         }
         Ok(codeg_lib::commands::acp::list_pi_model_catalog_core(&self.state.db, &self.state.data_dir).await)
+    }
+
+    /// Store Antigravity's sign-in method and its credentials, and write
+    /// the method into the `settings.json` its server reads: what that came to.
+    pub async fn set_antigravity(&self, env: BTreeMap<String, String>) -> Result<codeg_lib::acp::connection::AntigravitySyncReport, String> {
+        self.may_touch_agent_files()?;
+        self.set_agent_env(AgentType::Antigravity, env).await?;
+        native_api::sync_antigravity_settings(&self.state.db).await.map_err(|error| error.to_string())
+    }
+
+    /// Begin a Google sign-in for Antigravity without a browser here. It
+    /// starts the agent and reaches Google: only the program does.
+    pub async fn antigravity_login_start(&self, method: String) -> Result<codeg_lib::acp::antigravity_login::AntigravityLoginStart, String> {
+        if !self.may_use(AgentType::Antigravity) {
+            return Err(format!("Antigravity {NO_BUILT_IN_AGENTS}"));
+        }
+        native_api::antigravity_login_start(&self.state.db, method).await.map_err(|error| error.to_string())
+    }
+
+    /// Deliver the address the user's browser was sent to.
+    pub async fn antigravity_login_finish(&self, handle: String, redirect: String) -> Result<codeg_lib::acp::antigravity_login::AntigravityLoginOutcome, String> {
+        if !self.may_use(AgentType::Antigravity) {
+            return Err(format!("Antigravity {NO_BUILT_IN_AGENTS}"));
+        }
+        native_api::antigravity_login_finish(handle, redirect).await.map_err(|error| error.to_string())
+    }
+
+    pub async fn antigravity_login_cancel(&self, handle: String) -> Result<(), String> {
+        native_api::antigravity_login_cancel(handle).await.map_err(|error| error.to_string())
+    }
+
+    /// Take Antigravity's saved credential away, ending its sessions first.
+    pub async fn antigravity_sign_out(&self) -> Result<codeg_lib::acp::connection::AntigravitySyncReport, String> {
+        self.may_touch_agent_files()?;
+        native_api::antigravity_sign_out(&self.state.db, &self.state.connection_manager).await.map_err(|error| error.to_string())
+    }
+
+    /// What older versions of Antigravity left in the system's temporary
+    /// directory. It is the machine's, not this run's: only the program looks.
+    pub async fn leaked_temp(&self) -> Result<codeg_lib::acp::temp_reclaim::LeakedTempScan, String> {
+        if !self.may_use(AgentType::Antigravity) {
+            return Err(format!("Antigravity {NO_BUILT_IN_AGENTS}"));
+        }
+        codeg_lib::commands::acp::acp_scan_leaked_temp().await.map_err(|error| error.to_string())
+    }
+
+    /// Delete those of them named, each looked at again by the core first.
+    pub async fn reclaim_temp(&self, paths: Vec<String>) -> Result<codeg_lib::acp::temp_reclaim::LeakedTempReclaim, String> {
+        if !self.may_use(AgentType::Antigravity) {
+            return Err(format!("Antigravity {NO_BUILT_IN_AGENTS}"));
+        }
+        codeg_lib::commands::acp::acp_reclaim_leaked_temp(paths).await.map_err(|error| error.to_string())
     }
 
     /// The models a key may use at an endpoint, asked of the endpoint the

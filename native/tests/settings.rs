@@ -75,6 +75,7 @@ use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::agent_config::{Login, Sandbox as AgentSandbox, SignIn, Switch, Switches, Tokens};
 use codeg_native::agent_env::Region;
 use codeg_native::agent_forms::GrokAuth;
+use codeg_native::antigravity::Login as AgyLogin;
 use codeg_native::pi::{Provider as PiProvider, Reasoning as PiReasoning};
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::browser::{Asked, Outcome, Tool};
@@ -1453,6 +1454,52 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     let env = env_of(AgentType::Pi);
     assert!(!env.contains_key("PI_ACP_PI_COMMAND") && !env.contains_key("PI_CODING_AGENT_DIR"), "{env:?}");
     click(cx, ("agent-config", config_at(AgentType::Pi)));
+
+    // Antigravity: its sign-in method and only that method's credentials, and the method written where its server reads it.
+    click(cx, ("agent-config", config_at(AgentType::Antigravity)));
+    until(cx, &shell, "Antigravity's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::Antigravity));
+    let agy = config.update(cx, |config, _| config.antigravity_form());
+    let agy_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !agy.read(cx).is_busy() && agy.read(cx).said().is_some());
+        agy.update(cx, |agy, _| agy.said()).unwrap()
+    };
+    assert_eq!(agy.update(cx, |agy, _| agy.method()), "oauth-personal");
+    click(cx, ("agy-method", 2));
+    type_into(cx, "agy-gemini-key", "AIza-test-000");
+    press(cx, "agy-save");
+    assert_eq!(agy_told(cx, "Antigravity's key"), (false, "已保存 Antigravity 配置".to_string()));
+    let env = env_of(AgentType::Antigravity);
+    assert_eq!((env.get("AGY_AUTH_METHOD").map(String::as_str), env.get("GEMINI_API_KEY").map(String::as_str)), (Some("gemini-api-key"), Some("AIza-test-000")));
+    let agy_settings = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".gemini/antigravity-acp/settings.json");
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&agy_settings).expect("Antigravity's settings written")).unwrap();
+    assert_eq!(written["auth"]["type"].as_str(), Some("gemini-api-key"));
+    // Gemini Enterprise wants a project and a location: said while they are missing.
+    until(cx, &shell, "Antigravity read again", |_, cx| config.read(cx).is_settled() && !agy.read(cx).is_busy());
+    click(cx, ("agy-method", 1));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("agy-incomplete").is_some());
+    })
+    .unwrap();
+    type_into(cx, "agy-project", "my-project");
+    type_into(cx, "agy-location", "global");
+    press(cx, "agy-save");
+    agy_told(cx, "Antigravity's enterprise sign-in");
+    let env = env_of(AgentType::Antigravity);
+    assert_eq!((env.get("AGY_AUTH_METHOD").map(String::as_str), env.get("GOOGLE_CLOUD_PROJECT").map(String::as_str), env.get("GEMINI_API_KEY")), (Some("oauth-business"), Some("my-project"), None));
+    // Signing in without a browser starts the agent and reaches Google; looking in the system's temporary directory reaches outside the test: neither is done.
+    until(cx, &shell, "Antigravity read again", |_, cx| config.read(cx).is_settled() && !agy.read(cx).is_busy());
+    press(cx, "agy-login-start");
+    until(cx, &shell, "the sign-in to be refused", |_, cx| matches!(agy.read(cx).login(), Some(AgyLogin::Failed(_))));
+    press(cx, "agy-temp-scan");
+    until(cx, &shell, "the scan to be refused", |_, cx| agy.read(cx).scan().is_some());
+    assert!(agy.update(cx, |agy, _| agy.scan().is_some_and(|scan| scan.is_err())));
+    // Signing out goes through the installed Antigravity, which the test has not: said so.
+    press(cx, "agy-sign-out");
+    press(cx, "agy-sign-out-confirm");
+    let signed_out = agy_told(cx, "Antigravity's sign-out");
+    assert!(signed_out.0 && signed_out.1.starts_with("退出登录失败") && signed_out.1.contains("not installed"), "{signed_out:?}");
+    click(cx, ("agent-config", config_at(AgentType::Antigravity)));
 
     // ---- MCP servers --------------------------------------------------------
 

@@ -47,6 +47,7 @@ use gpui_kit::*;
 
 use crate::agent_forms::{CursorForm, GrokForm, Saved};
 use crate::kimi::KimiForm;
+use crate::antigravity::AntigravityForm;
 use crate::pi::PiForm;
 use crate::agent_env::{codebuddy_address_ok, codebuddy_env, deepseek_address_ok, deepseek_env, env_form, region_of, Env, Region, CODEBUDDY_ADDRESS, CODEBUDDY_KEY, DEEPSEEK_ADDRESS, DEEPSEEK_DEFAULT_ADDRESS, DEEPSEEK_KEY};
 use crate::core::Core;
@@ -70,7 +71,7 @@ pub enum Writing {
 
 /// Whether an agent has a part of this page: a config file, or a form over its environment.
 pub fn shown(agent: AgentType) -> bool {
-    edited(agent).is_some() || env_form(agent) || matches!(agent, AgentType::KimiCode | AgentType::Pi)
+    edited(agent).is_some() || env_form(agent) || matches!(agent, AgentType::KimiCode | AgentType::Pi | AgentType::Antigravity)
 }
 
 /// Whether this page changes an agent's config file, and if so, the form
@@ -370,6 +371,7 @@ pub struct AgentConfigView {
     cursor: Entity<CursorForm>,
     kimi: Entity<KimiForm>,
     pi: Entity<PiForm>,
+    antigravity: Entity<AntigravityForm>,
     /// Codex being signed in to a ChatGPT account.
     login: Option<Login>,
     /// Each sign-in begun, so that one given up asks no more.
@@ -390,7 +392,9 @@ impl AgentConfigView {
         cx.subscribe(&kimi, |this, _, _: &Saved, cx| this.reload(cx)).detach();
         let pi = cx.new(|cx| PiForm::new(core.clone(), catalog.clone(), window, cx));
         cx.subscribe(&pi, |this, _, _: &Saved, cx| this.reload(cx)).detach();
-        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, grok, cursor, kimi, pi, login: None, logins: 0 }
+        let antigravity = cx.new(|cx| AntigravityForm::new(core.clone(), catalog.clone(), window, cx));
+        cx.subscribe(&antigravity, |this, _, _: &Saved, cx| this.reload(cx)).detach();
+        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, grok, cursor, kimi, pi, antigravity, login: None, logins: 0 }
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
@@ -398,6 +402,7 @@ impl AgentConfigView {
         self.cursor.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.kimi.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.pi.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
+        self.antigravity.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.catalog = catalog;
         cx.notify();
     }
@@ -420,6 +425,11 @@ impl AgentConfigView {
     /// Pi's form.
     pub fn pi_form(&self) -> Entity<PiForm> {
         self.pi.clone()
+    }
+
+    /// Antigravity's form.
+    pub fn antigravity_form(&self) -> Entity<AntigravityForm> {
+        self.antigravity.clone()
     }
 
     /// The agents there are to choose from have changed.
@@ -506,6 +516,9 @@ impl AgentConfigView {
                             }
                             if let (Some(projection), Some(env)) = (&config.pi, &config.env) {
                                 this.pi.update(cx, |form, cx| form.set(projection, env, window, cx));
+                            }
+                            if let (AgentType::Antigravity, Some(env)) = (agent, &config.env) {
+                                this.antigravity.update(cx, |form, cx| form.set(env, window, cx));
                             }
                             if let (Some(env), true) = (&config.env, env_form(agent)) {
                                 let (key, address) = match agent {
@@ -962,6 +975,7 @@ impl Render for AgentConfigView {
             (Some(AgentType::Cursor), Some(config)) if config.cursor.is_some() => Some(self.cursor.clone().into_any_element()),
             (Some(AgentType::KimiCode), Some(config)) if config.kimi.is_some() => Some(self.kimi.clone().into_any_element()),
             (Some(AgentType::Pi), Some(config)) if config.pi.is_some() => Some(self.pi.clone().into_any_element()),
+            (Some(AgentType::Antigravity), Some(config)) if config.env.is_some() => Some(self.antigravity.clone().into_any_element()),
             _ => None,
         };
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.{key}")).into() };
