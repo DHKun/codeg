@@ -74,6 +74,7 @@ use codeg_lib::db::service::{agent_setting_service, folder_service};
 use codeg_native::accounts::Kind as AccountKind;
 use codeg_native::agent_config::{Login, Sandbox as AgentSandbox, SignIn, Switch, Switches, Tokens};
 use codeg_native::agent_env::Region;
+use codeg_native::agent_forms::GrokAuth;
 use codeg_native::agents::{AgentRow, Kind, Standing, HIDDEN};
 use codeg_native::browser::{Asked, Outcome, Tool};
 use codeg_native::core::Core;
@@ -1228,6 +1229,95 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     let env = env_of(AgentType::DeepSeek);
     assert_eq!((env.get("DEEPSEEK_BASE_URL").map(String::as_str), env.get("DEEPSEEK_API_KEY").map(String::as_str), env.get("DEEPSEEK_ACP_PROVIDER")), (Some("https://gw.example/v1"), Some("ds-key-000"), None));
     click(cx, ("agent-config", config_at(AgentType::DeepSeek)));
+
+    // Grok: its settings merged into its own file, its key and how it signs in in its environment.
+    click(cx, ("agent-config", config_at(AgentType::Grok)));
+    until(cx, &shell, "Grok's config", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.grok.is_some()));
+    // Where Grok keeps it: under the home directory (the test's), as `GROK_HOME` is not set.
+    let grok_file = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".grok/config.toml");
+    std::fs::create_dir_all(grok_file.parent().unwrap()).unwrap();
+    std::fs::write(&grok_file, "# mine\n[cli]\nauto_update = true # keep me\n").unwrap();
+    config.update(cx, |config, cx| config.reload(cx));
+    until(cx, &shell, "Grok's file read", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.text.contains("# mine")));
+    let grok = config.update(cx, |config, _| config.grok_form());
+    let grok_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !grok.read(cx).is_busy() && grok.read(cx).said().is_some());
+        grok.update(cx, |grok, _| grok.said()).unwrap()
+    };
+    assert_eq!(grok.update(cx, |grok, _| grok.auth()), GrokAuth::Account);
+    click(cx, ("grok-permission", 2));
+    click(cx, ("grok-effort", 3));
+    // An endpoint of one's own: a block of its own in the file, made the default.
+    click(cx, ("grok-auth", 2));
+    type_into(cx, "grok-model", "my-grok");
+    type_into(cx, "grok-address", "https://gw.example/v1");
+    type_into(cx, "grok-model-key", "gk-test-000");
+    type_into(cx, "grok-context", "131072");
+    click(cx, ("grok-backend", 1));
+    type_into(cx, "grok-compact", "70");
+    press(cx, "grok-save");
+    assert_eq!(grok_told(cx, "Grok's settings to be written"), (false, "Grok 配置已保存".to_string()));
+    let written = std::fs::read_to_string(&grok_file).unwrap();
+    assert!(written.contains("# mine") && written.contains("# keep me"), "{written}");
+    let table: toml::Table = written.parse().unwrap();
+    assert_eq!((table["ui"]["permission_mode"].as_str(), table["models"]["default_reasoning_effort"].as_str(), table["models"]["default"].as_str()), (Some("acceptEdits"), Some("high"), Some("my-grok")));
+    let block = &table["model"]["my-grok"];
+    assert_eq!((block["base_url"].as_str(), block["api_key"].as_str(), block["api_backend"].as_str(), block["context_window"].as_integer()), (Some("https://gw.example/v1"), Some("gk-test-000"), Some("chat_completions"), Some(131072)));
+    assert_eq!((table["session"]["auto_compact_threshold_percent"].as_integer(), table["cli"]["auto_update"].as_bool()), (Some(70), Some(true)));
+    assert_eq!(env_of(AgentType::Grok).get("GROK_AUTH_MODE").map(String::as_str), Some("custom"));
+    // A key of its own: in the environment, and the endpoint's block gone from the file.
+    until(cx, &shell, "Grok read again", |_, cx| config.read(cx).is_settled() && grok.read(cx).auth() == GrokAuth::Endpoint);
+    click(cx, ("grok-auth", 1));
+    type_into(cx, "grok-key", "xai-test-000");
+    press(cx, "grok-save");
+    grok_told(cx, "Grok's key");
+    let env = env_of(AgentType::Grok);
+    assert_eq!((env.get("GROK_AUTH_MODE").map(String::as_str), env.get("XAI_API_KEY").map(String::as_str)), (Some("api_key"), Some("xai-test-000")));
+    let table: toml::Table = std::fs::read_to_string(&grok_file).unwrap().parse().unwrap();
+    assert!(table.get("model").is_none_or(|models| models.get("my-grok").is_none()) && table["models"].get("default").is_none(), "{table:?}");
+    assert_eq!(table["ui"]["permission_mode"].as_str(), Some("acceptEdits"));
+    // The account: the key goes, as it would win over the account.
+    until(cx, &shell, "Grok read again", |_, cx| config.read(cx).is_settled() && grok.read(cx).auth() == GrokAuth::ApiKey);
+    click(cx, ("grok-auth", 0));
+    click(cx, ("grok-permission", 0));
+    press(cx, "grok-save");
+    grok_told(cx, "Grok on the account");
+    let env = env_of(AgentType::Grok);
+    assert_eq!((env.get("GROK_AUTH_MODE").map(String::as_str), env.get("XAI_API_KEY")), (Some("subscription"), None));
+    let table: toml::Table = std::fs::read_to_string(&grok_file).unwrap().parse().unwrap();
+    assert!(table.get("ui").is_none_or(|ui| ui.get("permission_mode").is_none()), "{table:?}");
+
+    // Cursor: its sandbox and rules, and nothing else of its file.
+    click(cx, ("agent-config", config_at(AgentType::Cursor)));
+    until(cx, &shell, "Cursor's config", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::Cursor) && config.read(cx).config().is_some_and(|config| config.cursor.is_some()));
+    // Where Cursor keeps it: under the config directory the test named.
+    let cursor_file = std::path::PathBuf::from(std::env::var("XDG_CONFIG_HOME").unwrap()).join("cursor/cli-config.json");
+    std::fs::create_dir_all(cursor_file.parent().unwrap()).unwrap();
+    std::fs::write(&cursor_file, r#"{"version":1,"editor":{"vimMode":true},"permissions":{"allow":["Shell(ls)"],"deny":[]}}"#).unwrap();
+    config.update(cx, |config, cx| config.reload(cx));
+    until(cx, &shell, "Cursor's file read", |_, cx| config.read(cx).is_settled() && config.read(cx).config().is_some_and(|config| config.cursor.as_ref().is_some_and(|cursor| cursor.permissions_allow.len() == 1)));
+    let cursor = config.update(cx, |config, _| config.cursor_form());
+    let cursor_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !cursor.read(cx).is_busy() && cursor.read(cx).said().is_some());
+        cursor.update(cx, |cursor, _| cursor.said()).unwrap()
+    };
+    click(cx, ("cursor-sandbox", 1));
+    type_into(cx, "cursor-allow", "Shell(ls)\n\nRead(src/**)");
+    type_into(cx, "cursor-deny", "Shell(rm)");
+    press(cx, "cursor-save");
+    assert_eq!(cursor_told(cx, "Cursor's rules to be written"), (false, "Cursor 配置已保存".to_string()));
+    let cursor_json = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&cursor_file).unwrap()).unwrap();
+    assert_eq!(
+        cursor_json(),
+        serde_json::json!({ "version": 1, "editor": { "vimMode": true }, "sandbox": { "mode": "enabled" }, "permissions": { "allow": ["Shell(ls)", "Read(src/**)"], "deny": ["Shell(rm)"] } })
+    );
+    // The sandbox as the CLI decides: its key taken out.
+    until(cx, &shell, "Cursor read again", |_, cx| config.read(cx).is_settled());
+    click(cx, ("cursor-sandbox", 0));
+    press(cx, "cursor-save");
+    cursor_told(cx, "Cursor's sandbox left to the CLI");
+    assert!(cursor_json()["sandbox"].get("mode").is_none());
+    click(cx, ("agent-config", config_at(AgentType::Cursor)));
 
     // ---- MCP servers --------------------------------------------------------
 

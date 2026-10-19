@@ -532,6 +532,8 @@ pub async fn stage_restore(
 /// arguments are passed as "nothing to write". `codex_auth_json` replaces
 /// Codex's `auth.json` whole (a sign-in); `codex_model_catalog` is the
 /// compact list of Codex's models the core expands into its catalog file.
+/// `grok_structured` and `cursor_structured` are the settings the core
+/// merges into Grok's and Cursor's files, as their panels send them.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_agent_config(
     agent_type: AgentType,
@@ -541,7 +543,9 @@ pub async fn update_agent_config(
     codex_model_catalog: Option<String>,
     codex_sandbox: Option<crate::acp::types::CodexSandboxStructuredConfig>,
     grok_config_toml: Option<String>,
+    grok_structured: Option<crate::acp::types::GrokStructuredConfig>,
     cursor_cli_config_json: Option<String>,
+    cursor_structured: Option<crate::acp::types::CursorStructuredConfig>,
     db: &AppDatabase,
     manager: &crate::acp::manager::ConnectionManager,
     data_dir: &Path,
@@ -556,9 +560,9 @@ pub async fn update_agent_config(
         codex_model_catalog,
         codex_sandbox,
         grok_config_toml,
-        None,
+        grok_structured,
         cursor_cli_config_json,
-        None,
+        cursor_structured,
         db,
         manager,
         data_dir,

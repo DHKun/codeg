@@ -45,6 +45,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Se
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::agent_forms::{CursorForm, GrokForm, Saved};
 use crate::agent_env::{codebuddy_address_ok, codebuddy_env, deepseek_address_ok, deepseek_env, env_form, region_of, Env, Region, CODEBUDDY_ADDRESS, CODEBUDDY_KEY, DEEPSEEK_ADDRESS, DEEPSEEK_DEFAULT_ADDRESS, DEEPSEEK_KEY};
 use crate::core::Core;
 use crate::i18n::Catalog;
@@ -93,7 +94,7 @@ pub struct Sandbox {
 }
 
 /// An agent's config as the page shows it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentConfig {
     /// Where the file is, where the core says.
     pub path: Option<String>,
@@ -104,8 +105,12 @@ pub struct AgentConfig {
     pub sign_in: Option<SignIn>,
     /// For Codex: its switches, as its file has them.
     pub switches: Option<Switches>,
-    /// For an agent set up through its environment: that environment, as the application keeps it.
+    /// For an agent set up through its environment, and Grok: that environment, as the application keeps it.
     pub env: Option<Env>,
+    /// For Grok: what its form shows of its file.
+    pub grok: Option<codeg_lib::acp::types::GrokSettings>,
+    /// For Cursor: what its form shows of its file.
+    pub cursor: Option<codeg_lib::acp::types::CursorSettings>,
 }
 
 /// How Codex signs in, as its files and the settings say.
@@ -355,6 +360,8 @@ pub struct AgentConfigView {
     address: Entity<InputState>,
     /// CodeBuddy's build.
     region: Region,
+    grok: Entity<GrokForm>,
+    cursor: Entity<CursorForm>,
     /// Codex being signed in to a ChatGPT account.
     login: Option<Login>,
     /// Each sign-in begun, so that one given up asks no more.
@@ -366,12 +373,29 @@ impl AgentConfigView {
         let editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(10, 28));
         let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("sk-..."));
         let address = cx.new(|cx| InputState::new(window, cx));
-        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, login: None, logins: 0 }
+        let grok = cx.new(|cx| GrokForm::new(core.clone(), catalog.clone(), window, cx));
+        let cursor = cx.new(|cx| CursorForm::new(core.clone(), catalog.clone(), window, cx));
+        // What a form wrote is read again, as the file has it now.
+        cx.subscribe(&grok, |this, _, _: &Saved, cx| this.reload(cx)).detach();
+        cx.subscribe(&cursor, |this, _, _: &Saved, cx| this.reload(cx)).detach();
+        Self { core, catalog, agents: agents.into_iter().filter(|(agent, _)| shown(*agent)).collect(), agent: None, config: None, failure: None, editor, busy: false, said: None, window: window.window_handle(), loads: 0, key, address, region: Region::Overseas, grok, cursor, login: None, logins: 0 }
     }
 
     pub fn set_catalog(&mut self, catalog: Rc<Catalog>, cx: &mut Context<Self>) {
+        self.grok.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
+        self.cursor.update(cx, |form, cx| form.set_catalog(catalog.clone(), cx));
         self.catalog = catalog;
         cx.notify();
+    }
+
+    /// Grok's form.
+    pub fn grok_form(&self) -> Entity<GrokForm> {
+        self.grok.clone()
+    }
+
+    /// Cursor's form.
+    pub fn cursor_form(&self) -> Entity<CursorForm> {
+        self.cursor.clone()
     }
 
     /// The agents there are to choose from have changed.
@@ -447,7 +471,13 @@ impl AgentConfigView {
                     match read {
                         Ok(config) => {
                             this.editor.update(cx, |state, cx| state.set_value(config.text.clone(), window, cx));
-                            if let Some(env) = &config.env {
+                            if let (Some(settings), Some(env)) = (&config.grok, &config.env) {
+                                this.grok.update(cx, |form, cx| form.set(settings, env, window, cx));
+                            }
+                            if let Some(settings) = &config.cursor {
+                                this.cursor.update(cx, |form, cx| form.set(settings, window, cx));
+                            }
+                            if let (Some(env), true) = (&config.env, env_form(agent)) {
                                 let (key, address) = match agent {
                                     AgentType::CodeBuddy => (CODEBUDDY_KEY, CODEBUDDY_ADDRESS),
                                     _ => (DEEPSEEK_KEY, DEEPSEEK_ADDRESS),
@@ -895,7 +925,13 @@ impl Render for AgentConfigView {
         // Codex's parts first: drawing them takes the context whole.
         let codex = self.config.as_ref().and_then(|config| Some((config.sign_in.clone()?, config.switches?))).map(|(sign_in, switches)| self.render_codex(&sign_in, switches, cx).into_any_element());
         let sandbox = self.config.as_ref().and_then(|config| config.sandbox.clone()).map(|sandbox| self.render_sandbox(&sandbox, cx).into_any_element());
-        let env = self.agent.filter(|_| self.config.as_ref().is_some_and(|config| config.env.is_some())).map(|agent| self.render_env(agent, cx).into_any_element());
+        let env = self.agent.filter(|agent| env_form(*agent) && self.config.as_ref().is_some_and(|config| config.env.is_some())).map(|agent| self.render_env(agent, cx).into_any_element());
+        // Grok's and Cursor's forms, over what the file shows below them.
+        let form = match (self.agent, self.config.as_ref()) {
+            (Some(AgentType::Grok), Some(config)) if config.grok.is_some() => Some(self.grok.clone().into_any_element()),
+            (Some(AgentType::Cursor), Some(config)) if config.cursor.is_some() => Some(self.cursor.clone().into_any_element()),
+            _ => None,
+        };
         let t = |key: &str| -> SharedString { self.catalog.t(&format!("AcpAgentSettings.{key}")).into() };
         let own = |key: &str| -> SharedString { self.catalog.t(&format!("Native.agentConfig.{key}")).into() };
         let theme = cx.theme();
@@ -945,6 +981,7 @@ impl Render for AgentConfigView {
             .when(self.agent.is_some() && self.config.is_none() && self.failure.is_none(), |page| page.child(div().text_xs().text_color(muted).child(own("reading"))))
             .children(self.failure.clone().map(|why| div().id("agent-config-failure").test_support().text_xs().text_color(danger).child(why)))
             .children(env)
+            .children(form)
             .children(codex)
             .children(sandbox)
             .children(file)

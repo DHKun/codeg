@@ -2460,8 +2460,11 @@ impl Core {
             sign_in = Some(crate::agent_config::sign_in_of(info.codex_auth_json.as_deref().unwrap_or_default(), provider));
             switches = Some(crate::agent_config::switches_of(&text));
         }
-        let env = crate::agent_env::env_form(agent).then(|| info.env.clone());
-        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env })
+        let env = (crate::agent_env::env_form(agent) || agent == AgentType::Grok).then(|| info.env.clone());
+        // A file that is not there yet (each writes its own on first use) has nothing set.
+        let grok = (agent == AgentType::Grok).then(|| info.grok_settings.unwrap_or_default());
+        let cursor = (agent == AgentType::Cursor).then(|| info.cursor_settings.unwrap_or_default());
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor })
     }
 
     /// Set one of Codex's switches in its `config.toml`, as the file is on
@@ -2473,7 +2476,31 @@ impl Core {
         let agents = native_api::list_agents(&state.db).await.map_err(|error| error.to_string())?;
         let now = agents.into_iter().find(|info| info.agent_type == AgentType::Codex).and_then(|info| info.codex_config_toml).unwrap_or_default();
         let text = crate::agent_config::switched(&now, switch, on)?;
-        native_api::update_agent_config(AgentType::Codex, None, None, Some(text), None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
+        native_api::update_agent_config(AgentType::Codex, None, None, Some(text), None, None, None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Write Grok's settings into its `config.toml`, merged by the core into
+    /// the file as it is on disk (each one that is `None` taken out), then
+    /// its environment. The file first: what it will not take fails before
+    /// the key is touched.
+    pub async fn set_grok(&self, structured: codeg_lib::acp::types::GrokStructuredConfig, env: BTreeMap<String, String>) -> Result<(), String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        native_api::update_agent_config(AgentType::Grok, None, None, None, None, None, None, Some(structured), None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.set_agent_env(AgentType::Grok, env).await
+    }
+
+    /// Write Cursor's sandbox and rules into its `cli-config.json`, merged by
+    /// the core into the file as it is on disk. Returns how many running
+    /// sessions are left on what they were started with.
+    pub async fn set_cursor(&self, structured: codeg_lib::acp::types::CursorStructuredConfig) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        native_api::update_agent_config(AgentType::Cursor, None, None, None, None, None, None, None, None, Some(structured), &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
             .await
             .map_err(|error| error.to_string())
     }
@@ -2532,7 +2559,7 @@ impl Core {
             }
         }
         let state = &self.state;
-        let stale = native_api::update_agent_config(AgentType::Codex, None, Some(auth), None, None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
+        let stale = native_api::update_agent_config(AgentType::Codex, None, Some(auth), None, None, None, None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter)
             .await
             .map_err(|error| error.to_string())?;
         tracing::info!("[native] codex signed in with a ChatGPT account; sessions left stale={stale}");
@@ -2560,7 +2587,7 @@ impl Core {
             }
         }
         let state = &self.state;
-        native_api::update_agent_config(agent, json, None, codex, None, None, grok, cursor, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+        native_api::update_agent_config(agent, json, None, codex, None, None, grok, None, cursor, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
     }
 
     /// Change when Codex asks before it runs a command, how far its
@@ -2581,7 +2608,7 @@ impl Core {
             ..Default::default()
         };
         let state = &self.state;
-        native_api::update_agent_config(AgentType::Codex, None, None, None, None, Some(sandbox), None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
+        native_api::update_agent_config(AgentType::Codex, None, None, None, None, Some(sandbox), None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
     }
 
     // ---- the packs of skills ---------------------------------------------------

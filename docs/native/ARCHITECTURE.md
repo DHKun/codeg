@@ -44,6 +44,7 @@ native/
     codex_models.rs     Codex 供应商的模型列表：官方模型去掉哪些、加哪些自己的
     agent_config.rs     设置页：智能体自己的配置文件（看、改、校验后写回），Codex 的沙箱与审批、登录和开关
     agent_env.rs        只靠环境变量配置的智能体（CodeBuddy、DeepSeek）：读、写那几个变量的规则
+    agent_forms.rs      Grok、Cursor 的表单：由核心合并进它们配置文件的那几项
     backup.rs           设置页：备份与恢复
     channels.rs         设置页：消息渠道（Telegram、飞书、微信的机器人；指令前缀、事件、webhook、消息语言）
     forge.rs            仓库面板：文件夹所在仓库的议题和拉取请求
@@ -589,7 +590,9 @@ agent 觉得对话太长时会丢掉前面的部分、只留一份摘要。各�
 
 - **CodeBuddy 和 DeepSeek** 没有配置文件可改，它们只读启动时的环境变量，所以「配置管理」里给它们的是一张表单（`agent_env.rs` 管规则，写入走应用为每个智能体存的环境变量，`native_api::set_agent_env`）。只动表单负责的那几个变量，别的原样保留；某一栏留空就把变量拿掉，不写空字符串（对它们来说空不等于默认）。CodeBuddy：API Key 和「哪个版本」——海外版不设 `CODEBUDDY_INTERNET_ENVIRONMENT`，中国版设 `internal`，iOA 设 `ioa`，私有化部署改写 `CODEBUDDY_BASE_URL`（必须是 http(s) 地址，去掉末尾的斜杠）并且不设版本。DeepSeek：端点和 API Key；端点可以留空（用它自己的），带 `?`、`#` 或用户名的拒收（适配器把路径直接拼在后面）；旧版前端曾把地址错写进 `DEEPSEEK_ACP_PROVIDER`，那会让会话起不来，保存时把这种值去掉，真的路由名留着。都和旧版的 `buildCodeBuddyEnv`、`buildDeepSeekEnv` 一致，单元测试逐条对过。
 
-没做的：各智能体其余的结构化表单（见 `PARITY.md` 6.2），DeepSeek 的模型列表（`settings.yaml` 里的 `llm-deepseek.models`），Codex 的「自定义接口」方式（地址加 API Key，现在可以在模型供应商页建一个供应商代替）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
+- **Grok 和 Cursor 的表单**（`agent_forms.rs`）放在它们的配置文件文本上面。两者的写入都是核心现成的「结构化合并」：核心读磁盘上现在的文件，用 `toml_edit` / JSON 只改这几个键，别的连注释保留（`native_api::update_agent_config` 的 `grok_structured`、`cursor_structured` 两个参数）。Grok：权限模式、推理级别、自动压缩阈值，和认证方式——`grok login` 账号、自己的 `XAI_API_KEY`（存在应用给它的环境变量里），或自带端点（核心写一个 `[model.<id>]` 块并设为默认，带地址、Key、API 类型、上下文）。和旧版一样**每次把所有项都发过去**，没设的项会从文件里拿掉；认证方式记在环境变量 `GROK_AUTH_MODE` 里，选账号时把 `XAI_API_KEY` 拿掉（不然它会盖过账号）。先写文件、再写环境变量：文件写不进去时不会动到 Key。Cursor：沙箱（默认 / 开 / 关，默认就是把键拿掉）和允许、拒绝规则（一行一条，空行不算）。两张表单都是自己的实体，保存后发一个 `Saved` 事件，页面收到就重读文件。没有配置文件时（它们第一次运行才会写）表单照样显示，按什么都没设。
+
+没做的：各智能体其余的结构化表单（见 `PARITY.md` 6.2），Cursor 的登录状态和模型列表（要运行 `cursor-agent`），DeepSeek 的模型列表（`settings.yaml` 里的 `llm-deepseek.models`），Codex 的「自定义接口」方式（地址加 API Key，现在可以在模型供应商页建一个供应商代替）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
 
 ## 备份与恢复
 
