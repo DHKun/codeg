@@ -1084,6 +1084,7 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     let offered = config.update(cx, |config, _| config.agents());
     assert!(offered.contains(&AgentType::ClaudeCode) && offered.contains(&AgentType::Codex) && !offered.contains(&fake) && !offered.contains(&AgentType::OpenCode), "{offered:?}");
     assert!(offered.contains(&AgentType::CodeBuddy) && offered.contains(&AgentType::DeepSeek), "{offered:?}");
+    assert!(offered.contains(&AgentType::Cline) && offered.contains(&AgentType::OpenClaw), "{offered:?}");
     assert!(config.update(cx, |config, _| config.agent().is_none() && config.config().is_none()));
     let config_at = |agent: AgentType| offered.iter().position(|offered| *offered == agent).unwrap();
     let config_told = |cx: &mut TestAppContext, what: &str| {
@@ -1543,6 +1544,106 @@ fn agents_and_the_shell_of_new_terminals_are_set_from_the_settings_page(cx: &mut
     hermes_told(cx, "Hermes's config.yaml whole");
     assert!(hermes_yaml().contains("default: written-whole"), "{}", hermes_yaml());
     click(cx, ("agent-config", config_at(AgentType::Hermes)));
+
+    // Cline: the provider it uses, its key, model and address into its providers.json; the other providers kept.
+    let cline_store = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".cline/data/settings/providers.json");
+    std::fs::create_dir_all(cline_store.parent().unwrap()).unwrap();
+    let before = serde_json::json!({"version": 1, "lastUsedProvider": "anthropic", "providers": {
+        "anthropic": {"settings": {"provider": "anthropic", "apiKey": "sk-ant-test-000", "model": "claude-sonnet-5-5"}, "tokenSource": "manual"},
+        "cline": {"settings": {"provider": "cline", "auth": {"accessToken": "tok-test-000"}}, "tokenSource": "oauth"}
+    }});
+    std::fs::write(&cline_store, serde_json::to_string_pretty(&before).unwrap()).unwrap();
+    let cline_file = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&cline_store).unwrap()).unwrap();
+    click(cx, ("agent-config", config_at(AgentType::Cline)));
+    until(cx, &shell, "Cline's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::Cline) && config.read(cx).config().is_some_and(|config| config.cline.is_some()));
+    let cline = config.update(cx, |config, _| config.cline_form());
+    let cline_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !cline.read(cx).is_busy() && cline.read(cx).said().is_some());
+        cline.update(cx, |cline, _| cline.said()).unwrap()
+    };
+    let cline_provider = |cx: &mut TestAppContext, provider: &str| {
+        cx.update_window(window, |_, window, cx| cline.update(cx, |cline, cx| cline.set_provider(provider, window, cx))).unwrap();
+    };
+    let cline_key = |cx: &mut TestAppContext| cline.update(cx, |cline, cx| cline.key(cx));
+    assert_eq!((cline.update(cx, |cline, _| cline.provider().to_string()), cline_key(cx)), ("anthropic".to_string(), "sk-ant-test-000".to_string()));
+    // Another provider: Anthropic's key is not carried into it.
+    cline_provider(cx, "openrouter");
+    assert_eq!(cline_key(cx), "");
+    type_into(cx, "cline-key", "sk-or-test-000");
+    type_into(cx, "cline-model", "anthropic/claude-sonnet-5");
+    type_into(cx, "cline-address", "https://openrouter.ai/api/v1");
+    press(cx, "cline-save");
+    assert_eq!(cline_told(cx, "Cline's provider"), (false, "Cline 配置已保存".to_string()));
+    let written = cline_file();
+    assert_eq!(written["lastUsedProvider"], "openrouter");
+    assert_eq!(written["providers"]["openrouter"]["settings"]["apiKey"], "sk-or-test-000");
+    assert_eq!(written["providers"]["openrouter"]["settings"]["baseUrl"], "https://openrouter.ai/api/v1");
+    assert_eq!(written["providers"]["anthropic"]["settings"]["apiKey"], "sk-ant-test-000", "the other provider is kept");
+    assert_eq!(written["providers"]["cline"]["settings"]["auth"]["accessToken"], "tok-test-000", "and a sign-in's token");
+    // Read again, on OpenRouter; Anthropic chosen again shows its key from the store.
+    until(cx, &shell, "Cline read again", |_, cx| config.read(cx).is_settled() && !cline.read(cx).is_busy());
+    assert_eq!((cline.update(cx, |cline, _| cline.provider().to_string()), cline_key(cx)), ("openrouter".to_string(), "sk-or-test-000".to_string()));
+    cline_provider(cx, "anthropic");
+    assert_eq!(cline_key(cx), "sk-ant-test-000");
+    // An address Cline would not take: refused by the core, and the file as it was.
+    cline_provider(cx, "openai-compatible");
+    type_into(cx, "cline-key", "sk-compat-test-000");
+    type_into(cx, "cline-address", "not an address");
+    press(cx, "cline-save");
+    let refused = cline_told(cx, "Cline's address refused");
+    assert!(refused.0 && refused.1.starts_with("保存 Cline 配置失败") && refused.1.contains("invalid Cline base URL"), "{refused:?}");
+    assert_eq!(cline_file()["lastUsedProvider"], "openrouter");
+    // A sign-in of Cline's own: no key or address, the command to sign in, and its token left alone.
+    until(cx, &shell, "Cline read again", |_, cx| config.read(cx).is_settled() && !cline.read(cx).is_busy());
+    cline_provider(cx, "cline");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("cline-key").is_none() && window.try_find("cline-address").is_none() && window.try_find("cline-run-sign-in").is_some());
+    })
+    .unwrap();
+    type_into(cx, "cline-model", "cline/model-test");
+    press(cx, "cline-save");
+    cline_told(cx, "Cline's sign-in provider");
+    let written = cline_file();
+    assert_eq!(written["lastUsedProvider"], "cline");
+    assert_eq!(written["providers"]["cline"]["settings"]["auth"]["accessToken"], "tok-test-000");
+    assert_eq!(written["providers"]["cline"]["settings"]["model"], "cline/model-test");
+    assert_eq!(written["providers"]["cline"]["tokenSource"], "oauth");
+    click(cx, ("agent-config", config_at(AgentType::Cline)));
+
+    // OpenClaw: its gateway, into the environment it is started with.
+    click(cx, ("agent-config", config_at(AgentType::OpenClaw)));
+    until(cx, &shell, "OpenClaw's form", |_, cx| config.read(cx).is_settled() && config.read(cx).agent() == Some(AgentType::OpenClaw) && config.read(cx).config().is_some_and(|config| config.env.is_some()));
+    let claw = config.update(cx, |config, _| config.openclaw_form());
+    let claw_told = |cx: &mut TestAppContext, what: &str| {
+        until(cx, &shell, what, |_, cx| !claw.read(cx).is_busy() && claw.read(cx).said().is_some());
+        claw.update(cx, |claw, _| claw.said()).unwrap()
+    };
+    type_into(cx, "openclaw-url", "wss://gateway-test:18789");
+    type_into(cx, "openclaw-token", "tok-claw-test-000");
+    type_into(cx, "openclaw-session", "agent:main:main");
+    press(cx, "openclaw-save");
+    assert_eq!(claw_told(cx, "OpenClaw's gateway"), (false, "OpenClaw 配置已保存".to_string()));
+    let claw_env = env_of(AgentType::OpenClaw);
+    assert_eq!(
+        (claw_env.get("OPENCLAW_GATEWAY_URL").map(String::as_str), claw_env.get("OPENCLAW_GATEWAY_TOKEN").map(String::as_str), claw_env.get("OPENCLAW_SESSION_KEY").map(String::as_str)),
+        (Some("wss://gateway-test:18789"), Some("tok-claw-test-000"), Some("agent:main:main"))
+    );
+    // The session key emptied: taken out; nothing named in the config file.
+    until(cx, &shell, "OpenClaw read again", |_, cx| config.read(cx).is_settled() && !claw.read(cx).is_busy());
+    assert_eq!(claw.update(cx, |claw, _| claw.in_file()), [false; 3]);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("openclaw-session", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    press(cx, "openclaw-save");
+    claw_told(cx, "OpenClaw's session key taken out");
+    let claw_env = env_of(AgentType::OpenClaw);
+    assert!(!claw_env.contains_key("OPENCLAW_SESSION_KEY") && claw_env.contains_key("OPENCLAW_GATEWAY_URL"), "{:?}", claw_env.keys().collect::<Vec<_>>());
+    click(cx, ("agent-config", config_at(AgentType::OpenClaw)));
 
     // ---- MCP servers --------------------------------------------------------
 

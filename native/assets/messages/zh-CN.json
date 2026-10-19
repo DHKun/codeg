@@ -74,7 +74,9 @@
       "open": "打开",
       "copy": "复制",
       "overwrite": "按原文覆盖保存",
-      "asking": "正在获取登录链接…"
+      "asking": "正在获取登录链接…",
+      "runInTerminal": "在终端里运行",
+      "setInConfigFile": "应用给它的配置文件里也设了这一项，启动时以那里为准。"
     },
     "backup": {
       "title": "备份与恢复",

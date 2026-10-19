@@ -74,7 +74,9 @@
       "open": "Open",
       "copy": "Copy",
       "overwrite": "Overwrite with this text",
-      "asking": "Getting the sign-in link…"
+      "asking": "Getting the sign-in link…",
+      "runInTerminal": "Run in a terminal",
+      "setInConfigFile": "The config file the application keeps for it sets this too, and that is what it starts with."
     },
     "backup": {
       "title": "Backup and restore",

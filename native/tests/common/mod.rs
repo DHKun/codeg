@@ -62,6 +62,15 @@ impl Sandbox {
         for name in ["SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_ASKPASS"] {
             std::env::remove_var(name);
         }
+        // Where an agent's own files are, when the session names a place
+        // other than under the home directory: here they are under this
+        // run's home, whatever the session says.
+        for name in [
+            "CLAUDE_CONFIG_DIR", "CLINE_DIR", "CLINE_PROVIDER_SETTINGS_PATH", "CODEBUDDY_CONFIG_DIR", "CODEX_HOME", "CURSOR_CONFIG_DIR", "DSH_AGENTS_HOME", "DSH_HOME", "GEMINI_CLI_HOME", "GEMINI_HOME", "GROK_HOME",
+            "HERMES_HOME", "KIMI_CODE_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "QODER_CLI_HOME", "QODER_CONFIG_DIR", "QODER_CONFIG_DIR_NAME",
+        ] {
+            std::env::remove_var(name);
+        }
         // The language of the machine the tests run on is not theirs to
         // depend on: what they read off the screen is read in this one.
         std::env::set_var("LC_ALL", "zh_CN.UTF-8");

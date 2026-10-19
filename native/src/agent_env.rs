@@ -79,7 +79,7 @@ pub fn region_of(env: &Env) -> Region {
 }
 
 /// The value, trimmed, or the name taken out when there is none.
-fn set_or_remove(env: &mut Env, name: &str, value: &str) {
+pub fn set_or_remove(env: &mut Env, name: &str, value: &str) {
     match value.trim() {
         "" => drop(env.remove(name)),
         value => drop(env.insert(name.to_string(), value.to_string())),

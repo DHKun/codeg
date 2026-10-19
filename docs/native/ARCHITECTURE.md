@@ -49,6 +49,8 @@ native/
     pi.rs               Pi 的表单：供应商、模型、思考档位、Key、自定义供应商的推理声明、运行时
     antigravity.rs      Antigravity 的表单：认证方式和凭据、无浏览器登录、退出登录、残留临时文件
     hermes.rs           Hermes 的表单：供应商、Key、模型、地址，交互式设置，整份改写 config.yaml
+    cline.rs            Cline 的表单：供应商（自己的登录 / 自带 Key / 外面配的）、Key、模型、地址
+    openclaw.rs         OpenClaw 的表单：Gateway 地址、Token、Session Key（环境变量）
     backup.rs           设置页：备份与恢复
     channels.rs         设置页：消息渠道（Telegram、飞书、微信的机器人；指令前缀、事件、webhook、消息语言）
     forge.rs            仓库面板：文件夹所在仓库的议题和拉取请求
@@ -602,7 +604,9 @@ agent 觉得对话太长时会丢掉前面的部分、只留一份摘要。各�
 
 - **Antigravity**（`antigravity.rs`）。它的 ACP 服务端只从自己的 `settings.json`（`$GEMINI_HOME/antigravity-acp/`）里的 `auth.type` 读认证方式。应用把选择记在 Antigravity 的环境变量里（`AGY_AUTH_METHOD`），连同这个方式要用的凭据（Gemini API Key；Agent Platform 的 Google API Key，或项目加区域；企业版的项目加区域），**别的方式的凭据一律拿掉**（留着会让它以没选的方式登录），再由核心写进那个文件（包装文件的 `sync_antigravity_settings`）；核心不肯动那个文件时（比如文件是用户自己写的），页面说出文件位置和原因。缺什么会让会话起不来，照服务端的说法提示。**无浏览器登录**：核心在带外跑同一次 Google 登录，给出链接（可复制、可在浏览器打开），用户在任何设备上登录后把浏览器最终跳到的地址粘回来，核心替它投递（`antigravity_login_start/finish/cancel`）；粘错了且还能用同一个链接时提示重贴。**退出登录**先确认，结束 Antigravity 的会话再删凭据。**残留临时文件**：扫描系统临时目录里旧版本留下的解包文件，逐条列出大小和时间，勾选后确认删除（核心删前会再检查一遍）。登录、扫描和删除都伸到本次运行自己的目录之外，**只有程序本身做**。
 
-- **Hermes**（`hermes.rs`）。凭据在 `~/.hermes/.env`，设置在 `~/.hermes/config.yaml`；核心把两份文件读成一份投影（智能体列表里 Hermes 的 `config_json`），也照它写回（包装文件的 `update_hermes_config`）。供应商从下拉里选（API Key 类 30 家、OAuth 类 8 家、AWS 一家，分组显示），API Key 类有 Key 框，四家要填地址；**Key 留空、或所选供应商不用 Key 时不送 Key**，存着的那个不动，所以换供应商不会把它冲掉；自定义端点的 Key 和地址由核心写进 `config.yaml`。OAuth 和 AWS 要靠 Hermes 自己的交互式设置：页面上显示那条命令，「运行 Hermes 设置」「配置模型」会在应用自己的终端里（开在 home 目录）把命令打进去，也可以复制命令、在文件管理器里打开 `~/.hermes`。最下面可以整份改写 `config.yaml`。设置页的视图发 `RunInTerminal` 事件，由主窗口开终端——设置页自己不碰终端。
+- **Hermes**（`hermes.rs`）。凭据在 `~/.hermes/.env`，设置在 `~/.hermes/config.yaml`；核心把两份文件读成一份投影（智能体列表里 Hermes 的 `config_json`），也照它写回（包装文件的 `update_hermes_config`）。供应商从下拉里选（API Key 类 30 家、OAuth 类 8 家、AWS 一家，分组显示），API Key 类有 Key 框，四家要填地址；**Key 留空、或所选供应商不用 Key 时不送 Key**，存着的那个不动，所以换供应商不会把它冲掉；自定义端点的 Key 和地址由核心写进 `config.yaml`。OAuth 和 AWS 要靠 Hermes 自己的交互式设置：页面上显示那条命令，「运行 Hermes 设置」「配置模型」会在应用自己的终端里（开在 home 目录）把命令打进去，也可以复制命令、在文件管理器里打开 `~/.hermes`。最下面可以整份改写 `config.yaml`。设置页的视图发 `RunInTerminal` 事件，由主窗口开终端——设置页自己不碰终端。换供应商时 Key 框和地址框清空（换回存着的那家时恢复），一家的 Key 不会被写成另一家的。
+- **Cline**（`cline.rs`）。供应商存在 `settings/providers.json`（在 `~/.cline/data` 下，`CLINE_DIR` 能挪走数据目录，`CLINE_PROVIDER_SETTINGS_PATH` 能单独挪这个文件）。核心把它上次用的那家读成投影（`apiProvider`、`apiKey`、`model`、`apiBaseUrl`，即智能体列表里 Cline 的 `config_json`）；写的时候照投影改那一家的条目、并把它设成上次用的，别家的条目、这一家的其他设置都不动（通用的 `update_agent_config`，没加包装）。字段留空就从条目里去掉，所以**换供应商时，表单显示文件里那一家已经存的值**：原生端按核心的路径规则自己读一遍这个文件（`cline::providers_path`，只读），没有就留空。Cline 自己的三种登录（`cline`、`cline-pass`、`openai-codex`）的凭据归 Cline 管，核心不写，表单也没有 Key 框和地址框，只给出 `cline auth <id>`：经 `RunInTerminal` 在终端里运行，或者复制。地址不是完整 URL 时核心拒绝（文件写坏了 Cline 会把它当成空的）。
+- **OpenClaw**（`openclaw.rs`）。只用三个环境变量：`OPENCLAW_GATEWAY_URL`、`OPENCLAW_GATEWAY_TOKEN`、`OPENCLAW_SESSION_KEY`，存在应用给它的环境里（`set_agent_env`），留空的就去掉。应用给它的配置文件里的 `env` 在启动时优先，所以哪一项在那里也设了，表单就显示那里的值，并注明以配置文件为准。
 
 没做的：各智能体其余的结构化表单（见 `PARITY.md` 6.2），Cursor 的登录状态和模型列表（要运行 `cursor-agent`），DeepSeek 的模型列表（`settings.yaml` 里的 `llm-deepseek.models`），Codex 的「自定义接口」方式（地址加 API Key，现在可以在模型供应商页建一个供应商代替）；Hermes 的 `config.yaml`、Kimi 的 `config.toml`、OpenCode（它的文件允许注释，整份重写会丢）；在文件管理器里显示配置文件。
 

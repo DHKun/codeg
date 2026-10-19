@@ -2460,7 +2460,7 @@ impl Core {
             sign_in = Some(crate::agent_config::sign_in_of(info.codex_auth_json.as_deref().unwrap_or_default(), provider));
             switches = Some(crate::agent_config::switches_of(&text));
         }
-        let env = (crate::agent_env::env_form(agent) || matches!(agent, AgentType::Grok | AgentType::KimiCode | AgentType::Pi | AgentType::Antigravity)).then(|| info.env.clone());
+        let env = (crate::agent_env::env_form(agent) || matches!(agent, AgentType::Grok | AgentType::KimiCode | AgentType::Pi | AgentType::Antigravity | AgentType::OpenClaw)).then(|| info.env.clone());
         // What pi's files say, read from the directory its runtime points at.
         let pi = match agent {
             AgentType::Pi => Some(native_api::load_pi_config(&self.state.db).await.map_err(|error| error.to_string())?),
@@ -2470,10 +2470,15 @@ impl Core {
         let kimi = (agent == AgentType::KimiCode).then(|| crate::kimi::managed_of(&text));
         // Hermes's: what the core makes of its two files, and its config.yaml as text.
         let hermes = (agent == AgentType::Hermes).then(|| (crate::hermes::projection_of(&text), info.hermes_config_yaml.clone().unwrap_or_default()));
+        // Cline's: the provider it uses as the core reads it, and each in its store as the file has it.
+        let cline = (agent == AgentType::Cline).then(|| crate::cline::Stored {
+            projection: crate::cline::projection_of(&text),
+            providers: dirs::home_dir().and_then(|home| std::fs::read_to_string(crate::cline::providers_path(&home)).ok()).map(|file| crate::cline::providers_of(&file)).unwrap_or_default(),
+        });
         // A file that is not there yet (each writes its own on first use) has nothing set.
         let grok = (agent == AgentType::Grok).then(|| info.grok_settings.unwrap_or_default());
         let cursor = (agent == AgentType::Cursor).then(|| info.cursor_settings.unwrap_or_default());
-        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi, pi, hermes })
+        Ok(AgentConfig { path: info.config_file_path, text, sandbox, sign_in, switches, env, grok, cursor, kimi, pi, hermes, cline })
     }
 
     /// Set one of Codex's switches in its `config.toml`, as the file is on
@@ -2619,6 +2624,15 @@ impl Core {
             return Err(format!("Antigravity {NO_BUILT_IN_AGENTS}"));
         }
         codeg_lib::commands::acp::acp_reclaim_leaked_temp(paths).await.map_err(|error| error.to_string())
+    }
+
+    /// Write Cline's provider, its key, its model and its address, given as
+    /// the core's projection of its store (see `cline.rs`). Returns how many
+    /// running sessions are left on what they were started with.
+    pub async fn set_cline(&self, config: String) -> Result<usize, String> {
+        self.may_touch_agent_files()?;
+        let state = &self.state;
+        native_api::update_agent_config(AgentType::Cline, Some(config), None, None, None, None, None, None, None, None, &state.db, &state.connection_manager, &state.data_dir, &state.emitter).await.map_err(|error| error.to_string())
     }
 
     /// Write Hermes's provider, key, model and address, or its config.yaml whole.
